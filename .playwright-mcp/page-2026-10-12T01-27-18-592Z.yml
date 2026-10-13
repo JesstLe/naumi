@@ -1,0 +1,91 @@
+- generic [active] [ref=e1]:
+  - generic [ref=e2]:
+    - banner [ref=e3]:
+      - generic [ref=e4]:
+        - link "Naumi Naumi" [ref=e5] [cursor=pointer]:
+          - /url: /
+          - img "Naumi" [ref=e7]
+          - generic [ref=e8]: Naumi
+        - navigation [ref=e9]:
+          - link "首页" [ref=e10] [cursor=pointer]:
+            - /url: /
+          - link "工作台" [ref=e12] [cursor=pointer]:
+            - /url: /dashboard
+          - link "创作" [ref=e15] [cursor=pointer]:
+            - /url: /tools
+          - link "模板" [ref=e19] [cursor=pointer]:
+            - /url: /templates
+          - link "作品" [ref=e21] [cursor=pointer]:
+            - /url: /works
+          - link "画布" [ref=e23] [cursor=pointer]:
+            - /url: /canvas
+        - button "主题" [ref=e25] [cursor=pointer]
+        - button [ref=e33] [cursor=pointer]
+    - generic [ref=e38]:
+      - main [ref=e39]:
+        - generic [ref=e40]:
+          - generic [ref=e41]:
+            - generic [ref=e42]:
+              - heading "作品库" [level=1] [ref=e43]
+              - paragraph [ref=e44]: 0 张作品 · 生成结果自动保留 180 天
+            - generic [ref=e45]:
+              - textbox "搜索作品" [ref=e50]
+              - button "多选" [ref=e51] [cursor=pointer]
+          - generic [ref=e55]:
+            - button "全部" [ref=e56] [cursor=pointer]
+            - button "已收藏" [ref=e57] [cursor=pointer]
+      - contentinfo [ref=e69]:
+        - generic [ref=e70]:
+          - generic [ref=e71]:
+            - generic [ref=e72]:
+              - img "Naumi" [ref=e73]
+              - generic [ref=e74]: Naumi
+            - paragraph [ref=e75]: AI 电商出图工作站,一句话生成商业级商品图。
+          - generic [ref=e76]:
+            - paragraph [ref=e77]: 产品
+            - list [ref=e78]:
+              - listitem [ref=e79]:
+                - link "AI 生图" [ref=e80] [cursor=pointer]:
+                  - /url: /generate
+              - listitem [ref=e81]:
+                - link "一键套图" [ref=e82] [cursor=pointer]:
+                  - /url: /suite
+              - listitem [ref=e83]:
+                - link "创作画布" [ref=e84] [cursor=pointer]:
+                  - /url: /canvas
+              - listitem [ref=e85]:
+                - link "模板中心" [ref=e86] [cursor=pointer]:
+                  - /url: /templates
+          - generic [ref=e87]:
+            - paragraph [ref=e88]: 资源
+            - list [ref=e89]:
+              - listitem [ref=e90]:
+                - link "创作工具" [ref=e91] [cursor=pointer]:
+                  - /url: /tools
+              - listitem [ref=e92]:
+                - link "工作台" [ref=e93] [cursor=pointer]:
+                  - /url: /dashboard
+              - listitem [ref=e94]:
+                - link "作品库" [ref=e95] [cursor=pointer]:
+                  - /url: /works
+          - generic [ref=e96]:
+            - paragraph [ref=e97]: 关于
+            - list [ref=e98]:
+              - listitem [ref=e99]:
+                - link "关于我们" [ref=e100] [cursor=pointer]:
+                  - /url: /about
+              - listitem [ref=e101]:
+                - link "联系我们" [ref=e102] [cursor=pointer]:
+                  - /url: /contact
+        - generic [ref=e104]:
+          - paragraph [ref=e105]:
+            - generic [ref=e106]: © 2026 Naumi
+            - generic [ref=e107]: ·
+            - link "隐私政策" [ref=e108] [cursor=pointer]:
+              - /url: /privacy
+            - generic [ref=e109]: ·
+            - link "服务条款" [ref=e110] [cursor=pointer]:
+              - /url: /terms
+          - button "中文" [ref=e112] [cursor=pointer]
+  - button "查看网站版本" [ref=e116] [cursor=pointer]: v2026.10.11-172206
+  - alert [ref=e117]

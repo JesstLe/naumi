@@ -1,0 +1,524 @@
+{
+  "version": {
+    "version": "1791710526",
+    "commit": "e04ce4bcd218bc464889bb64dea61071d1c67b3d"
+  },
+  "modelVersion": 108,
+  "billingVersion": 8,
+  "model": [
+    {
+      "id": "gpt6Astra",
+      "label": "GPT-6 Astra"
+    }
+  ],
+  "results": [
+    {
+      "scenario": "cold-delayed",
+      "before": "gpt6Astra",
+      "after": "GPT-6 Astra",
+      "imageBefore": "模型加载中",
+      "imageAfter": "GPT-Image-2.5",
+      "buttons": [
+        {
+          "text": "画布 Agent",
+          "label": "画布 Agent",
+          "title": ""
+        },
+        {
+          "text": "zzz",
+          "label": "Agent：Agent，点击收起，拖动或方向键移动",
+          "title": ""
+        },
+        {
+          "text": "",
+          "label": "新建对话",
+          "title": "新建对话"
+        },
+        {
+          "text": "",
+          "label": "项目对话记录",
+          "title": "项目对话记录"
+        },
+        {
+          "text": "",
+          "label": "收起助手",
+          "title": "收起助手"
+        }
+      ],
+      "errors": [],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/version",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/text-models",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.image"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.expand"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.text-edit"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.annotate"
+        },
+        {
+          "method": "GET",
+          "path": "/api/video/catalog",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/workflow-import",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/auth/session",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/node-settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/account",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/projects",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/text-nodes",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/billing/catalog",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.assistant"
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/node-settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/workflow-import",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/video/tasks",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/image-tasks",
+          "feature": null
+        }
+      ]
+    },
+    {
+      "scenario": "saved-id-delayed",
+      "before": "gpt6Astra",
+      "after": "GPT-6 Astra",
+      "imageBefore": "模型加载中",
+      "imageAfter": "GPT-Image-2.5",
+      "buttons": [
+        {
+          "text": "画布 Agent",
+          "label": "画布 Agent",
+          "title": ""
+        },
+        {
+          "text": "zzz",
+          "label": "Agent：Agent，点击收起，拖动或方向键移动",
+          "title": ""
+        },
+        {
+          "text": "",
+          "label": "新建对话",
+          "title": "新建对话"
+        },
+        {
+          "text": "",
+          "label": "项目对话记录",
+          "title": "项目对话记录"
+        },
+        {
+          "text": "",
+          "label": "收起助手",
+          "title": "收起助手"
+        }
+      ],
+      "errors": [],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/version",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/text-models",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.image"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.expand"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.text-edit"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.annotate"
+        },
+        {
+          "method": "GET",
+          "path": "/api/video/catalog",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/workflow-import",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/auth/session",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/node-settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/account",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/projects",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/text-nodes",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/billing/catalog",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.assistant"
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/node-settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/workflow-import",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/video/tasks",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/image-tasks",
+          "feature": null
+        }
+      ]
+    },
+    {
+      "scenario": "catalog-failure",
+      "before": "gpt6Astra",
+      "after": "gpt6Astra",
+      "imageBefore": "模型加载中",
+      "imageAfter": "模型加载失败",
+      "buttons": [
+        {
+          "text": "画布 Agent",
+          "label": "画布 Agent",
+          "title": ""
+        },
+        {
+          "text": "zzz",
+          "label": "Agent：Agent，点击收起，拖动或方向键移动",
+          "title": ""
+        },
+        {
+          "text": "",
+          "label": "新建对话",
+          "title": "新建对话"
+        },
+        {
+          "text": "",
+          "label": "项目对话记录",
+          "title": "项目对话记录"
+        },
+        {
+          "text": "",
+          "label": "收起助手",
+          "title": "收起助手"
+        }
+      ],
+      "errors": [
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/version",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/text-models",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.image"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.expand"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.text-edit"
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.annotate"
+        },
+        {
+          "method": "GET",
+          "path": "/api/video/catalog",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/workflow-import",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/config",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/auth/session",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/admin/settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/node-settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/account",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/projects",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/text-nodes",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/billing/catalog",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/models",
+          "feature": "canvas.assistant"
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/node-settings",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/workflow-import",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/video/tasks",
+          "feature": null
+        },
+        {
+          "method": "GET",
+          "path": "/api/canvas/image-tasks",
+          "feature": null
+        }
+      ]
+    }
+  ],
+  "scope": "Production frontend assets with read-only catalog responses; account/session fixtures and all application API calls intercepted. No real generation or mutation."
+}
