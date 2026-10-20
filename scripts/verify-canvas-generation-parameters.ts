@@ -43,7 +43,7 @@ async function main() {
   const invalid = [{ resolution: "5K" }, { ratio: "21:9" }, { ratio: "900:900" }, { targetWidth: "900", targetHeight: "900" }, { targetWidth: "0" }, { count: 5 }, { count: 8 }, { count: "1.2" }, { quality: "invalid" }];
   const routes = ["/api/generate-image", "/api/canvas/expand", "/api/canvas/text-edit", "/api/canvas/annotate", "/api/canvas/image-tasks"];
   for (const route of routes) {
-    assert.match(read(`src/app${route}/route.ts`), /const invalid = await canvasParameterError\(request\); if \(invalid\) return invalid; return withBilling/);
+    assert.match(read(`src/app${route}/route.ts`), /const invalid = (?:currentImagegenStep\(\)\?null:)?await canvasParameterError\(request\); if \(invalid\) return invalid;[\s\S]*?return withBilling/);
     for (const data of invalid) for (const multipart of [false, true]) {
       const body = { origin: "canvas", prompt: "contract test, never call provider", ...data };
       const form = new FormData(); for (const [k, v] of Object.entries(body)) form.set(k, String(v));
@@ -69,7 +69,7 @@ async function main() {
   assert.match(client, /body.resolution = normalizeCanvasResolution/); assert.match(client, /body.ratio = normalizeCanvasRatio/);
   assert.match(client, /body.quality = normalizeCanvasQuality/); assert.match(client, /ratio: selected.ratio \|\| genRatio/); // routes through runGen/central boundary
   assert.match(client, /const requestedRatio = normalizeCanvasRatio/g);
-  assert.match(read("src/lib/model-config/requests.ts"), /canvasRequest && presetParams/);
+  assert.match(read("src/lib/model-config/requests.ts"), /canvasRequest && effectivePreset/);
   console.log("MODIFIED=PASS ENUM_COMBINATIONS=480 RAW_JSON_MULTIPART_REJECTIONS=90 ACTUAL_ROUTES=5 LEGACY_REDO_BATCH=NORMALIZED QUALITY_QUOTE_EXECUTION=CONSISTENT FROZEN_HISTORY=UNCHANGED PROVIDER_CALLS=0");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

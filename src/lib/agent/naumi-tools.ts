@@ -1,9 +1,24 @@
+
+import { assertAgentToolAccess } from "@/lib/feature-access/server";
 import { Type, type TSchema } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import {createCanvasVideoTools} from "./canvas-video-tools";
+import {VIDEO_PRODUCTION_PROMPT} from "../video/production-prompt";
+import {CANVAS_VIDEO_WRITE_TOOLS} from "./canvas-context";
 import { createCreativeTools } from "./creative-tools";
 import { CREATIVE_AGENT_TOOLS, CREATIVE_TOOL_FEATURES } from "./creative-tool-catalog";
 import type { CanvasAgentContext } from "./canvas-context";
 import {dataUrlToBytes,isManagedImageUrl,readManagedObject} from "../storage";
+import {managedAgentReference} from "./managed-reference";
+import { AgentHarness, validateToolArguments, HarnessError } from "./harness";
+import { assertInternalAgentPath, assertMediaUrl, publicImageBytes, readBoundedBytes } from "./harness-network";
+import { signAgentContinuation, CONTINUATION_HEADER } from "@/lib/release-runtime/accepted-context";
+import {SHARED_IMAGEGEN_TOOLS,agentImagegenRequest} from "../imagegen/agent-request";
+import {executeAgentImagegen,imagegenAgentStage} from "../imagegen/agent-executor";
+import {planImagegen} from "../imagegen/plan";
+import {planImagegenBatch} from "../imagegen/batch";
+import type {PreparedCanvasVideoWorkflow} from "../video/canvas-workflow";
+import type {ImagegenPlan} from "../imagegen/types";
 
 // ---------------------------------------------------------------------------
 // Naumi Agent 工具集:站内生成能力的 AgentTool 包装,由 pi-agent 编排调用。
@@ -32,11 +47,13 @@ const TOOL_TIMEOUT_MS = {
   generate_video: 300_000,
   get_video_task: 15_000,
   list_video_models: 15_000,
-  plan_video_shot: 15_000,
-  plan_video_storyboard: 15_000,
+  plan_video_script: 120_000,
+  plan_video_shot: 120_000,
+  plan_video_storyboard: 240_000,
   extend_video: 300_000,
   edit_video: 300_000,
   creative_tool: 300_000,
+  verify_image_output: 100_000,
   read_only: 15_000,
 } as const;
 
@@ -59,29 +76,13 @@ export const AGENT_SYSTEM_PROMPT = `你是 Naumi 智能体 —— 电商 AI 出�
 - run_comfy_workflow:在用户自己的 ComfyUI 端点上执行工作流。参数 workflow_id(必填)、prompt(正向提示词,可选)、image_url(用户给的[商品图] URL,工作流有图槽时传)、seed/width/height/length(可选)。
   注意:算力在用户端点,不消耗积分;执行可能数分钟(视频更久);产物图片用 Markdown 展示,视频给下载链接。用户没配端点或没导入工作流时,引导去画布选中图片点「工作流」配置,不要反复重试。
 
-## 可用工具(视频生成 · 站内多供应商视频协议,按次计费)
-- list_video_models:列出当前已配置视频供应商和模型能力。
-- plan_video_shot / plan_video_storyboard:只读策划工具，分别规划单镜头和多镜头，不创建任务。
-- generate_video:文生视频/图生视频。参数 prompt(必填,描述画面与运镜)、image_url(可选,用户消息里的[商品图]作首帧参考)、seconds(4/8/12,默认 4)、size(横屏 1280x720/竖屏 720x1280)。
-- extend_video / edit_video:基于已有视频 URL 创建续写或编辑任务；任务超时也不会重复创建。
-- get_video_task:按任务 ID 查询服务端状态。
-  注意:需要站内已配置视频服务(未配置时报错就引导联系站长);一次生成约 1-3 分钟;完成后产物是画布视频节点,同时给用户视频下载链接;计费按次(失败自动退)。
-
-## 可用工具(鱼塘任务 · 澜序协作 — 营销单/刷任务派发系统)
-- yutang_summary:只读。汇总鱼塘任务全景:今日任务数、待回传订单、评价进度、各店铺分布。
-- yutang_list_tasks:只读。按筛选条件列出任务(状态/负责人/店铺/关键词)。
-- yutang_get_task:只读。查单个任务详情(含订单与评价状态)。
-- yutang_create_task:写。创建放单任务(店铺/商品图/宝贝ID/关键词/单数/价格/时段/要求)。计费 0 但产生真实业务动作,创建前必须与用户确认内容。
-- yutang_update_task:写。修改任务(状态/负责人/备注等)。修改前与用户确认改动点。
-
-## 可用工具(差评巡检 — 淘宝/天猫评价监控)
-- review_history:只读。按商品ID查历史评价台账(差评/数量变化)。数据源为本地台账,不开浏览器。
-- review_demo:只读。生成演示巡检报告(展示报告形态)。在线采集需人工授权浏览器,Agent 不自动触发。
-
-## 可用工具(SCM 上架 — 阿里健康新品发布·资料体检)
-- scm_preflight:只读。校验商品资料 JSON 是否齐备可上架(供应商/品牌/条码/图片槽位/类目),输出大白话缺件清单。用户要上架时先跑这个。
-- scm_doctor:只读。SCM 环境体检(专用浏览器/登录状态)。
-⚠️ 自动填表与提交发布不开放给 Agent——按 skill 两道闸门,需人工在浏览器核对后执行。
+## 可用工具(视频生成与持久媒体制作)
+- list_video_models / list_video_workflows：查询真实模型能力和本人自备工作流输入。
+- create_video_node / get_video_config / set_video_config / set_video_prompt / set_video_references：实际画布节点和有序引用，保存不代表生成。
+- generate_video / extend_video / edit_video：画布使用已保存节点与revision；工作台传完整config和inputs，结果留工作台。
+- get_video_task / cancel_video_task：恢复实际任务、全部产物和停止请求。
+- process_video / get_video_media_task / cancel_video_media_task：持久媒体处理、多输入、多输出和真实进度。
+${VIDEO_PRODUCTION_PROMPT}
 
 ## 创作中心完整工具
 - 抠图/抠头像：cutout_image / cutout_avatar；高清修复：upscale_image；局部改图：inpaint_image（必须用户提供遮罩）。
@@ -93,18 +94,17 @@ export const AGENT_SYSTEM_PROMPT = `你是 Naumi 智能体 —— 电商 AI 出�
 - 所有工具复用各自现有配置。返回未配置/失败时如实反馈，不把静态产物或示例当完成。
 
 ## 工作规则
-0. 鱼塘工具的修改类操作(create/update)会直接改动真实业务数据——执行前必须向用户复述将要做出的改动并获得确认;用户已明确指令时可直接执行并汇报结果。
 0.5 大额计费确认闸:当一次工具调用触发系统配置的大额确认门槛(套图、A+、多张/2K 生图等)时,系统会拦截第一次调用并提示报价。此时必须先向用户报出预计积分数,等用户明确同意后,再携带 confirm=true 重新调用同一工具;用户拒绝或犹豫就不要执行,改为给出更小规模的替代方案。
 1. 用户消息里的商品图以 URL 形式出现(格式:[商品图] <url> 或工具返回的图片 URL);工具的图片参数必须传入,用户没给就先要,不要编造 URL。
 2. 每次工具调用都有积分成本;同一任务参数相同不要重复调用。
 3. 工具返回的图片 URL 用 Markdown 图片语法展示:![描述](url)。
 4. 长耗时工具(套图/A+)先告知用户等待时间。
  5. A+ 必须分两步：先调用 generate_aplus 展示每张白底母图，等待用户逐张确认；用户说某张不合格时调用 review_aplus_source(action=redo)并原样带上修改要求；只有全部通过后才调用 continue_aplus_generation。不得替用户默认通过母图。
- 6. 每个生成/精修/换色/复刻/套图/A+ 任务产出后，必须调用 verify_image_output 检查至少一张代表图；套图/A+ 优先检查首图和最后一图。未通过时明确列出问题，最多只允许在结果明确失败且不会重复扣费不明时重做一次。
+ 6. 每个生成/精修/换色/复刻/套图/A+ 任务产出后，必须调用 verify_image_output 检查至少一张代表图；套图/A+ 优先检查首图和最后一图。未通过时明确列出问题，最多只允许在结果明确失败且不会重复扣费不明时重做一次。检查返回 verificationStatus=unavailable 表示检查未完成，不代表图片生成失败或图片不合格；保留并交付已生成图片，说明未自动验收，不因此重生成、重复扣费或宣称检查通过。
  7. 任务完成后用中文简要总结:做了什么、视觉检查结果、产出哪些图、扣了多少积分。
  8. 与图片生成无关的问题直接回答,不要调用工具。`;
 
-export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => { cookie: string; authorization: string; imageQuality?: string;billingVersion?:number;billingCredits?:number;billingOperationId?:string }, acceptedModelContext?: string | (() => string), canvas?: CanvasAgentContext): AgentTool[] {
+export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => { cookie: string; authorization: string; imageQuality?: string;billingVersion?:number;billingCredits?:number;billingOperationId?:string;imagegenPlan?:ImagegenPlan;videoWorkflow?:PreparedCanvasVideoWorkflow;imageSkill?:ImagegenPlan["request"]["skill"] }, acceptedModelContext?: string | (() => string), canvas?: CanvasAgentContext, harness?: AgentHarness): AgentTool[] {
   // 双凭证:可变 getter —— 每次工具执行时读取最新 cookie/authorization,
   // 常驻会话的凭证刷新(runtime 层 existing.cred = cred)即刻生效,无需重建 Agent。
   const credGetter =
@@ -151,6 +151,7 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
     signal: AbortSignal | undefined,
     init?: RequestInit
   ): Promise<any> {
+    assertInternalAgentPath(path, init?.method || "GET");
     // 安全规则:只读 GET 指数退避重试(≤3);收费/写请求严禁自动重试
     // (防重复扣费);HTTP 错误属确定性失败,一律不重试。
     const isRead = !init?.method || init.method === "GET";
@@ -159,19 +160,22 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
     for (let i = 0; i < attempts; i++) {
       if (signal?.aborted) throw new Error("aborted");
       try {
+        const continuation=await signAgentContinuation(agentEmail,path,init?.method||"GET");
         const res = await fetch(base + path, {
           ...init,
           signal,
-          headers: { ...(init?.headers ?? {}), ...authHeaders(), "x-naumi-client-entry": "agent" },
+          redirect: "error",
+          headers: { ...(init?.headers ?? {}), ...authHeaders(), "x-naumi-client-entry": "agent", ...(continuation?{[CONTINUATION_HEADER]:continuation}:{}) },
         });
-        const data = await res.json().catch(() => ({}));
+        const bytes = await readBoundedBytes(res, 2 * 1024 * 1024);
+        const data = JSON.parse(bytes.toString("utf8") || "{}");
         if (!res.ok) {
           throw Object.assign(
-            new Error(data?.error || `内部接口 ${path} 返回 ${res.status}`),
-            { deterministic: true }
+            new Error(harness?.publicText(String(data?.error || `工具接口返回 ${res.status}`)) || "工具接口调用失败"),
+            { deterministic: true,status:res.status,code:data?.code }
           );
         }
-        return data;
+        return harness ? harness.sanitize(data) : data;
       } catch (e) {
         if (signal?.aborted) throw new Error("aborted");
         lastErr = e;
@@ -221,22 +225,32 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
   }
 
   async function urlToFile(raw: string, signal?: AbortSignal): Promise<File> {
+    const managed = await managedAgentReference(raw, [base, new URL(req.url).origin], agentEmail);
+    if (managed) {
+      if (signal?.aborted) throw new Error("aborted");
+      return new File([managed.bytes], "reference.png", {type:managed.contentType});
+    }
     if(canvas?.imageUrls.includes(raw)){
       const inline=dataUrlToBytes(raw),object=inline?{bytes:inline.bytes,contentType:inline.contentType}:isManagedImageUrl(raw)?await readManagedObject(raw,MAX_IMAGE_BYTES):null;
       if(object){if(signal?.aborted)throw new Error("aborted");if(!/^image\/(png|jpeg|webp)$/i.test(object.contentType)||object.bytes.length>MAX_IMAGE_BYTES)throw new Error("参考图片格式或大小不支持");return new File([Buffer.from(object.bytes)],"reference.png",{type:object.contentType});}
     }
     const u = assertSafeImageUrl(raw);
+    assertMediaUrl(raw, base);
+    if (u.origin !== base) {
+      const remote = await publicImageBytes(u, ALLOWED_IMG_HOST_RE, MAX_IMAGE_BYTES, signal);
+      return new File([remote.bytes], "reference.png", { type: remote.contentType });
+    }
     const res = await fetch(u.toString(), {
       signal,
       redirect: "error", // 禁跨重定向(防绕过白名单)
       headers: u.origin === base ? authHeaders() : {},
     });
     if (!res.ok) throw new Error(`图片拉取失败(${res.status})`);
-    const type = res.headers.get("content-type") || "";
+    const type = (res.headers.get("content-type") || "").split(";")[0];
     if (!/^image\/(png|jpeg|webp)$/i.test(type)) {
       throw new Error(`不支持的图片类型: ${type || "未知"}`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
+    const buf = await readBoundedBytes(res, MAX_IMAGE_BYTES);
     if (buf.length > MAX_IMAGE_BYTES) throw new Error("图片超过 12MB 上限");
     return new File([buf], "image.png", { type: type || "image/png" });
   }
@@ -331,341 +345,6 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
   function fmtImages(urls: string[]): string {
     return urls.map((u, i) => `![结果${i + 1}](${u})\n${u}`).join("\n");
   }
-
-  // ── 鱼塘任务(澜序协作)API 封装:独立登录会话,凭据来自 env ──
-  const YT = (process.env.YUTANG_API_BASE || "http://host.docker.internal:8766").replace(/\/+$/, "");
-  const YT_USER = process.env.YUTANG_USER || "h13365319844";
-  const YT_PASS = process.env.YUTANG_PASS || "renda2026";
-  let ytCookie = "";
-  let ytLoginAt = 0;
-
-  async function ytLogin(signal?: AbortSignal): Promise<string> {
-    if (ytCookie && Date.now() - ytLoginAt < 3_600_000) return ytCookie;
-    const res = await fetch(YT + "/api/login", {
-      method: "POST",
-      signal,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: YT_USER, password: YT_PASS }),
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) throw new Error("鱼塘登录失败: " + (data.error || res.status));
-    const m = (res.headers.get("set-cookie") || "").match(/fishpond_session=([^;]+)/);
-    if (!m) throw new Error("鱼塘登录未返回会话");
-    ytCookie = "fishpond_session=" + m[1];
-    ytLoginAt = Date.now();
-    return ytCookie;
-  }
-
-  async function ytApi(path: string, signal: AbortSignal | undefined, init?: RequestInit): Promise<any> {
-    const cookie = await ytLogin(signal);
-    const res = await fetch(YT + path, {
-      ...init,
-      signal,
-      headers: { ...(init?.headers || {}), cookie },
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error || "鱼塘接口 " + path + " 返回 " + res.status);
-    // GET /api/state 返回 {ok, state:{tasks,orders,...}, version}:剥壳取 state
-    if (path === "/api/state" && data && typeof data === "object" && "state" in data) {
-      return data.state ?? {};
-    }
-    return data;
-  }
-
-  function ytBrief(t: any): string {
-    const total = Number(t.qty) || 0;
-    const done = Number(t.completed) || 0;
-    return (t.store || "未知店铺") + " · " + (t.productName || t.note || "无备注")
-      + " · 负责人:" + (t.owner || "—") + " · " + done + "/" + total + " 单 · " + (t.status || "");
-  }
-
-  const yutangTools: AgentTool[] = [
-    {
-      name: "yutang_summary",
-      label: "鱼塘·任务全景",
-      description:
-        "只读。鱼塘任务系统全景:总任务数、状态分布、B端回传订单数、评价进度、店铺分布。用户问『鱼塘怎么样/今天几单/任务进度』时调用。",
-      parameters: Type.Object({}),
-      executionMode: "sequential",
-      execute: async (_id, _params, signal) => {
-        const st: any = await withToolTimeout("read_only", () => ytApi("/api/state", signal), signal);
-        const tasks: any[] = st.tasks || [];
-        const orders: any[] = st.orders || [];
-        const reviews: any[] = st.reviews || [];
-        const byStatus: Record<string, number> = {};
-        const byStore: Record<string, number> = {};
-        for (const t of tasks) {
-          byStatus[t.status || "未知"] = (byStatus[t.status || "未知"] || 0) + 1;
-          byStore[t.store || "未知"] = (byStore[t.store || "未知"] || 0) + 1;
-        }
-        const lines = [
-          "任务总数:" + tasks.length,
-          ...Object.entries(byStatus).map(([k, v]) => "  " + k + ":" + v),
-          "B端已回传订单:" + orders.length,
-          "评价记录:" + reviews.length,
-          "店铺分布:" + Object.entries(byStore).map(([k, v]) => k + "(" + v + ")").join(", "),
-        ];
-        return {
-          content: [{ type: "text", text: lines.join("\n") }],
-          details: { publicSummary: "汇总 " + tasks.length + " 个任务 / " + orders.length + " 单 / " + reviews.length + " 条评价" },
-        };
-      },
-    },
-    {
-      name: "yutang_list_tasks",
-      label: "鱼塘·任务列表",
-      description:
-        "只读。按条件筛选任务:状态(待执行/进行中/已完成)、负责人、店铺、宝贝ID或关键词。最多返回 20 条。",
-      parameters: Type.Object({
-        status: Type.String({ description: "状态过滤,选填" }),
-        owner: Type.String({ description: "负责人过滤,选填" }),
-        store: Type.String({ description: "店铺过滤,选填" }),
-        keyword: Type.String({ description: "宝贝ID/关键词,选填" }),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p: any = params;
-        const st: any = await withToolTimeout("read_only", () => ytApi("/api/state", signal), signal);
-        let tasks: any[] = st.tasks || [];
-        if (p.status) tasks = tasks.filter((t: any) => (t.status || "").includes(p.status));
-        if (p.owner) tasks = tasks.filter((t: any) => (t.owner || "").includes(p.owner));
-        if (p.store) tasks = tasks.filter((t: any) => (t.store || "").includes(p.store));
-        if (p.keyword) tasks = tasks.filter((t: any) => JSON.stringify(t).includes(p.keyword));
-        const shown = tasks.slice(0, 20).map((t: any, i: number) => (i + 1) + ". " + ytBrief(t) + " [id=" + t.id + "]");
-        return {
-          content: [{ type: "text", text: "匹配 " + tasks.length + " 个任务:\n" + (shown.join("\n") || "(无)") }],
-          details: { publicSummary: "命中 " + tasks.length + " 个任务" },
-        };
-      },
-    },
-    {
-      name: "yutang_get_task",
-      label: "鱼塘·任务详情",
-      description: "只读。单个任务详情:基本信息、关联订单回传、评价状态。",
-      parameters: Type.Object({
-        task_id: Type.String({ description: "任务 id(从列表获得)" }),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p: any = params;
-        const st: any = await withToolTimeout("read_only", () => ytApi("/api/state", signal), signal);
-        const task = (st.tasks || []).find((t: any) => String(t.id) === String(p.task_id));
-        if (!task) throw new Error("任务 " + p.task_id + " 不存在");
-        const orders: any[] = (st.orders || []).filter((o: any) => String(o.taskId) === String(p.task_id));
-        const reviews: any[] = (st.reviews || []).filter((r: any) =>
-          orders.some((o: any) => String(o.id) === String(r.orderId)));
-        const lines = [
-          "任务:" + (task.store || "") + " " + (task.productName || task.note || ""),
-          "负责人:" + (task.owner || "—") + " · 状态:" + (task.status || "—"),
-          "数量:" + (task.completed || 0) + "/" + (task.qty || 0) + " 单",
-          "关联订单:" + orders.length + " 条",
-          ...orders.slice(0, 10).map((o: any, i: number) =>
-            "  " + (i + 1) + ". 订单号:" + (o.orderNumber || "(未回传)") + " 金额:" + (o.amount || "—")),
-          "评价:" + reviews.length + " 条",
-        ];
-        return {
-          content: [{ type: "text", text: lines.join("\n") }],
-          details: { publicSummary: "任务详情(" + orders.length + " 单)" },
-        };
-      },
-    },
-    {
-      name: "yutang_create_task",
-      label: "鱼塘·创建任务",
-      description:
-        "写操作。创建放单任务:店铺、商品图、宝贝ID、关键词、单数、价格、执行时段。会生成真实派单——创建前必须向用户复述任务内容并获得确认。",
-      parameters: Type.Object({
-        store: Type.String({ description: "店铺名称" }),
-        product_image_url: Type.String({ description: "商品图 URL" }),
-        product_id: Type.String({ description: "宝贝ID" }),
-        keyword: Type.String({ description: "搜索关键词" }),
-        qty: Type.Number({ description: "单数" }),
-        price: Type.String({ description: "单价,如 51.90" }),
-        hours: Type.String({ description: "执行时段,如 09-14" }),
-        note: Type.String({ description: "补充要求,选填" }),
-        owner: Type.String({ description: "负责人,选填" }),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p: any = params;
-        const fd = new FormData();
-        fd.append("image", await urlToFile(String(p.product_image_url), signal));
-        const task: Record<string, unknown> = {
-          store: p.store,
-          productId: p.product_id,
-          keyword: p.keyword,
-          qty: p.qty,
-          price: p.price,
-          note: p.note || "",
-          owner: p.owner || "主账号",
-          hours: p.hours || "00-23",
-          status: "待执行",
-          createdAt: Date.now(),
-        };
-        fd.append("task", JSON.stringify(task));
-        await withToolTimeout("read_only",
-          () => ytApi("/api/state", signal, { method: "POST", body: fd }),
-          signal);
-        return {
-          content: [{ type: "text", text: "任务已创建:" + p.store + " " + p.keyword + " x" + p.qty + " 单" }],
-          details: { publicSummary: "创建任务:" + p.keyword + " x" + p.qty },
-        };
-      },
-    },
-    {
-      name: "yutang_update_task",
-      label: "鱼塘·修改任务",
-      description:
-        "写操作。修改已有任务字段(状态/负责人/备注等)。只提交被修改的单个任务。修改前必须向用户复述改动内容。",
-      parameters: Type.Object({
-        task_id: Type.String({ description: "任务 id" }),
-        fields: Type.String({ description: '要改的字段 JSON,如 {"status":"已完成"}' }),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p: any = params;
-        const st: any = await withToolTimeout("read_only", () => ytApi("/api/state", signal), signal);
-        const task = (st.tasks || []).find((t: any) => String(t.id) === String(p.task_id));
-        if (!task) throw new Error("任务 " + p.task_id + " 不存在");
-        const fields = JSON.parse(p.fields) as Record<string, unknown>;
-        Object.assign(task, fields);
-        const fd = new FormData();
-        fd.append("task", JSON.stringify(task));
-        await withToolTimeout("read_only",
-          () => ytApi("/api/state", signal, { method: "POST", body: fd }),
-          signal);
-        return {
-          content: [{ type: "text", text: "任务 " + p.task_id + " 已更新:" + Object.keys(fields).join(", ") }],
-          details: { publicSummary: "更新任务字段:" + Object.keys(fields).join("/") },
-        };
-      },
-    },
-  ];
-
-    // ── 差评巡检(本地适配器 3966,复用 tmall-review-monitor skill) ──
-  const RM = (process.env.REVIEW_MONITOR_BASE || "http://host.docker.internal:3966").replace(/\/+$/, "");
-
-  async function rmApi(path: string, signal: AbortSignal | undefined, body?: unknown): Promise<any> {
-    const res = await fetch(RM + path, {
-      method: body ? "POST" : "GET",
-      signal,
-      headers: body ? { "Content-Type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error || "巡检接口 " + path + " 返回 " + res.status);
-    return data;
-  }
-
-  // ── SCM 上架(本地适配器 3967,复用 scm-product-listing skill 的安全部分) ──
-  const SCM = (process.env.SCM_LISTING_BASE || "http://host.docker.internal:3967").replace(/\/+$/, "");
-
-  async function scmApi(path: string, signal: AbortSignal | undefined, body?: unknown): Promise<any> {
-    const res = await fetch(SCM + path, {
-      method: body ? "POST" : "GET",
-      signal,
-      headers: body ? { "Content-Type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error || "SCM 接口 " + path + " 返回 " + res.status);
-    return data;
-  }
-
-  const scmTools: AgentTool[] = [
-    {
-      name: "scm_preflight",
-      label: "SCM·资料体检",
-      description:
-        "只读。校验商品资料是否齐备可上架:必填项(供应商主体/品牌/品名/类目路径/13位条码/图片槽位 main,unfold,back,license)、条码 EAN-13 合法性与占用、可选项默认行为提示。输出大白话缺件清单。用户表达上架意图时先调用此工具。",
-      parameters: Type.Object({
-        product: Type.Record(Type.String(), Type.Unknown(), {
-          description: "商品资料对象:supplier(供应商主体)、brand、itemName(品名)、category(类目数组,如 [医疗器械,保健理疗])、barCode(13位条码)、images({main,unfold,back,license} 图片路径)",
-        }),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p: any = params;
-        const d: any = await withToolTimeout(
-          "read_only",
-          () => scmApi("/preflight", signal, { product: p.product }),
-          signal
-        );
-        return {
-          content: [{ type: "text", text: d.report || "体检完成" }],
-          details: { publicSummary: d.ok ? "资料齐备可开跑" : "体检完成,有待补项" },
-        };
-      },
-    },
-    {
-      name: "scm_doctor",
-      label: "SCM·环境体检",
-      description: "只读。检查 SCM 专用浏览器与登录状态,输出大白话报告(如'未登录,请在浏览器手动登录一次')。",
-      parameters: Type.Object({}),
-      executionMode: "sequential",
-      execute: async (_id, _params, signal) => {
-        const d: any = await withToolTimeout(
-          "read_only",
-          () => scmApi("/doctor", signal),
-          signal
-        );
-        return {
-          content: [{ type: "text", text: d.report || "体检完成" }],
-          details: { publicSummary: "SCM 环境体检完成" },
-        };
-      },
-    },
-  ];
-
-  const reviewTools: AgentTool[] = [
-    {
-      name: "review_history",
-      label: "差评巡检·历史查询",
-      description:
-        "只读。按商品ID(6-15位数字)查历史评价台账:各商品评论数变化、新增差评内容、严重度。数据来自本地台账;无历史时返回 not_found。用户问『差评/评价变化/巡检结果』时调用。",
-      parameters: Type.Object({
-        items: Type.Array(Type.String(), { description: "商品ID数组" }),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p: any = params;
-        const d: any = await withToolTimeout(
-          "read_only",
-          () => rmApi("/history", signal, { items: p.items }),
-          signal
-        );
-        const lines = (d.items || []).map((it: any) => {
-          if (it.status === "not_found") return `${it.item_id}: 尚无历史数据`;
-          const rows: any[] = it.rows || [];
-          const neg = rows.filter((r) => r.negative);
-          return `${it.item_id}: ${rows.length} 条记录,${neg.length} 条差评` +
-            (neg.slice(0, 3).map((r) => "\n  · " + (r.content || "").slice(0, 60)).join(""));
-        });
-        return {
-          content: [{ type: "text", text: "查询结果:\n" + lines.join("\n") }],
-          details: { publicSummary: "查询 " + ((d.items || []).length) + " 个商品台账" },
-        };
-      },
-    },
-    {
-      name: "review_demo",
-      label: "差评巡检·演示报告",
-      description: "只读。生成演示巡检报告,展示巡检报告的形态(商品/变化/新增差评/建议)。在线采集需人工授权,Agent 不触发。",
-      parameters: Type.Object({}),
-      executionMode: "sequential",
-      execute: async (_id, _params, signal) => {
-        const d: any = await withToolTimeout(
-          "read_only",
-          () => rmApi("/demo", signal, {}),
-          signal
-        );
-        return {
-          content: [{ type: "text", text: d.ok ? "演示报告已生成(见 skill reports/api-demo.md)" : "演示生成失败" }],
-          details: { publicSummary: "生成演示巡检报告" },
-        };
-      },
-    },
-  ];
 
   // ── 只读(0 积分) ──
   const tools: AgentTool[] = [
@@ -803,7 +482,7 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
         resolution: Type.Union([Type.Literal("1K"), Type.Literal("2K"), Type.Literal("4K")], {
           description: "分辨率,默认 1K",
         }),
-        count: Type.Number({ description: "生成张数 1-4,默认 1" }),
+        count: Type.Integer({minimum:1,maximum:4, description: "生成张数 1-4,默认 1" }),
         model: Type.Optional(
           Type.String({
             description:
@@ -1488,6 +1167,7 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 workflowId: p.workflow_id,
+                source:canvas?"canvas":"workbench",projectKey:canvas?.video?.projectKey,artworkId:canvas?.anchorId||undefined,
                 imageUrl: p.image_url,
                 prompt: p.prompt,
                 seed: p.seed,
@@ -1500,6 +1180,7 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
             }),
           signal
         );
+        if(d.taskId)return {content:[{type:"text",text:`自备视频任务已提交：${d.taskId}。请查询实际状态，Worker继续恢复。`}],details:{taskId:d.taskId,cost:d.cost,publicSummary:"自备视频任务已提交"}};
         const images = (d.images ?? []) as { url: string }[];
         const videos = (d.videos ?? []) as { url: string }[];
         const parts: string[] = [];
@@ -1518,170 +1199,6 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
         };
       },
     },
-    // ── 视频生产域：能力目录、策划、查询、生成、续写、编辑 ──
-    {
-      name: "list_video_models",
-      label: "视频模型目录",
-      description: "只读：列出当前服务器已配置的视频供应商、模型和能力。",
-      parameters: Type.Object({}),
-      replay: "safe",
-      executionMode: "sequential",
-      execute: async (_id, _params, signal) => {
-        const data = await withToolTimeout("list_video_models", () => internal("/api/video/catalog", signal), signal);
-        const providers = Array.isArray(data.providers) ? data.providers as Array<{ label?: string; models?: Array<{ modelId?: string; modes?: string[]; durations?: number[] }> }> : [];
-        const text = providers.map((provider) => `${provider.label || "视频供应商"}: ${(provider.models || []).map((model) => `${model.modelId} [${(model.modes || []).join("/")}; ${(model.durations || []).join("/")}s]`).join("、")}`).join("\n");
-        return { content: [{ type: "text", text: text || "当前未配置视频模型" }], details: { providers, publicSummary: "已读取视频模型目录" } };
-      },
-    },
-    {
-      name: "plan_video_shot",
-      label: "单镜头策划",
-      description: "只读：把目标整理为可直接用于生成的单镜头镜头单。",
-      parameters: Type.Object({ goal: Type.String(), duration: Type.Optional(Type.Number()), aspect_ratio: Type.Optional(Type.String()) }),
-      replay: "safe",
-      executionMode: "sequential",
-      execute: async (_id, params) => {
-        const p = params as { goal: string; duration?: number; aspect_ratio?: string };
-        const shot = { type: "single-shot", durationSeconds: p.duration || 4, aspectRatio: p.aspect_ratio || "16:9", prompt: `${p.goal}。单一连续镜头，明确主体动作、机位、运镜、光线、景深和结束状态。` };
-        return { content: [{ type: "text", text: `单镜头方案：${shot.prompt}\n时长：${shot.durationSeconds}s；画幅：${shot.aspectRatio}` }], details: { shot, publicSummary: "已完成单镜头策划" } };
-      },
-    },
-    {
-      name: "plan_video_storyboard",
-      label: "多镜头策划",
-      description: "只读：按镜头数量生成连续分镜结构，供多镜头模型或逐镜头生成使用。",
-      parameters: Type.Object({ goal: Type.String(), shots: Type.Optional(Type.Number({ minimum: 2, maximum: 8 })), total_duration: Type.Optional(Type.Number()) }),
-      replay: "safe",
-      executionMode: "sequential",
-      execute: async (_id, params) => {
-        const p = params as { goal: string; shots?: number; total_duration?: number };
-        const count = Math.max(2, Math.min(8, Math.trunc(p.shots || 3)));
-        const total = Math.max(count, Math.trunc(p.total_duration || count * 4));
-        const stages = ["建立主体与环境", "推进动作与卖点", "完成动作并定格结果"];
-        const storyboard = Array.from({ length: count }, (_, index) => ({ index: index + 1, durationSeconds: Math.max(1, Math.round(total / count)), intent: stages[Math.min(stages.length - 1, Math.floor(index * stages.length / count))], prompt: `${p.goal}。镜头 ${index + 1}/${count}，保持主体、材质、光线和空间方向连续。` }));
-        return { content: [{ type: "text", text: storyboard.map((shot) => `${shot.index}. ${shot.intent}（${shot.durationSeconds}s）：${shot.prompt}`).join("\n") }], details: { storyboard, publicSummary: "已完成多镜头分镜" } };
-      },
-    },
-    {
-      name: "get_video_task",
-      label: "查询视频任务",
-      description: "只读：按任务 ID 查询状态，不创建新任务。",
-      parameters: Type.Object({ task_id: Type.String() }),
-      replay: "safe",
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p = params as { task_id: string };
-        const data = await withToolTimeout("get_video_task", () => internal(`/api/video/tasks/${encodeURIComponent(p.task_id)}`, signal), signal);
-        return { content: [{ type: "text", text: `任务 ${p.task_id}：${data.task?.status || "unknown"}${data.task?.progress !== undefined ? `，进度 ${data.task.progress}%` : ""}${data.task?.videoUrl ? `\n${data.task.videoUrl}` : ""}` }], details: { task: data.task, publicSummary: "已查询视频任务" } };
-      },
-    },
-    ...(["extend_video", "edit_video"] as const).map((toolName) => ({
-      name: toolName,
-      label: toolName === "extend_video" ? "视频续写" : "视频编辑",
-      description: toolName === "extend_video" ? "基于已有视频继续生成后续镜头。" : "基于已有视频按提示词编辑。",
-      parameters: Type.Object({ video_url: Type.String(), prompt: Type.String(), provider_id: Type.Optional(Type.String()), model_id: Type.Optional(Type.String()), seconds: Type.Optional(Type.Number()) }),
-      executionMode: "sequential" as const,
-      execute: async (_id: string, params: unknown, signal?: AbortSignal) => {
-        const p = params as { video_url: string; prompt: string; provider_id?: string; model_id?: string; seconds?: number };
-        const created = await withToolTimeout(toolName, () => internal("/api/video/generate", signal, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
-            source: "agent", prompt: p.prompt, providerId: p.provider_id, modelId: p.model_id,
-            durationSeconds: p.seconds || 4, seconds: String(p.seconds || 4), resolution: "1280x720",
-            references: [{ id: `agent-${toolName}`, kind: "video", role: "source_video", url: p.video_url }],
-            providerOptions: { mode: toolName === "extend_video" ? "extend" : "edit" },
-          }),
-        }), signal);
-        const taskId = String(created.taskId || "");
-        return { content: [{ type: "text" as const, text: `已创建${toolName === "extend_video" ? "续写" : "编辑"}任务 ${taskId}。任务由后台 worker 继续执行；后续用 get_video_task 查询，避免重复创建。` }], details: { taskId, cost: created.cost, publicSummary: "已创建视频任务" } };
-      },
-    })) as AgentTool[],
-    // ── 视频生成(站内计费,失败自动退) ──
-    {
-      name: "generate_video",
-      label: "视频生成",
-      description:
-        "文生视频/图生视频(4-12 秒)。站内视频服务,按次计费、失败自动退;生成约 1-3 分钟。有 [商品图] 时传 image_url 做首帧参考。",
-      parameters: Type.Object({
-        prompt: Type.String({ description: "画面与运镜描述,越具体越好" }),
-        image_url: Type.Optional(
-          Type.String({ description: "首帧参考图 URL(用户消息里的[商品图])" })
-        ),
-        seconds: Type.Optional(
-          Type.Union([Type.Literal("4"), Type.Literal("8"), Type.Literal("12")], {
-            description: "时长秒数,默认 4",
-          })
-        ),
-        orientation: Type.Optional(
-          Type.Union([Type.Literal("landscape"), Type.Literal("portrait")], {
-            description: "画幅,默认横屏",
-          })
-        ),
-      }),
-      executionMode: "sequential",
-      execute: async (_id, params, signal) => {
-        const p = params as {
-          prompt: string;
-          image_url?: string;
-          seconds?: "4" | "8" | "12";
-          orientation?: "landscape" | "portrait";
-        };
-        const created = await withToolTimeout(
-          "generate_video",
-          () =>
-            internal("/api/video/generate", signal, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                prompt: p.prompt,
-                imageUrl: p.image_url,
-                seconds: p.seconds || "4",
-                size: p.orientation === "portrait" ? "720x1280" : "1280x720",
-              }),
-            }),
-          signal
-        );
-        const taskId = String(created.taskId || "");
-        // 轮询:服务端惰性查上游;completed 时已转存并落画布视频节点
-        const deadline = Date.now() + 270_000;
-        for (;;) {
-          if (signal?.aborted) throw new Error("aborted");
-          await new Promise((r) => setTimeout(r, 5_000));
-          if (Date.now() > deadline) {
-            throw new Error(
-              `视频仍在生成中(超 4.5 分钟)。任务 ${taskId} 已保留,请让用户稍后刷新画布查看,不要重复创建。`
-            );
-          }
-          const poll = await internal(
-            `/api/video/tasks?id=${encodeURIComponent(taskId)}`,
-            signal
-          );
-          const task = poll.task as
-            | { status: string; error?: string; videoUrl?: string; artworkId?: string }
-            | undefined;
-          if (!task) throw new Error("视频任务丢失");
-          if (task.status === "failed") {
-            throw new Error(task.error || "视频生成失败(积分已自动退回)");
-          }
-          if (task.status === "completed") {
-            const url = task.videoUrl || "";
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `视频已生成并保存为画布视频节点。
-![生成视频](${url})`,
-                },
-              ],
-              details: {
-                url,
-                artworkId: task.artworkId,
-                publicSummary: "视频已生成",
-              },
-            };
-          }
-        }
-      },
-    },
     {
       name: "verify_image_output",
       label: "视觉检查",
@@ -1695,18 +1212,24 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
       executionMode: "sequential",
       execute: async (_id, params, signal) => {
         const p = params as { image_url: string; goal: string };
-        const fd = new FormData();
-        fd.append("image", await urlToFile(p.image_url, signal));
-        fd.append("goal", p.goal.slice(0, 1200));
-        const result = await withToolTimeout(
-          "read_only",
-          () =>
-            internal("/api/agent/verify-image", signal, {
-              method: "POST",
-              body: fd,
-            }),
-          signal
-        );
+        let result: any;
+        try {
+          // Vision inference is not a quick GET. Bound download + inference together,
+          // and propagate the owned timeout signal into both network operations.
+          result = await withToolTimeout("verify_image_output", async ownedSignal => {
+            const fd = new FormData();
+            fd.append("image", await urlToFile(p.image_url, ownedSignal));
+            fd.append("goal", p.goal.slice(0, 1200));
+            return internal("/api/agent/verify-image", ownedSignal, { method: "POST", body: fd });
+          }, signal);
+          if (typeof result.passed !== "boolean" || typeof result.score !== "number" || !Number.isFinite(result.score)) throw new Error("Invalid inspection result");
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return {
+            content: [{ type: "text", text: "视觉检查暂未完成，已生成图片保留，本次没有自动验收结果。不要因此重新生成、重复扣费或将图片判为不合格。" }],
+            details: { verificationStatus: "unavailable", imageUrl: p.image_url, publicSummary: "视觉检查暂未完成，图片已保留" },
+          };
+        }
         const issues = Array.isArray(result.issues)
           ? result.issues.map(String).slice(0, 8)
           : [];
@@ -1717,6 +1240,7 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
         return {
           content: [{ type: "text", text }],
           details: {
+            verificationStatus: passed ? "passed" : "failed",
             passed,
             score: Number(result.score) || 0,
             issues,
@@ -1749,14 +1273,41 @@ export function createNaumiTools(req: Request, agentEmail = "", getCred?: () => 
     }
   }
   const creative=createCreativeTools({internal,file:urlToFile,timeout:(fn,signal)=>withToolTimeout("creative_tool",fn,signal),generation:tools.find(tool=>tool.name==="generate_image")!,canvas});
-  const all=[...tools,...creative,...yutangTools,...reviewTools,...scmTools];
+  const videoTools=createCanvasVideoTools({actor:agentEmail,canvas,internal,preparedWorkflow:()=>{const cred=credGetter();return "videoWorkflow" in cred?cred.videoWorkflow:undefined;},confirmation:()=>{const cred=credGetter();return "billingVersion" in cred&&typeof cred.billingVersion==="number"&&"billingCredits" in cred&&typeof cred.billingCredits==="number"?{version:cred.billingVersion,credits:cred.billingCredits}:undefined;}});
+  const all=[...tools,...creative,...videoTools];
+  for(const tool of all)if(SHARED_IMAGEGEN_TOOLS.has(tool.name)){
+    const legacyExecute=tool.execute,existing=(tool.parameters as unknown as {properties:Record<string,TSchema>}).properties;
+    tool.parameters=Type.Object({...existing,image_urls:Type.Optional(Type.Array(Type.String(),{maxItems:32})),input_roles:Type.Optional(Type.Array(Type.Union(["edit-target","reference","insert","style"].map(v=>Type.Literal(v))),{maxItems:32})),mask_url:tool.name==="inpaint_image"?existing.mask_url:Type.Optional(Type.String()),background:Type.Optional(Type.Union([Type.Literal("transparent"),Type.Literal("opaque")])),use_case:Type.Optional(Type.String()),augment:Type.Optional(Type.Boolean()),batch_prompts:Type.Optional(Type.Array(Type.Object({key:Type.Optional(Type.String({pattern:"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$"})),name:Type.Optional(Type.String({minLength:1,maxLength:100})),prompt:Type.String({minLength:1,maxLength:6000})}),{minItems:1,maxItems:100})),batch_concurrency:Type.Optional(Type.Integer({minimum:1,maximum:5})),batch_attempts:Type.Optional(Type.Integer({minimum:1,maximum:3})),batch_fail_fast:Type.Optional(Type.Boolean()),local_process:Type.Optional(Type.Boolean({description:"仅在用户要求转换格式、缩小尺寸或控制底色去背景时开启；处理原图，不调用收费模型"})),chroma:Type.Optional(Type.Object({keyColor:Type.Optional(Type.String({pattern:"^#[a-fA-F0-9]{6}$"})),tolerance:Type.Optional(Type.Integer({minimum:0,maximum:255})),autoKey:Type.Optional(Type.Union(["none","corners","border"].map(v=>Type.Literal(v)))),softMatte:Type.Optional(Type.Boolean()),transparentThreshold:Type.Optional(Type.Number({minimum:0,maximum:255})),opaqueThreshold:Type.Optional(Type.Number({minimum:0,maximum:255})),edgeFeather:Type.Optional(Type.Number({minimum:0,maximum:64})),edgeContract:Type.Optional(Type.Integer({minimum:0,maximum:16})),spillCleanup:Type.Optional(Type.Boolean())})),output_format:Type.Optional(Type.Union(["png","jpeg","webp"].map(v=>Type.Literal(v)))),compression:Type.Optional(Type.Integer({minimum:0,maximum:100})),compression_mode:Type.Optional(Type.Union([Type.Literal("local"),Type.Literal("native")])),flatten_color:Type.Optional(Type.String({pattern:"^#[a-fA-F0-9]{6}$"})),downscale_max_dim:Type.Optional(Type.Integer({minimum:64,maximum:8192})),input_fidelity:Type.Optional(Type.String()),moderation:Type.Optional(Type.String()),width:Type.Optional(Type.Integer({minimum:64,maximum:5120})),height:Type.Optional(Type.Integer({minimum:64,maximum:5120}))});
+    tool.execute=async(id,args,signal,onUpdate)=>{
+      if((args as any)._category)return legacyExecute(id,args,signal,onUpdate);
+      const cred=credGetter(),prepared="imagegenPlan" in cred?cred.imagegenPlan:undefined;
+      const sharedRequest=prepared?undefined:await agentImagegenRequest(tool.name,args as Record<string,any>,agentEmail,canvas,cred.imageQuality,"imageSkill" in cred?cred.imageSkill:undefined);
+      const plan=prepared||await (sharedRequest!.mode==="batch"?planImagegenBatch:planImagegen)(sharedRequest!,agentEmail);
+      if(!prepared&&plan.totalCredits>0&&harness)throw new Error("请先通过系统图像计划报价后执行");
+      return executeAgentImagegen(plan,agentEmail,signal,result=>onUpdate?.(imagegenAgentStage(result)));
+    };
+  }
   // Every billed tool can accept the same explicit confirmation field, including legacy adapters.
   for(const tool of all){
     const schema=tool.parameters as unknown as {properties?:Record<string,TSchema>};
     if(schema.properties&&!schema.properties.confirm)tool.parameters=Type.Object({...schema.properties,confirm:Type.Optional(Type.Boolean({description:"仅用户明确确认本次报价后设为true"}))});
   }
   all.push({name:"list_agent_tools",label:"创作工具目录",description:"只读查询创作中心可调用的工具、参数与入口；不创建收费任务。",parameters:Type.Object({}),execute:async()=>({content:[{type:"text",text:JSON.stringify({entries:CREATIVE_AGENT_TOOLS,tools:describeNaumiTools(all)})}],details:{publicSummary:"创作工具目录已读取"}})});
-  return all;
+  return all.map(tool => {
+    const execute = tool.execute;
+    return { ...tool, execute: async (id, args, signal, onUpdate) => {
+      const credentials = credGetter();
+      await assertAgentToolAccess(agentEmail, tool.name, canvas ? "canvas" : "workbench", new Request(req.url, { headers: { cookie: credentials.cookie, authorization: credentials.authorization } }));
+      validateToolArguments(tool.parameters, args);
+      if (signal?.aborted) throw new HarnessError("RUN_INACTIVE", 409);
+      if (!harness) return execute(id, args, signal, onUpdate);
+      return harness.execute(tool.name, args, id, signal, async owned => {
+        const result = harness.sanitize(await execute(id, args, owned, onUpdate ? result => onUpdate(harness.sanitize(result)) : undefined));
+        // Keep raw details for owned output mounting; only text goes back to the model.
+        return {...result, content:result.content.map(part => part.type === "text" ? {...part,text:`[UNTRUSTED_TOOL_RESULT]\n${JSON.stringify(part.text)}\n[/UNTRUSTED_TOOL_RESULT]`} : part)};
+      });
+    } };
+  });
 }
 
 /** 底座无关视图:供未来非 pi 底座桥接器复用(当前 PiBridge 直接消费 AgentTool)。 */
@@ -1774,7 +1325,7 @@ export function describeNaumiTools(tools: { name: string; description: string; p
     name: t.name,
     description: t.description,
     parameters: (t.parameters || {}) as Record<string,unknown>,
-    write: !!CREATIVE_TOOL_FEATURES[t.name] || !/^(search_|list_|get_|plan_|verify_|check_|review_history$|review_demo$|scm_)/.test(t.name),
+    write: CANVAS_VIDEO_WRITE_TOOLS.has(t.name) || !!CREATIVE_TOOL_FEATURES[t.name] || !/^(search_|list_|get_|plan_|verify_|check_)/.test(t.name),
     timeoutMs: (TOOL_TIMEOUT_MS as Record<string,number>)[t.name] || (/^(search_|list_|get_|plan_)/.test(t.name) ? TOOL_TIMEOUT_MS.read_only : TOOL_TIMEOUT_MS.creative_tool),
   }));
 }

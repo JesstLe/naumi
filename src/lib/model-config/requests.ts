@@ -1,3 +1,6 @@
+import {resolveImageResolution} from "./resolution-fallback";
+import {currentImagegenStep} from "../imagegen/context";
+import {legacyImagegenIntent} from "../imagegen/legacy-intent";
 import {publicUpstreamIds} from "./channel-policy";
 import {assertDisplayResolution} from "./resolution-options";
 import { featureForRequest } from "./feature-path";
@@ -41,10 +44,15 @@ async function requestFacts(request: Request) {
       references = Array.isArray(body.images) ? body.images.length : Array.isArray(body.sourceIds) ? body.sourceIds.length : Array.isArray(body.contextIds) ? body.contextIds.length : body.anchorId ? 1 : body.image || body.imageUrl || body.originalUrl || body.artworkId ? 1 : 0;
     }
   } catch { /* The route owns detailed payload validation; no generation is performed here. */ }
+  // Outpainting always supplies a generated keep-mask internally, even though
+  // its public JSON contains only artworkId/ratio. Bind a mask-capable channel
+  // before quoting, rather than failing inside the expensive edit transport.
+  if (new URL(request.url).pathname === "/api/canvas/expand") body.needsMask = true;
   return { body, references: Math.min(32, references) };
 }
 function imageRatio(width:number,height:number) { const gcd=(a:number,b:number):number=>b?gcd(b,a%b):a; const g=gcd(Math.round(width),Math.round(height)); return `${Math.round(width)/g}:${Math.round(height)/g}`; }
 function purposeFor(path: string): { image?: ModelBinding; text?: ModelBinding; vision?: ModelBinding; video?: ModelBinding; primary: "image" | "text" | "vision" | "video" } {
+  if (path === "/api/packaging-strategy") return { text: "text.generate", primary: "text" };
   if (path === "/api/video/generate") return { video: "video.generate", primary: "video" };
   if (path === "/api/agent") return { text: "agent.text", vision: "agent.vision", primary: "text" };
   if (path.includes("verify-image")) return { vision: "vision.review", primary: "vision" };
@@ -56,6 +64,9 @@ function purposeFor(path: string): { image?: ModelBinding; text?: ModelBinding; 
   return { image: path.includes("cutout") ? "image.cutout" : path.includes("generate-image") ? "image.generate" : "image.edit", primary: "image" };
 }
 export async function withModelRequest<T>(request: Request, run: () => Promise<T>): Promise<T> {
+  const domainPath=new URL(request.url).pathname;
+  // The owned node or previous task supplies its model after domain authorization.
+  if(/^\/api\/canvas\/video-nodes\/[^/]+\/generate$/.test(domainPath)||/^\/api\/video\/tasks\/[^/]+\/retry$/.test(domainPath))return run();
   const [managed, parsed] = await Promise.all([modelConfigurationEnabled(), requestFacts(request)]);
   assertPlatformImageSelection(parsed.body.model, parsed.body.modelId, request.headers.get("x-naumi-feature-model"));
   if (!managed) return run();
@@ -67,7 +78,7 @@ export async function withModelRequest<T>(request: Request, run: () => Promise<T
   if (quotedVersion !== undefined && quotedVersion !== null && quotedVersion !== "" && (!/^[1-9][0-9]{0,15}$/.test(String(quotedVersion)) || Number(quotedVersion) !== snapshot.version)) throw new ModelConfigError("MODEL_CHANGED", "模型配置已更新，请刷新模型列表后重新提交；原输入已保留", 409);
   const feature = featureForRequest(new URL(request.url).pathname, parsed.body);
   const purpose = purposeFor(new URL(request.url).pathname), executor = await getModelExecutor();
-  if (feature === "canvas.image") purpose.image = "image.edit";
+  if (feature === "canvas.image") purpose.image = currentImagegenStep()?.request.inputs.length===0 ? "image.generate" : "image.edit";
   if (feature === "competitor.action" && parsed.body.action !== "analyze") Object.assign(purpose, { image:"image.edit", text:"text.competitor", vision:"vision.reference", primary:"image" });
   const mainFeature = feature === "competitor.action" && parsed.body.action === "analyze" ? undefined : feature;
   const bundle: ExecutionBundle = { modelVersion: snapshot.version, billingVersion: billing.version, primary: purpose.primary };
@@ -95,7 +106,7 @@ export async function withModelRequest<T>(request: Request, run: () => Promise<T
     const option = selectedBusinessOption(snapshot.config, mainFeature, requestedModelId);
     if (option?.parameters?.inputTypes && ((parsed.references > 0 && !option.parameters.inputTypes.includes("image")) || (parsed.body.needsMask && !option.parameters.inputTypes.includes("mask")))) throw new ModelConfigError("MODEL_INCOMPATIBLE", "本功能模型未开放该输入类型", 400);
     const model = snapshot.config.publicModels.find(m => m.id === (preset ? presetPublicId(preset,requestedModelId) : option?.modelId || requestedModelId || featureDefaultModel(snapshot.config,mainFeature,purpose.image)));
-    assertDisplayResolution(model,outputResolution);
+
     const ids=model?publicUpstreamIds(snapshot.config,model):[];
     const upstreams=snapshot.config.upstreamModels.filter(u=>ids.includes(u.id)&&u.enabled&&snapshot.config.providers.some(p=>p.id===u.providerId&&p.enabled));
     const presentation = qualityPresentation(upstreams);
@@ -104,19 +115,29 @@ export async function withModelRequest<T>(request: Request, run: () => Promise<T
     const requestedQuality = String(parsed.body.quality || request.headers.get("x-naumi-image-quality") || "medium");
     const presetParams = preset ? effectiveImageParameters(preset, { quality: requestedQuality, resolution: outputResolution, ratio }) : null;
     const canvasRequest = parsed.body.origin === "canvas" || new URL(request.url).pathname.startsWith("/api/canvas/");
-    if (canvasRequest && presetParams && parsed.body.resolution && (!presetParams.nativeResolution || !presetParams.nativeRatio)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未核验该尺寸与比例组合，请选择已开放参数", 400);
+
     const effectiveQuality = presetParams?.effective.quality || requestedQuality;
     if ((option || presentation) && (parsed.body.quality || request.headers.get("x-naumi-image-quality")) && qualities.length && !qualities.includes(requestedQuality as any)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选功能模型不支持该质量，不会静默退档", 400);
     const defaultQuality = qualities.some(q => q === (process.env.OPENAI_IMAGE_QUALITY || "medium")) ? process.env.OPENAI_IMAGE_QUALITY || "medium" : qualities[0] || process.env.OPENAI_IMAGE_QUALITY || "medium";
-    if (!model?.displayResolutions && option?.parameters?.resolutions?.length && !option.parameters.resolutions.includes(outputResolution as any)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未开放该尺寸", 400);
+
     const native = presetParams ? presetParams.nativeResolution : !upstreams.some(u=>u.parameterMap.resolutionPolicy) && ["1K", "2K", "4K"].includes(outputResolution) && upstreams.some(u => u.capabilities.nativeResolutions.includes(outputResolution as "1K" | "2K" | "4K"));
     const needsEdit = purpose.image === "image.edit" || purpose.image === "image.cutout" || parsed.references > 0;
     const needsText = new URL(request.url).pathname.includes("/canvas/image-tasks");
     const task = String(parsed.body.taskType || parsed.body.task || "");
     const facts: ModelFacts = { task: ["draft", "product", "detail", "layout"].includes(task) ? task as ModelFacts["task"] : needsText ? "layout" : "product", quality: qualities.includes(effectiveQuality as any) ? effectiveQuality : defaultQuality, resolution: native ? outputResolution : "1K", requestedResolution:outputResolution, ratio, needsEdit, preserveIdentity: needsEdit, needsText, nativeResolution: native && outputResolution !== "1K", references: parsed.references, quantity: 1, inputLength: String(parsed.body.prompt || parsed.body.text || "").length };
+    const advanced=currentImagegenStep();
+    const inferred=advanced?.intent||legacyImagegenIntent(parsed.body,parsed.references);
+    if(advanced||inferred?.background||inferred?.conflicts.length)facts.imagegenRequirements=advanced?.intent||inferred!;
     facts.needsMask = !!parsed.body.needsMask || new URL(request.url).pathname.includes("/canvas/image-tasks");
     if (presetParams) { facts.quality = requestedQuality; facts.resolution = outputResolution; }
-    bundle.image = await executor.resolve({ scopeSystem:parsed.body.origin==="canvas"?"canvas":undefined, feature: mainFeature, binding: purpose.image, requestedModelId, snapshot, billing, facts });
+    const allowResolutionFallback = !accepted && !(Number(parsed.body.targetWidth)>0 && Number(parsed.body.targetHeight)>0);
+    const choice=allowResolutionFallback ? resolveImageResolution(snapshot.config,model?.id,outputResolution,mainFeature,ratio,{snapshot,billing,facts,options:{trustedOrigins:(process.env.MODEL_CONFIG_TRUSTED_ORIGINS||"").split(/[\s,]+/).filter(Boolean)}}) : undefined;
+    const effectiveResolution=choice?.effective||outputResolution;
+    assertDisplayResolution(model,effectiveResolution);
+    if (!model?.displayResolutions && option?.parameters?.resolutions?.length && !option.parameters.resolutions.includes(effectiveResolution as any)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未开放该尺寸", 400);
+    const effectivePreset=preset?effectiveImageParameters(preset,{quality:requestedQuality,resolution:effectiveResolution,ratio}):null;
+    if (canvasRequest && effectivePreset && parsed.body.resolution && (!effectivePreset.nativeResolution||!effectivePreset.nativeRatio))throw new ModelConfigError("MODEL_INCOMPATIBLE","所选模型未核验该尺寸与比例组合，请选择已开放参数",400);
+    bundle.image = await executor.resolve({ allowResolutionFallback, requestedParameters:advanced?.requestedParameters, scopeSystem:parsed.body.origin==="canvas"?"canvas":undefined, feature: mainFeature, binding: purpose.image, requestedModelId, snapshot, billing, facts });
   }
   const requestedTextModelId = requestedFeatureModel(mainFeature, purpose.primary === "text" || purpose.primary === "vision" ? request.headers.get("x-naumi-feature-model")?.trim() || request.headers.get("x-naumi-text-model")?.trim() || String(parsed.body.modelId || parsed.body.model || "").trim() || undefined : undefined);
   if (purpose.video) bundle.video = await executor.resolve({ feature, binding: purpose.video, requestedModelId: request.headers.get("x-naumi-feature-model")?.trim() || parsed.body.modelId || undefined, snapshot, billing });

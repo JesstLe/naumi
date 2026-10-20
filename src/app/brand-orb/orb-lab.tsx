@@ -1,4 +1,5 @@
 "use client";
+import { CachedImage } from "@/components/cached-image";
 
 import { useState } from "react";
 import Link from "next/link";
@@ -22,7 +23,7 @@ export function OrbLab() {
       <header className={styles.header}>
         <Link href="/" className={styles.brand} aria-label={`${brand.name} 首页`}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={brand.logo} width={34} height={34} alt="" />
+          <CachedImage src={brand.logo} width={34} height={34} alt="" />
           {!brand.logoHasText && <span>{brand.name}</span>}
         </Link>
         <span className={styles.headerTag}>DESIGN LAB <span>/</span> 01</span>
@@ -58,7 +59,7 @@ export function OrbLab() {
             </div>
           </section>
           <section className={styles.controlSection} aria-labelledby="orb-expressions">
-            <div className={styles.sectionTitle}><h2 id="orb-expressions">表情</h2><span>02 / EXPRESSION</span></div>
+            <div className={styles.sectionTitle}><h2 id="orb-expressions">表情</h2><span>{ORB_STATES.length} / EXPRESSIONS</span></div>
             <div className={styles.states}>
               {ORB_STATES.map(item => <button type="button" key={item.key} onClick={() => setState(item.key)} aria-pressed={state === item.key} className={state === item.key ? styles.selectedState : ""}>
                 <div className={styles.miniOrb}><NaumiOrb state={item.key} theme={theme} thumbnail label={`${item.label}缩略图`} /></div>

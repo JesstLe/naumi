@@ -1,4 +1,9 @@
 "use client";
+import { readBrowserImage } from "@/lib/browser-image-cache";
+import { browserImageArchive } from "@/lib/browser-image-archive";
+import { CachedImage } from "@/components/cached-image";
+
+import { isHostedImageUrl } from "@/lib/media-url";
 import {toolSourceUrl, toolImageError} from "@/lib/tool-ui";
 import {useImageResolutions} from "@/lib/model-config/resolution-client";
 import {useFeatureBilling} from "@/lib/billing/preview";
@@ -9,7 +14,8 @@ import { cdnUrl } from "@/lib/cdn";
 import { takePendingRefs } from "@/lib/pending-refs";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
+import { useWorkspaceRouter as useRouter } from "@/lib/desktop/navigation";
 import {
   Loader2,
   Sparkles,
@@ -74,7 +80,7 @@ const RATIO_ASPECT: Record<string, string> = {
 };
 
 const MAX_UPLOAD = 12 * 1024 * 1024;
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 16;
 type ImageModelOption = { id: string; label: string; supportsEdit: boolean; creditHint?: string };
 
 export function GenerateClient({
@@ -152,7 +158,7 @@ export function GenerateClient({
   const [sourceLoading, setSourceLoading] = useState(false);
   const previewUrls = useRef<string[]>([]);
   previewUrls.current = filePreviews;
-  const baseNoticeTimer = useRef<ReturnType<typeof setTimeout>>();
+  const baseNoticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   function cancelBaseLoad() {
     sourceEpoch.current++;
     baseController.current?.abort();
@@ -206,12 +212,7 @@ export function GenerateClient({
     setSourceLoading(true);
     setError(null);
     try {
-      const res = await fetch(
-        `/api/download?u=${encodeURIComponent(url)}&n=${encodeURIComponent(name)}`,
-        {headers: await authHeader(), signal: controller.signal}
-      );
-      if (!res.ok) throw new Error("download failed");
-      const blob = await res.blob();
+      const blob = await readBrowserImage(url,controller.signal);
       const file = new File([blob], name, { type: blob.type || "image/png" });
       if (toolImageError(file, MAX_UPLOAD)) throw new Error("invalid image");
       if (sourceEpoch.current !== epoch || controller.signal.aborted) return false;
@@ -278,7 +279,7 @@ export function GenerateClient({
         ]);
         // 做同款:若模板带了白底原图(作品转模板时存的 sourceImage)→ 载入左侧产品图,
         // 让用户在白底原图上直接做同款;库模板没有 sourceImage 则产品图留空、自行上传。
-        if (tpl.sourceImage && /^https?:\/\//.test(tpl.sourceImage)) {
+        if (tpl.sourceImage && isHostedImageUrl(tpl.sourceImage)) {
           setParentId(""); // 模板原图是血缘根
           void loadBaseImage(tpl.sourceImage, "template.png");
         }
@@ -475,13 +476,7 @@ export function GenerateClient({
     if (!items.length) return;
     setRecZipping(true);
     try {
-      const res = await fetch("/api/suite/download", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(await authHeader()) },
-        body: JSON.stringify({ items }),
-      });
-      if (!res.ok) throw new Error("zip failed");
-      const blob = await res.blob();
+      const blob = await browserImageArchive(items);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -711,7 +706,7 @@ export function GenerateClient({
                     className="relative h-16 w-16 overflow-hidden rounded-lg border border-border"
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
+                    <CachedImage
                       src={src}
                       alt={`${t("gen.removeImage")} ${i + 1}`}
                       onClick={() =>
@@ -1009,7 +1004,7 @@ export function GenerateClient({
                       {shownRec.source ? (
                         <>
                           {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
+                          <CachedImage
                             src={shownRec.source}
                             alt={locale === "en" ? "Source" : "原图"}
                             onClick={() =>
@@ -1047,7 +1042,7 @@ export function GenerateClient({
                     </span>
                     <div className="relative flex flex-1 items-center justify-center overflow-hidden rounded-[13px] border border-c-border bg-c-subtle2">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
+                      <CachedImage
                         src={cdnUrl(shownRec.url)}
                         alt={locale === "en" ? "Result" : "成品"}
                         onClick={() =>

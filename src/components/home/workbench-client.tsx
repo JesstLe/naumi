@@ -1,9 +1,16 @@
 "use client";
+import { CachedImage } from "@/components/cached-image";
+import { downloadImage } from "@/lib/download";
+import { useFeatureAccess, FeatureVisible } from "@/lib/feature-access/client";
+
+import { agentMediaUrl } from "@/lib/agent/media-policy";
+import { loadAccountSnapshot, invalidateBrowserData } from "@/lib/browser-data-cache";
 import {toolImageError} from "@/lib/tool-ui";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
+import { useWorkspaceRouter as useRouter } from "@/lib/desktop/navigation";
 import {
   ArrowRight,
   ArrowUp,
@@ -23,6 +30,8 @@ import {
 import { cdnUrl } from "@/lib/cdn";
 import { toolBySlug, type ToolMeta } from "@/lib/tool-meta";
 import { Media } from "@/components/media";
+import { SkillBook } from "@/components/image-skills/skill-book";
+import type { ImageSkill } from "@/lib/image-skills/catalog";
 import { TextModelSelect } from "@/components/ui/text-model-select";
 import {
   WorkbenchSessions,
@@ -125,7 +134,7 @@ function AssistantImage({
   return (
     <span className="group/img my-1 block w-fit">
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
+      <CachedImage
         src={url}
         alt={alt}
         onClick={() => onPreview(url)}
@@ -133,15 +142,15 @@ function AssistantImage({
       />
       {/* 移动端:静态显示在图下;桌面端:悬浮图片底部 */}
       <span className="mt-1.5 flex flex-wrap items-center gap-1.5 sm:absolute sm:inset-x-2 sm:bottom-2 sm:mt-0 sm:hidden sm:group-hover/img:flex">
-        <button type="button" onClick={() => void go("canvas")} disabled={waiting} className={actionBtn}>
+        <FeatureVisible feature="canvas"><button type="button" onClick={() => void go("canvas")} disabled={waiting} className={actionBtn}>
           送画布
-        </button>
-        <button type="button" onClick={() => void go("iterate")} disabled={waiting} className={actionBtn}>
+        </button></FeatureVisible>
+        <FeatureVisible feature="generate"><button type="button" onClick={() => void go("iterate")} disabled={waiting} className={actionBtn}>
           再生成
-        </button>
-        <a href={url} download target="_blank" rel="noreferrer" className={actionBtn}>
+        </button></FeatureVisible>
+        <button type="button" onClick={()=>void downloadImage(url)} className={actionBtn}>
           下载
-        </a>
+        </button>
       </span>
       {hint && (
         <span className="mt-1 block text-[11px] text-c-text3">{hint}</span>
@@ -163,7 +172,7 @@ function ImageLightbox({ url, onClose }: { url: string; onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm nv-fade-in" onClick={onClose}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
+      <CachedImage
         src={url}
         alt=""
         onClick={(e) => e.stopPropagation()}
@@ -175,9 +184,7 @@ function ImageLightbox({ url, onClose }: { url: string; onClose: () => void }) {
       >
         <a
           href={url}
-          download
-          target="_blank"
-          rel="noreferrer"
+          onClick={event=>{event.preventDefault();void downloadImage(url);}}
           className="rounded-full border border-white/25 bg-white/10 px-4 py-2 text-[12.5px] font-medium text-white transition-colors hover:bg-white/20"
         >
           下载原图
@@ -210,7 +217,7 @@ function renderContent(
 ) {
   return content.split("\n").map((line, i) => {
     const m = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
-    if (m) {
+    if (m && agentMediaUrl(m[2])) {
       // 视频扩展名的 markdown "图"按视频渲染
       if (/\.(mp4|webm|mov|m4v)(\?|$)/i.test(m[2])) {
         return (
@@ -234,7 +241,7 @@ function renderContent(
       );
     }
     const vlink = line.match(/^视频链接\s*[:：]\s*(\S+)$/);
-    if (vlink && /\.(mp4|webm|mov|m4v)(\?|$)/i.test(vlink[1])) {
+    if (vlink && agentMediaUrl(vlink[1]) && /\.(mp4|webm|mov|m4v)(\?|$)/i.test(vlink[1])) {
       return (
         <span key={i} className="my-1 block w-fit space-y-1">
           {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
@@ -252,10 +259,10 @@ function renderContent(
       );
     }
     const ref = line.match(/^\[商品图\]\s*(\S+)$/);
-    if (ref) {
+    if (ref && agentMediaUrl(ref[1])) {
       return (
         // eslint-disable-next-line @next/next/no-img-element
-        <img
+        <CachedImage
           key={i}
           src={ref[1]}
           alt="商品图"
@@ -273,6 +280,7 @@ function renderContent(
 }
 
 export function WorkbenchClient() {
+  const { can, canPage } = useFeatureAccess();
   const { t, locale } = useI18n();
   const { user, ready, remaining } = useAuth();
   const { openAuth } = useAuthModal();
@@ -298,6 +306,7 @@ export function WorkbenchClient() {
   // ── 对话状态 ──
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
+  const [imageSkill, setImageSkill] = useState<ImageSkill | null>(null);
   const [busy, setBusy] = useState(false);
   const [running, setRunning] = useState(false);
   const [interject, setInterject] = useState("");
@@ -361,39 +370,25 @@ export function WorkbenchClient() {
     );
   }, [locale]);
 
-  // 拉作品:最近 8 张 + 统计(今日生成 / 累计作品)
+  // Summary key contains day bounds, so yesterday's counts cannot be reused.
   useEffect(() => {
-    if (!user?.email) {
-      setRecent(null);
-      setStats({ today: 0, total: 0 });
-      return;
-    }
+    setRecent(null); setStats({ today: 0, total: 0 }); artworkIdRef.current = {};
+    if (!ready || !user?.email) return;
     let cancelled = false;
-    (async () => {
-      try {
-        const r = await fetch(
-          `/api/account?email=${encodeURIComponent(user.email)}`,
-          { headers: await authHeader() }
-        );
-        if (!r.ok || cancelled) return;
-        const d = await r.json();
-        const arts = (d.artworks ?? []) as RecentWork[];
-        if (cancelled) return;
-        const done = arts.filter((a) => a.image && a.status !== "failed");
-        const todayStr = new Date().toDateString();
-        const today = done.filter(
-          (a) => a.createdAt && new Date(a.createdAt).toDateString() === todayStr
-        ).length;
-        setStats({ today, total: done.length });
-        setRecent(done.slice(0, 8));
-      } catch {
-        if (!cancelled) setRecent([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
+    const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+    const query = new URLSearchParams({ view: "workbench", dayStart: dayStart.toISOString(), dayEnd: dayEnd.toISOString() });
+    const apply = (d: { artworks: RecentWork[]; stats?: { today: number; total: number } }) => {
+      if (cancelled) return;
+      const done = d.artworks.filter(a => a.image && a.status !== "failed");
+      setStats(d.stats ?? { today: done.filter(a => a.createdAt && new Date(a.createdAt).toDateString() === dayStart.toDateString()).length, total: done.length });
+      setRecent(done.slice(0, 8));
     };
-  }, [user?.email]);
+    loadAccountSnapshot<RecentWork>(user.email, query.toString(), apply).then(apply).catch(() => {
+      if (!cancelled) { setRecent([]); setStats({ today: 0, total: 0 }); }
+    });
+    return () => { cancelled = true; };
+  }, [user?.email, ready]);
 
   // 参考图预览的对象 URL:卸载时回收
   useEffect(() => {
@@ -407,7 +402,7 @@ export function WorkbenchClient() {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [messages]);
 
-  // 从 /templates 重定向或导航「模板」进来时:等客户端内容挂载后滚到模板库锚点
+  // 从 /templates 旧链接重定向进来时:等客户端内容挂载后滚到模板库锚点
   useEffect(() => {
     if (window.location.hash !== "#templates") return;
     const timer = window.setTimeout(() => {
@@ -656,6 +651,7 @@ export function WorkbenchClient() {
   });
 
   async function send(text?: string, attachmentUrls?: string[]) {
+    if (!can("agent")) return;
     const content = (text ?? input).trim();
     if (!content || busy || uploading) return;
     // 未登录:先确认登录态再弹登录框,避免发出去吃 401
@@ -698,6 +694,7 @@ export function WorkbenchClient() {
         },
         body: JSON.stringify({
           message: userMsg.content,
+          skill: imageSkill ? { id: imageSkill.id, revision: imageSkill.revision } : null,
           sessionId: sessionIdRef.current || undefined,
           history,
           // 视觉输入:服务端按模型自动判定,支持时随消息直喂模型
@@ -763,6 +760,7 @@ export function WorkbenchClient() {
               return copy;
             });
           } else if (type === "tool_end") {
+            invalidateBrowserData(user?.email);
             const step = {
               tool: (data.tool as string) || "",
               summary: (data.summary as string) || "执行完成",
@@ -928,6 +926,7 @@ export function WorkbenchClient() {
 
   /** 门户大输入框提交:参考图先上传换 URL,随后同页进入对话(不再跳转)。 */
   async function submitComposer() {
+    if (!can("agent")) return;
     const text = composerText.trim();
     if (!text || composerSubmitting || busy) return;
     setComposerError(null);
@@ -960,7 +959,7 @@ export function WorkbenchClient() {
   }
 
   // ── 对话态(沉浸式:顶条 + 居中消息流 + 底部输入容器) ──
-  if (messages.length > 0 || busy || composerSubmitting) {
+  if (can("agent") && (messages.length > 0 || busy || composerSubmitting)) {
     const userInitial = (user?.name || user?.email || "U").trim().charAt(0).toUpperCase();
     return (
       <div className="relative flex h-[calc(100vh-58px)] flex-col md:h-[calc(100vh-60px)]">
@@ -1130,8 +1129,9 @@ export function WorkbenchClient() {
                 ))}
               </div>
             )}
-            <div className="rounded-[20px] border border-c-border bg-c-card p-2.5 shadow-pop transition-colors focus-within:border-c-border2">
+            <div data-testid="chat-composer" className="rounded-[20px] border border-c-border bg-c-card p-2.5 shadow-pop transition-colors focus-within:border-c-border2">
               <textarea
+                data-testid="chat-textarea"
                 value={input}
                 onPaste={onChatPaste}
                 onChange={(e) => setInput(e.target.value)}
@@ -1146,7 +1146,7 @@ export function WorkbenchClient() {
                 className="max-h-40 w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-relaxed text-c-text outline-none placeholder:text-c-text3"
               />
               <div className="mt-1 flex items-end justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                   <input
                     ref={fileRef}
                     type="file"
@@ -1181,6 +1181,7 @@ export function WorkbenchClient() {
                     )}
                   </button>
                   <TextModelSelect compact />
+                  <SkillBook compact selected={imageSkill} onSelect={setImageSkill} accountKey={user?.email || ""} busy={busy} sessionId={sessionIdRef.current} hasConversation={messages.some(m => m.role === "assistant" && !m.pending && !!m.content)} onUse={prompt => { if (!input.trim()) setInput(prompt); }} />
                 </div>
                 <button
                   type="button"
@@ -1205,7 +1206,7 @@ export function WorkbenchClient() {
 
         {/* 历史会话抽屉(面板内右侧浮层) */}
         <WorkbenchSessions
-          open={sessionsOpen}
+          open={can("agent") && sessionsOpen}
           onClose={() => setSessionsOpen(false)}
           sessions={sessions}
           loading={sessionsLoading}
@@ -1281,14 +1282,14 @@ export function WorkbenchClient() {
           </div>
         </div>
 
-        {/* 大输入框 = Agent 入口:提交后同页进入对话。单行紧凑布局:加号/输入/发送同行,参考图有内容才出附加行 */}
-        <div className="mt-7 rounded-[20px] border border-c-border bg-c-card p-3.5 shadow-pop transition-colors focus-within:border-c-border2">
+        {/* 正文独占整行；附件、Skills、历史与发送留在下方工具栏。 */}
+        <FeatureVisible feature="agent"><div data-testid="dashboard-composer" className="mt-7 rounded-[20px] border border-c-border bg-c-card p-3.5 shadow-pop transition-colors focus-within:border-c-border2">
           {(composerPreviews.length > 0 || composerError) && (
             <div className="mb-2.5 flex flex-wrap items-center gap-2">
               {composerPreviews.map((url, index) => (
                 <span key={url} className="group relative">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
+                  <CachedImage
                     src={url}
                     alt=""
                     className="h-10 w-10 rounded-[10px] border border-c-border object-cover"
@@ -1308,37 +1309,42 @@ export function WorkbenchClient() {
               )}
             </div>
           )}
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              title={t("home.dash.composeAttach")}
-              onClick={() => composerFileRef.current?.click()}
-              className="relative flex h-10 w-10 flex-none items-center justify-center rounded-full border border-dashed border-c-border text-c-text3 transition-colors hover:border-acc hover:text-acc"
-            >
-              <Plus className="h-5 w-5" />
-              {composerFiles.length > 0 && (
-                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-acc px-1 text-[10px] font-bold text-white">
-                  {composerFiles.length}
-                </span>
-              )}
-            </button>
-            <textarea
-              ref={composerTextRef}
-              rows={1}
-              value={composerText}
-              placeholder={t("home.dash.composePlaceholder")}
-              onChange={(e) => {
-                setComposerText(e.target.value);
-                autoGrowTextarea();
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void submitComposer();
-                }
-              }}
-              className="max-h-[150px] min-h-[64px] w-full flex-1 resize-none bg-transparent py-2 text-[14.5px] leading-relaxed text-c-text outline-none placeholder:text-c-text3"
-            />
+          <textarea
+            data-testid="dashboard-textarea"
+            ref={composerTextRef}
+            rows={1}
+            value={composerText}
+            placeholder={t("home.dash.composePlaceholder")}
+            onChange={(e) => {
+              setComposerText(e.target.value);
+              autoGrowTextarea();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void submitComposer();
+              }
+            }}
+            className="max-h-[150px] min-h-[64px] w-full resize-none bg-transparent py-2 text-[14.5px] leading-relaxed text-c-text outline-none placeholder:text-c-text3"
+          />
+          <div className="mt-2 flex items-end justify-between gap-2">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                title={t("home.dash.composeAttach")}
+                onClick={() => composerFileRef.current?.click()}
+                className="relative flex h-10 w-10 flex-none items-center justify-center rounded-full border border-dashed border-c-border text-c-text3 transition-colors hover:border-acc hover:text-acc"
+              >
+                <Plus className="h-5 w-5" />
+                {composerFiles.length > 0 && (
+                  <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-acc px-1 text-[10px] font-bold text-white">
+                    {composerFiles.length}
+                  </span>
+                )}
+              </button>
+              <SkillBook compact selected={imageSkill} onSelect={setImageSkill} accountKey={user?.email || ""} busy={composerSubmitting} onUse={prompt => { if (!composerText.trim()) setComposerText(prompt); composerTextRef.current?.focus(); }} />
+              <button type="button" onClick={() => setSessionsOpen(true)} title={L("历史对话", "History")} aria-label={L("历史对话", "History")} className="flex h-8 w-8 flex-none items-center justify-center rounded-lg text-c-text3 transition-colors hover:bg-secondary hover:text-acc"><History className="h-4 w-4" /></button>
+            </div>
             <button
               type="button"
               aria-label={t("home.dash.composeSend")}
@@ -1361,23 +1367,13 @@ export function WorkbenchClient() {
             hidden
             onChange={(e) => pickComposerFiles(e.target.files)}
           />
-          <div className="mt-1.5 flex items-center justify-end">
-            <button
-              type="button"
-              onClick={() => setSessionsOpen(true)}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[12px] text-c-text3 transition-colors hover:bg-secondary hover:text-acc"
-            >
-              <History className="h-3 w-3" />
-              {L("历史对话", "History")}
-            </button>
-          </div>
-        </div>
+        </div></FeatureVisible>
 
         {/* 快捷工作流 chips */}
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
           {CHIP_SLUGS.map((slug) => {
             const tool = toolBySlug(slug);
-            if (!tool) return null;
+            if (!tool || !canPage(tool.href)) return null;
             return (
               <Link
                 key={slug}
@@ -1398,15 +1394,15 @@ export function WorkbenchClient() {
 
         {/* 图标入口行(原三功能卡并入:生图/套图/画布在此) */}
         <div className="mt-7 flex flex-wrap items-start justify-center gap-x-6 gap-y-4 sm:gap-x-9">
-          {ROW_CUSTOM.slice(0, 1).map((item) => (
+          {ROW_CUSTOM.slice(0, 1).filter(item => canPage(item.href)).map((item) => (
             <IconRowLink key={item.href} href={item.href} label={L(item.title, item.titleEn)} Icon={item.Icon} />
           ))}
           {ROW_TOOLS.map((slug) => {
             const tool = toolBySlug(slug);
-            if (!tool) return null;
+            if (!tool || !canPage(tool.href)) return null;
             return <IconRowLink key={slug} href={tool.href} label={L(tool.key, tool.en)} Icon={tool.Icon} />;
           })}
-          {ROW_CUSTOM.slice(1).map((item) => (
+          {ROW_CUSTOM.slice(1).filter(item => canPage(item.href)).map((item) => (
             <IconRowLink key={item.href} href={item.href} label={L(item.title, item.titleEn)} Icon={item.Icon} />
           ))}
         </div>
@@ -1432,14 +1428,14 @@ export function WorkbenchClient() {
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
           {HOT_SLUGS.map((slug, index) => {
             const tool = toolBySlug(slug);
-            if (!tool) return null;
+            if (!tool || !canPage(tool.href)) return null;
             return <HotToolCard key={slug} tool={tool} tint={HOT_TINTS[index % HOT_TINTS.length]} />;
           })}
         </div>
       </section>
 
       {/* 最近作品(横向滚动条) */}
-      <section className="mt-10">
+      <FeatureVisible feature="works"><section className="mt-10">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold text-c-text">
             {t("home.dash.recentTitle")}
@@ -1491,16 +1487,16 @@ export function WorkbenchClient() {
             {t("home.dash.recentEmpty")}
           </div>
         )}
-      </section>
+      </section></FeatureVisible>
 
-      {/* 模板库:原 /templates 整页收编至此(导航「模板」与旧链接重定向/锚点到这里) */}
+      {/* 模板库:原 /templates 整页收编至此，旧链接重定向/锚点到这里 */}
       <section id="templates" className="mt-10 scroll-mt-20">
-        <TemplatesClient />
+        <FeatureVisible feature="templates"><TemplatesClient /></FeatureVisible>
       </section>
 
       {/* 历史会话抽屉(门户右侧浮层;载入后自动切入对话态) */}
       <WorkbenchSessions
-        open={sessionsOpen}
+        open={can("agent") && sessionsOpen}
         onClose={() => setSessionsOpen(false)}
         sessions={sessions}
         loading={sessionsLoading}
@@ -1521,7 +1517,7 @@ export function WorkbenchClient() {
 }
 
 // 图标行:画布与全部工具不在 tool-meta 里,自定义;其余取 tool-meta 双语标题。
-const ROW_TOOLS = ["generate", "suite", "cutout", "inpaint", "competitors"];
+const ROW_TOOLS = ["studio3d", "generate", "suite", "cutout", "inpaint", "competitors"];
 const ROW_CUSTOM: { href: string; title: string; titleEn: string; Icon: LucideIcon }[] = [
   { href: "/canvas", title: "创作画布", titleEn: "Canvas", Icon: Network },
   { href: "/tools", title: "全部工具", titleEn: "All tools", Icon: LayoutGrid },

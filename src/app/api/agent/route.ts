@@ -1,3 +1,8 @@
+import { observeReleaseRequest, routeAgentToOwner } from "@/lib/release-runtime/http";
+import { releaseRuntimeEnabled, releaseError } from "@/lib/release-runtime/identity";
+import { forwardLegacyAgentSession } from "@/lib/agent/legacy-runtime";
+import { resolveImageSkill } from "@/lib/image-skills/server";
+import { SkillError } from "@/lib/image-skills/catalog";
 import {randomUUID} from "node:crypto";
 import { NextResponse } from "next/server";
 import { withBiRequest } from "@/lib/bi/model-observer";
@@ -13,11 +18,13 @@ import {
   markVisionUnsupported,
   MODEL_ID,
   persistAgentSession,
+  primeAgentSystemPrompt,
   refreshSessionCredentials,
   resolveVisionImages,
 } from "@/lib/agent/runtime";
 import { buildTaskPlan, classifyAgentFailure } from "@/lib/agent/recovery";
 import { requestedTextModel } from "@/lib/text-models";
+import { readHarnessBody, assertHarnessSessionId, harnessErrorResponse, HarnessError } from "@/lib/agent/harness";
 
 // ---------------------------------------------------------------------------
 // Naumi Agent API(常驻会话版):
@@ -40,31 +47,38 @@ async function authedEmail(request: Request): Promise<string | null> {
 }
 
 // ── SSE 流式执行 ───────────────────────────────────────────────────────────
-export async function PUT(request: Request) {
-  return withBiRequest(request, () => handlePut(request));
+async function localPUT(request: Request) {
+  const legacy = await forwardLegacyAgentSession(request);
+  if (legacy) return legacy;
+  try { return await withBiRequest(request, () => handlePut(request)); }
+  catch (error) { if (error instanceof HarnessError) return harnessErrorResponse(error); throw error; }
 }
 async function handlePut(request: Request) {
   const email = await authedEmail(request);
   if (!email) {
     return NextResponse.json({ error: "请先登录后再使用 Agent" }, { status: 401 });
   }
-  const body = (await request.json().catch(() => null)) as {
+  const body = (await readHarnessBody(request)) as {
     message?: string;
     sessionId?: string;
     history?: ChatMsg[];
     images?: string[];
+    skill?: unknown;
   } | null;
   const message = (body?.message ?? "").trim().slice(0, 4000);
   const sessionId =
     (body?.sessionId ?? "").trim().slice(0, 64) ||
     `ag-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
   if(sessionId.startsWith("cv-"))return NextResponse.json({error:"请从画布继续此会话"},{status:400});
+  assertHarnessSessionId(sessionId, "workbench");
   if (!message) {
     return NextResponse.json({ error: "请输入任务内容" }, { status: 400 });
   }
   if (!rateLimit(`agent:${email}`, 20, 600_000)) {
     return NextResponse.json({ error: "请求过于频繁，请稍后再试" }, { status: 429 });
   }
+  let imageSkill;
+  try { imageSkill = await resolveImageSkill(email, body?.skill); } catch (error) { if (error instanceof SkillError) return NextResponse.json({ error: error.message }, { status: error.status }); throw error; }
   const settings = await getOpenAISettings();
   if (!process.env.AGENT_API_KEY && !settings.apiKey) {
     return NextResponse.json({ error: "模型接口未配置" }, { status: 503 });
@@ -101,20 +115,21 @@ async function handlePut(request: Request) {
       authorization: request.headers.get("authorization") ?? "",
       imageQuality: request.headers.get("x-naumi-image-quality") || "medium",
     },
-    modelId
+    modelId, undefined, imageSkill
   );
-  if (session.running) {
+  if (session.running || session.canvasExecuting) {
     return NextResponse.json(
       { error: "当前会话有任务正在执行,请等待完成或插话修正" },
       { status: 409 }
     );
   }
   session.turnId=randomUUID();
+  if (imageSkill) appendSessionEvent(session, "image_skill", { id:imageSkill.id, revision:imageSkill.revision, name:imageSkill.name, turnId:session.turnId });
   const eventCursor = session.events.length;
   if (session.agent.state.messages.length === 0) {
     session.title = message.slice(0, 120) || session.title;
   }
-  appendSessionEvent(session, "plan", { items: buildTaskPlan(message) });
+  appendSessionEvent(session, "plan", { items: buildTaskPlan(message, !!imageSkill?.instructions.includes("name: brand-packaging-strategy")) });
   session.running = true;
   await persistAgentSession(session);
 
@@ -170,7 +185,12 @@ async function handlePut(request: Request) {
                 .join("")
                 .trim()
             : "";
-          send("final", {
+          const failed = lastAssistant && "stopReason" in lastAssistant && ["error", "aborted"].includes(String(lastAssistant.stopReason));
+          if (failed || !reply && !session.events.slice(eventCursor).some(event => event.type === "attention")) {
+            const failure = classifyAgentFailure(new Error(failed && lastAssistant.stopReason === "aborted" ? "任务已停止" : "模型服务未完成本轮请求"));
+            if (!session.events.slice(eventCursor).some(event => event.type === "error")) appendSessionEvent(session, "error", failure);
+            send("error", failure);
+          } else send("final", {
             sessionId,
             reply,
             turns: session.agent.state.messages.length,
@@ -201,6 +221,7 @@ async function handlePut(request: Request) {
           /* already closed */
         }
       };
+      primeAgentSystemPrompt(session, message);
       session.agent
         .prompt(message, visionImages.length ? visionImages : undefined)
         .catch((e) => {
@@ -236,16 +257,21 @@ async function handlePut(request: Request) {
 }
 
 // ── Steering 插话 ──────────────────────────────────────────────────────────
-export async function PATCH(request: Request) {
+async function localPATCH(request: Request) {
+  const legacy = await forwardLegacyAgentSession(request);
+  if (legacy) return legacy;
   const email = await authedEmail(request);
   if (!email) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
-  const body = (await request.json().catch(() => null)) as {
+  let validatedBody;
+  try { validatedBody = await readHarnessBody(request); } catch(error) { return harnessErrorResponse(error); }
+  const body = validatedBody as {
     sessionId?: string;
     message?: string;
   } | null;
   const sessionId = (body?.sessionId ?? "").trim();
+  try { assertHarnessSessionId(sessionId, "workbench"); } catch(error) { return harnessErrorResponse(error); }
   const message = (body?.message ?? "").trim().slice(0, 2000);
   if (!sessionId || !message) {
     return NextResponse.json({ error: "参数不完整" }, { status: 400 });
@@ -267,13 +293,16 @@ export async function PATCH(request: Request) {
 }
 
 // ── 中止 ───────────────────────────────────────────────────────────────────
-export async function DELETE(request: Request) {
+async function localDELETE(request: Request) {
+  const legacy = await forwardLegacyAgentSession(request);
+  if (legacy) return legacy;
   const email = await authedEmail(request);
   if (!email) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
   const url = new URL(request.url);
   const sessionId = (url.searchParams.get("sessionId") ?? "").trim();
+  try { assertHarnessSessionId(sessionId, "workbench"); } catch(error) { return harnessErrorResponse(error); }
   const session = getSession(email, sessionId);
   if (!session) {
     return NextResponse.json({ error: "会话不存在或已过期" }, { status: 404 });
@@ -284,13 +313,16 @@ export async function DELETE(request: Request) {
 }
 
 // ── 事件轮询(降级) ─────────────────────────────────────────────────────────
-export async function GET(request: Request) {
+async function localGET(request: Request) {
+  const legacy = await forwardLegacyAgentSession(request);
+  if (legacy) return legacy;
   const email = await authedEmail(request);
   if (!email) {
     return NextResponse.json({ error: "请先登录" }, { status: 401 });
   }
   const url = new URL(request.url);
   const sessionId = (url.searchParams.get("sessionId") ?? "").trim();
+  try { assertHarnessSessionId(sessionId, "workbench"); } catch(error) { return harnessErrorResponse(error); }
   const since = Number(url.searchParams.get("since") || "0");
   const session = getSession(email, sessionId);
   if (!session) {
@@ -298,25 +330,30 @@ export async function GET(request: Request) {
   }
   refreshSessionCredentials(session, request);
   return NextResponse.json({
-    events: session.events.slice(since),
+    events: session.harness.sanitize(session.events.slice(Number.isInteger(since) && since >= 0 ? since : 0)),
     running: session.running,
     total: session.events.length,
   });
 }
 
 // ── 一次性执行(向后兼容) ─────────────────────────────────────────────────────
-export async function POST(request: Request) {
-  return withBiRequest(request, () => handlePost(request));
+async function localPOST(request: Request) {
+  const legacy = await forwardLegacyAgentSession(request);
+  if (legacy) return legacy;
+  try { return await withBiRequest(request, () => handlePost(request)); }
+  catch (error) { if (error instanceof HarnessError) return harnessErrorResponse(error); throw error; }
 }
 async function handlePost(request: Request) {
   const email = await authedEmail(request);
   if (!email) {
     return NextResponse.json({ error: "请先登录后再使用 Agent" }, { status: 401 });
   }
-  const body = (await request.json().catch(() => null)) as {
+  const body = (await readHarnessBody(request)) as {
     message?: string;
+    sessionId?: string;
     history?: ChatMsg[];
     images?: string[];
+    skill?: unknown;
   } | null;
   const message = (body?.message ?? "").trim().slice(0, 4000);
   if (!message) {
@@ -325,7 +362,10 @@ async function handlePost(request: Request) {
   if (!rateLimit(`agent:${email}`, 20, 600_000)) {
     return NextResponse.json({ error: "请求过于频繁，请稍后再试" }, { status: 429 });
   }
-  const tempId = `tmp-${Date.now()}`;
+  let imageSkill;
+  try { imageSkill = await resolveImageSkill(email, body?.skill); } catch (error) { if (error instanceof SkillError) return NextResponse.json({ error: error.message }, { status: error.status }); throw error; }
+  const tempId = body?.sessionId?.trim() || `ag-once-${randomUUID()}`;
+  assertHarnessSessionId(tempId,"workbench");
   const postModelId = requestedTextModel(request, MODEL_ID);
   const imageUrls = Array.isArray(body?.images)
     ? body!.images
@@ -346,12 +386,16 @@ async function handlePost(request: Request) {
     cookie: request.headers.get("cookie") ?? "",
     authorization: request.headers.get("authorization") ?? "",
       imageQuality: request.headers.get("x-naumi-image-quality") || "medium",
-  }, postModelId);
+  }, postModelId, undefined, imageSkill);
   if (session.running) {
     return NextResponse.json({ error: "任务正在执行中" }, { status: 409 });
   }
+  if(request.signal.aborted) return harnessErrorResponse(new HarnessError("RUN_INACTIVE",409));
+  session.running=true; session.turnId=randomUUID();
+  const onAbort=()=>session.agent.abort();request.signal.addEventListener("abort",onAbort,{once:true});
   const timeout = setTimeout(() => session.agent.abort(), 780_000);
   try {
+    primeAgentSystemPrompt(session, message);
     await session.agent.prompt(
       message,
       visionImages.length ? visionImages : undefined
@@ -365,7 +409,7 @@ async function handlePost(request: Request) {
         error: "vision_unsupported",
       });
     }
-    const msg = e instanceof Error ? e.message : "Agent 执行失败";
+    const msg = session.harness.publicText(e instanceof HarnessError ? e.message : "Agent 执行失败，请检查任务轨迹");
     return NextResponse.json({
       reply: `任务中断:${msg}`,
       steps: session.events
@@ -375,17 +419,28 @@ async function handlePost(request: Request) {
     });
   } finally {
     clearTimeout(timeout);
+    request.signal.removeEventListener("abort",onAbort);
+    session.running=false;
+    await persistAgentSession(session);
   }
   const lastAssistant = [...session.agent.state.messages]
     .reverse()
     .find((m) => m.role === "assistant");
-  const reply = Array.isArray(lastAssistant?.content)
+  if (lastAssistant && "stopReason" in lastAssistant && ["error", "aborted"].includes(String(lastAssistant.stopReason))) {
+    const failure = classifyAgentFailure(new Error(lastAssistant.stopReason === "aborted" ? "任务已停止" : "模型服务未完成本轮请求"));
+    appendSessionEvent(session, "error", failure); await persistAgentSession(session);
+    return NextResponse.json({error: failure.message, code: failure.code, sessionId: tempId}, {status: 502});
+  }
+  const modelReply = Array.isArray(lastAssistant?.content)
     ? (lastAssistant!.content as { type?: string; text?: string }[])
         .map((c) => (c.type === "text" ? c.text ?? "" : ""))
         .join("")
         .trim()
     : "";
+  const attention=session.events.findLast(event=>event.type==="attention");
+  const reply=modelReply || (attention?.data.kind==="waiting"||attention?.data.kind==="restricted" ? String(attention.data.message||"请确认报价后继续") : "");
   return NextResponse.json({
+    sessionId:tempId,
     reply,
     steps: session.events
       .filter((e) => e.type === "tool_end")
@@ -393,3 +448,30 @@ async function handlePost(request: Request) {
     turns: session.agent.state.messages.length,
   });
 }
+
+async function releaseDispatch(request: Request, handler: (request: Request) => Promise<Response>) {
+  if (!releaseRuntimeEnabled()) return handler(request);
+  return observeReleaseRequest(request, async () => {
+    try {
+      const email = await authedEmail(request);
+      if (!email) return NextResponse.json({ error: "请先登录" }, { status: 401 });
+      let body: Record<string, unknown> | undefined;
+      let forwardedRequest = request;
+      const isRun = request.method === "PUT" || request.method === "POST";
+      if (["POST", "PUT", "PATCH"].includes(request.method)) {
+        body = await readHarnessBody(request);
+        if (isRun && !body.sessionId) body.sessionId = `ag-${randomUUID()}`;
+        forwardedRequest = new Request(request.url, { method: request.method, headers: request.headers, body: JSON.stringify(body), signal: request.signal });
+      }
+      const sessionId = body ? String(body.sessionId || "") : new URL(request.url).searchParams.get("sessionId") || "";
+      assertHarnessSessionId(sessionId, "workbench");
+      const routed = await routeAgentToOwner(forwardedRequest, email, sessionId, "workbench", isRun, body);
+      return routed || handler(forwardedRequest);
+    } catch (e) { return e instanceof HarnessError ? harnessErrorResponse(e) : releaseError(e); }
+  });
+}
+export const PUT = (request: Request) => releaseDispatch(request, localPUT);
+export const POST = (request: Request) => releaseDispatch(request, localPOST);
+export const PATCH = (request: Request) => releaseDispatch(request, localPATCH);
+export const DELETE = (request: Request) => releaseDispatch(request, localDELETE);
+export const GET = (request: Request) => releaseDispatch(request, localGET);

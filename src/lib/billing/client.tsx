@@ -1,4 +1,6 @@
 "use client";
+import { useToast } from "@/components/ui/toast";
+import { invalidateBrowserData } from "@/lib/browser-data-cache";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { authHeader } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth-context";
@@ -8,6 +10,8 @@ import { MODEL_CATALOG_REFRESH } from "../model-config/public-client";
 import { chosenFeatureModel, FEATURE_MODEL_SELECTION } from "../model-config/feature-client";
 import { browserRandomUUID } from "../browser-crypto";
 export type PublicQuote = {
+    requestedParameters?: {quality:string;resolution:string;ratio:string};
+    effectiveParameters?: {quality:string;resolution:string;ratio:string};
     modelVersion?: number;
     modelId?: string;
     mode?: string;
@@ -65,13 +69,14 @@ type Client = {
     error: string | null;
     refresh: () => Promise<void>;
     quote: (input: QuoteInput) => Promise<PublicQuote>;
-    submit: (url: string, init: RequestInit, displayed: PublicQuote | null) => Promise<Response>;
+    submit: (url: string, init: RequestInit, displayed: PublicQuote | null, onIdentity?: (id: string) => void) => Promise<Response>;
     quoteAndSubmit: (url: string, init: RequestInit, input: QuoteInput) => Promise<Response>;
 };
 const Context = createContext<Client | null>(null);
 export function BillingProvider({ children }: {
     children: ReactNode;
 }) {
+    const {toast}=useToast();
     const { user, ready } = useAuth(), [catalog, setCatalog] = useState<PublicCatalog | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState<string | null>(null);
     const cache = useRef(new Map<string, Promise<PublicQuote>>()), epoch = useRef(0);
     const intents=useRef(new Map<string,string>());
@@ -116,7 +121,7 @@ export function BillingProvider({ children }: {
         promise.catch(() => cache.current.delete(key));
         return promise;
     }, [catalog]);
-    const submit = useCallback(async (url: string, init: RequestInit, displayed: PublicQuote | null) => {
+    const submit = useCallback(async (url: string, init: RequestInit, displayed: PublicQuote | null, onIdentity?: (id: string) => void) => {
         if (!displayed)
             throw new Error("报价正在加载或暂不可用，请稍后重试");
         const headers = new Headers(init.headers);
@@ -129,6 +134,9 @@ export function BillingProvider({ children }: {
         let id=intents.current.get(key);try{id=id||localStorage.getItem(key)||undefined;}catch{}
         id=id||headers.get("x-naumi-billing-operation-id")||browserRandomUUID();intents.current.set(key,id);try{localStorage.setItem(key,id);}catch{}
         headers.set("x-naumi-billing-operation-id",id);
+        onIdentity?.(id);
+        if(displayed.requestedParameters?.resolution && displayed.effectiveParameters?.resolution && displayed.requestedParameters.resolution!==displayed.effectiveParameters.resolution)
+            toast(`${displayed.requestedParameters.resolution}已自动调整为${displayed.effectiveParameters.resolution}，实际生成档位已调整，报价保持不变`,"info");
         const response = await fetch(url, { ...frozenIntentBody(init,id), headers });
         if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
             const decoder = new TextDecoder(); let buffer = "";
@@ -137,7 +145,7 @@ export function BillingProvider({ children }: {
                 const events=buffer.split("\n\n"); buffer=events.pop()||"";
                 for(const event of events) if(event.split("\n").includes("event: done")) {
                     const data=event.split("\n").find(line=>line.startsWith("data: "));
-                    try { if(data&&JSON.parse(data.slice(6)).ok===true){ intents.current.delete(key); try{localStorage.removeItem(key);}catch{} } } catch {}
+                    try { if(data&&JSON.parse(data.slice(6)).ok===true){ invalidateBrowserData(user?.email); intents.current.delete(key); try{localStorage.removeItem(key);}catch{} } } catch {}
                 }
             } }));
             return new Response(body,{status:response.status,headers:response.headers});
@@ -148,7 +156,7 @@ export function BillingProvider({ children }: {
             await refresh();
         if (response.status === 409 && data.code === "MODEL_CHANGED") window.dispatchEvent(new Event(MODEL_CATALOG_REFRESH));
         return response;
-    }, [refresh,user?.email]);
+    }, [refresh,user?.email,toast]);
     const quoteAndSubmit = useCallback(async (url: string, init: RequestInit, input: QuoteInput) => {
         if (!catalog)
             throw new Error("报价加载中，请稍后重试");
@@ -163,8 +171,8 @@ export function BillingProvider({ children }: {
 }
 export function useBilling() { const value = useContext(Context); if (!value)
     throw new Error("BillingProvider is missing"); return value; }
-export function useBillingEstimate(input: QuoteInput) {
-    const billing = useBilling(), { user } = useAuth(), email=user?.email, serializedInput=JSON.stringify(input),key = JSON.stringify([email,serializedInput]), [result, setResult] = useState<{
+export function useBillingEstimate(input: QuoteInput, enabled=true) {
+    const billing = useBilling(), { user } = useAuth(), email=user?.email, serializedInput=JSON.stringify(input),key = JSON.stringify([email,serializedInput,enabled]), [result, setResult] = useState<{
         key: string;
         quote: PublicQuote | null;
         error: string | null;
@@ -173,16 +181,19 @@ export function useBillingEstimate(input: QuoteInput) {
     useEffect(() => {
         let cancelled = false;
         setResult({ key, quote: null, error: null });
-        if (!email)
+        if (!email||!enabled)
             return;
         quoteRequest(JSON.parse(serializedInput)).then(q => { if (!cancelled)
             setResult({ key, quote: q, error: null }); }).catch(e => { if (!cancelled)
             setResult({ key, quote: null, error: e instanceof Error ? e.message : "报价暂不可用" }); });
         return () => { cancelled = true; };
-    }, [key, serializedInput, quoteRequest, email]);
+    }, [key, serializedInput, quoteRequest, email,enabled]);
     const current = result.key === key ? result.quote : null;
-    return { quote: current, cost: current?.credits ?? 0, loading: !!user && !current && !result.error, error: result.error, submit: (url: string, init: RequestInit) => billing.submit(url, init, current) };
+    return { quote: current, cost: current?.credits ?? 0, loading: enabled&&!!user && !current && !result.error, error: enabled?result.error:null, submit: (url: string, init: RequestInit) => billing.submit(url, init, current) };
+}
+export function resolutionQuoteLabel(quote:PublicQuote|null) {
+    return quote?.requestedParameters?.resolution && quote.effectiveParameters?.resolution && quote.requestedParameters.resolution!==quote.effectiveParameters.resolution ? ` · ${quote.requestedParameters.resolution}→${quote.effectiveParameters.resolution} · 报价不变` : "";
 }
 export function BillingEstimate({ input }: {
     input: QuoteInput;
-}) { const state = useBillingEstimate(input); return <span data-testid="billing-estimate" role="status">{state.error || (!state.quote ? "报价加载中…" : state.quote.mode==="api-cost-plus" ? `估算 ${state.cost} 积分 · 上限 ${state.quote.authorizedCredits ?? state.quote.reserveCredits}` : `${state.cost} 积分`)}</span>; }
+}) { const state = useBillingEstimate(input); return <span data-testid="billing-estimate" role="status">{state.error || (!state.quote ? "报价加载中…" : state.quote.mode==="api-cost-plus" ? `估算 ${state.cost} 积分 · 上限 ${state.quote.authorizedCredits ?? state.quote.reserveCredits}` : `${state.cost} 积分`)}{resolutionQuoteLabel(state.quote)}</span>; }

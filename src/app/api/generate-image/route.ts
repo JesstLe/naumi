@@ -1,3 +1,15 @@
+import { inheritedImageRatio, imageAspectInstruction } from "@/lib/imagegen/aspect";
+import { normalizeLegacyFrameRequest, LegacyFrameError } from "@/lib/imagegen/legacy-frame-request";
+import { preserveGeneratedFrame, sourceImageDimensions } from "@/lib/imagegen/output-shape";
+import { exactImageRequestSize, imageRatioValidationPolicy, ExactImageSizeError } from "@/lib/imagegen/request-size";
+import { imageRatioWarning, imageOutputNotice } from "@/lib/imagegen/output-advisory";
+import { storedImageReview, IMAGE_REVIEW_MESSAGE } from "@/lib/image-job-review";
+import { storedDeliveryCheckpoint } from "@/lib/imagegen/delivery-checkpoint";
+import { unsupportedReverseHubRatio, REVERSE_HUB_RATIO_MESSAGE } from "@/lib/imagegen/ratio-support";
+import {currentImagegenStep,withImagegenStep} from "@/lib/imagegen/context";
+import {legacyImagegenIntent} from "@/lib/imagegen/legacy-intent";
+import {inspectImagegenPixels} from "@/lib/imagegen/postprocess";
+import type {ImagegenRequest,Intent} from "@/lib/imagegen/types";
 import { canvasParameterError } from "@/lib/canvas/generation-parameters";
 import { getPool } from "@/lib/db";
 import { readManagedObject } from "@/lib/storage";
@@ -89,13 +101,16 @@ export type GeneratedImage = {
   createdAt: string;
   width?: number;
   height?: number;
-  processingKind?: "base" | "resize" | "native" | "ai-upscale";
+  processingKind?: "base" | "resize" | "native" | "ai-upscale" | "imagegen";
   postprocessStatus?: "succeeded" | "failed-kept-base" | "pending";
   execution?: { quality: string; upstream: string; reason: string; platformFunded: boolean };
 };
 
 type GenImage = { buf: Buffer; type: string };
 type GenParams = {
+
+  // Server-stamped at acceptance. Legacy frozen jobs retain their original wire contract.
+  ratioContractVersion?: 1 | 2;
 	compiledPrompt?: string;
   prompt: string;
   // 落库用的「用户原始提示词」:仅用户自己输入的内容(图裂变/融图客户端拼了系统词进 prompt,
@@ -111,8 +126,10 @@ type GenParams = {
   quality: string; // 请求质量档:low/medium/high/xhigh/max/auto;通道不支持时提交前回退默认档,请求值只入审计
   count: number;
   transparent: boolean; // 透明底(抠图):gpt-image background:transparent PNG
-  ratiogen: boolean; // 改比例(ChatGPT 式重生成):用节点自身提示词+原图参考,按目标比例重画再裁切,无需额外提示词
+  ratiogen: boolean; // 改比例:用节点自身提示词+原图参考重新构图，保留返回画面，不做裁切
   email: string;
+  imagegen?:{request:ImagegenRequest;intent:Intent};
+  mask?:GenImage;
   images: GenImage[];
   parentId: string; // 血缘:本次生成所基于的作品 id(图生图底图来源),无则空串
   parentIds: string[]; // 多输入:额外父节点 id(合并多张参考图时,除 primary 之外的)
@@ -128,7 +145,7 @@ type GenParams = {
   targetHeight: number;
 };
 
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 16;
 
 // gpt-image 出图质量默认值与回退逻辑收敛到 src/lib/image-quality.ts:
 // 不设=默认 auto≈最高=最慢(实测 1K 要 50~150 秒),默认 medium 快很多、
@@ -144,7 +161,8 @@ const GRADIENTS = [
 ];
 
 // Concrete descriptors so the picked style visibly changes the result.
-function sizeFor(ratio: string, model: string): string {
+function sizeFor(ratio: string, model: string, exact = false, customRatio = false): string {
+  if (exact) { const size = exactImageRequestSize(ratio, model, customRatio); if (size) return size; }
   // OpenAI gpt-image-1 接受 size: "auto",让模型自选最合适的输出尺寸。
   // DALL·E 3 不支持 auto,退化成方图。
   if (ratio === "auto") return model === "dall-e-3" ? "1024x1024" : "auto";
@@ -206,110 +224,6 @@ function ratioPrompt(p: GenParams): string {
   return base ? `${base}. ${RATIO_HINT}` : RATIO_HINT;
 }
 
-// 把图按精确目标比例裁切(gpt-image 只出方/横/竖三种原生尺寸,
-// 9:16、4:3 这类精确比例靠出最近原生尺寸后再裁切得到 —— 即 ChatGPT 同款做法)。
-// attention 选窗:对齐画面"最有趣"的区域(主体/人脸),替代固定正中心,贴边内容不被硬裁。
-async function cropToRatio(buf: Buffer, ratio: string): Promise<Buffer> {
-  const [rw, rh] = ratio.split(":").map(Number);
-  if (!(rw > 0 && rh > 0)) return buf;
-  try {
-    const mod = (await import("sharp")) as unknown as {
-      default?: typeof import("sharp");
-    } & typeof import("sharp");
-    const sharp = mod.default ?? mod;
-    const meta = await sharp(buf).metadata();
-    const W = meta.width || 0;
-    const H = meta.height || 0;
-    if (!W || !H) return buf;
-    const target = rw / rh;
-    const cur = W / H;
-    let cw = W;
-    let ch = H;
-    if (cur > target + 0.01) cw = Math.round(H * target); // 太宽 → 裁掉左右
-    else if (cur < target - 0.01) ch = Math.round(W / target); // 太高 → 裁掉上下
-    else return buf; // 已是目标比例
-    cw = Math.min(cw, W);
-    ch = Math.min(ch, H);
-    // cw×ch 只有一维小于原图,fit:cover 缩放系数为 1,等价于纯裁切;
-    // attention 让 sharp 找主体定窗口(找不到显著区域时自动回退中心)。
-    return await sharp(buf)
-      .resize(cw, ch, { fit: "cover", position: sharp.strategy.attention })
-      .png()
-      .toBuffer();
-  } catch {
-    return buf; // sharp 不可用 → 退回未裁切(仍是最近原生比例)
-  }
-}
-
-// 留白补比例:不裁任何内容,用指定背景把短边补到目标比例。
-// 透明底(抠图)补透明、纯色底(白底图)补同色 —— 视觉无缝且主体完整。
-async function padToRatio(
-  sharp: typeof import("sharp"),
-  buf: Buffer,
-  ratio: string,
-  background: { r: number; g: number; b: number; alpha?: number }
-): Promise<Buffer> {
-  const [rw, rh] = ratio.split(":").map(Number);
-  if (!(rw > 0 && rh > 0)) return buf;
-  const meta = await sharp(buf).metadata();
-  const W = meta.width || 0;
-  const H = meta.height || 0;
-  if (!W || !H) return buf;
-  const target = rw / rh;
-  const cur = W / H;
-  let cw = W;
-  let ch = H;
-  if (cur > target + 0.01) ch = Math.round(W / target); // 太宽 → 上下补白
-  else if (cur < target - 0.01) cw = Math.round(H * target); // 太高 → 左右补白
-  else return buf; // 已是目标比例
-  return await sharp(buf)
-    .resize(cw, ch, { fit: "contain", background, kernel: "lanczos3" })
-    .png()
-    .toBuffer();
-}
-
-// 检测纯色边框(白底图/影棚纯色底):缩到 32×32 采样四边,与均值偏差均小于阈值
-// 视为纯色边,返回该颜色用于无缝留白;不纯返回 null(回退裁切)。
-// 误判代价极低 —— 补的就是边框本色,视觉上仍然无缝。
-async function detectUniformBorder(
-  sharp: typeof import("sharp"),
-  buf: Buffer
-): Promise<{ r: number; g: number; b: number } | null> {
-  try {
-    const { data, info } = await sharp(buf)
-      .resize(32, 32, { fit: "fill" })
-      .removeAlpha()
-      .toColourspace("srgb")
-      .raw()
-      .toBuffer({ resolveWithObject: true });
-    if (info.channels < 3) return null;
-    const at = (x: number, y: number) => {
-      const i = (y * 32 + x) * info.channels;
-      return { r: data[i], g: data[i + 1], b: data[i + 2] };
-    };
-    const samples: { r: number; g: number; b: number }[] = [];
-    for (let i = 0; i < 32; i++) {
-      samples.push(at(i, 0), at(i, 31), at(0, i), at(31, i));
-    }
-    const n = samples.length;
-    const mean = samples.reduce(
-      (acc, c) => ({ r: acc.r + c.r / n, g: acc.g + c.g / n, b: acc.b + c.b / n }),
-      { r: 0, g: 0, b: 0 }
-    );
-    const uniform = samples.every(
-      (c) =>
-        Math.abs(c.r - mean.r) < 14 &&
-        Math.abs(c.g - mean.g) < 14 &&
-        Math.abs(c.b - mean.b) < 14
-    );
-    return uniform
-      ? { r: Math.round(mean.r), g: Math.round(mean.g), b: Math.round(mean.b) }
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 async function openaiImages(
   p: GenParams,
   apiKey: string,
@@ -320,7 +234,7 @@ async function openaiImages(
 ): Promise<GeneratedImage[]> {
   // 透明底只 gpt-image-1 支持(gpt-image-2 实测不支持 background:transparent),走抠图模型;
   // 其余生图走默认模型(gpt-image-2)。普通生图的兜底已统一 v2,不再落 v1。
-  const model = p.transparent ? cutoutModel || "gpt-image-1" : modelIn;
+  const model = modelIn;
   const client = observeOpenAI(modelAwareOpenAI({
     apiKey,
     baseURL: baseUrl || (await getOpenAIBaseUrl()) || undefined,
@@ -330,9 +244,13 @@ async function openaiImages(
     timeout: 280_000,
     maxRetries: 0,
   }, !opts?.auditUpstream?.startsWith("byok:")));
-  const prompt = p.compiledPrompt || (p.ratiogen ? ratioPrompt(p) : buildPrompt(p, await getStyleGuide()));
-  const size = sizeFor(p.ratio, model);
-  const canEdit = p.images.length > 0 && isOpenAIImagesEditModel(model);
+  const targetDimensions = await sourceImageDimensions(p.images[0] ? Buffer.from(p.images[0].buf) : undefined);
+  const basePrompt = p.compiledPrompt || (p.ratiogen ? ratioPrompt(p) : buildPrompt(p, await getStyleGuide()));
+  const effectiveRatio = inheritedImageRatio(p.ratio, targetDimensions);
+  const prompt = `${basePrompt}\n\n${imageAspectInstruction(effectiveRatio, targetDimensions)}`;
+  const sizingModel = p.ratioContractVersion ? currentModelExecution("image")?.connection.wireModel || model : model;
+  const size = sizeFor(effectiveRatio, sizingModel, !!p.ratioContractVersion, p.ratioContractVersion === 2);
+  const canEdit = p.images.length > 0 && (currentModelExecution("image")?.capabilities.edit || isOpenAIImagesEditModel(model));
   // 出图质量:解析结果=实际执行档。通道未接入质量参数时在提交前回退为默认档
   // (env OPENAI_IMAGE_QUALITY,缺省 medium);内测仍按请求档测试价计费。
   const q = (p.quality || p.qualityDefault || resolveConfiguredImageQuality("").executed) as
@@ -399,7 +317,7 @@ async function openaiImages(
   }
 
   // 改比例(ChatGPT 式重生成):拿节点自身提示词 + 原图当参考,按目标比例重画一张,
-  // 出图后裁切到精确比例。同主体/风格/配色,自然重构图 —— 无接缝、无羽化、不限于 3 种形状。
+  // 同主体/风格/配色自然重构图，返回后保留完整画面；不靠删边伪装成精确比例。
   // 不需要用户额外提示词(ratioPrompt 已带固定重构图指令),只生成 1 张。
   if (p.ratiogen && p.images[0] && isOpenAIImagesEditModel(model)) {
     const ref = await normalizeForEdit(Buffer.from(p.images[0].buf));
@@ -417,11 +335,11 @@ async function openaiImages(
     );
     const b64 = r.data?.[0]?.b64_json;
     if (!b64) throw new Error("OpenAI 未返回图片");
-    const cropped = await cropToRatio(Buffer.from(b64, "base64"), p.ratio);
+    const original = Buffer.from(b64, "base64");
     return [
       {
         id: `gen-${Date.now()}-0`,
-        url: `data:image/png;base64,${cropped.toString("base64")}`,
+        url: `data:image/png;base64,${original.toString("base64")}`,
         gradient: GRADIENTS[0],
         prompt: p.prompt,
         ratio: p.ratio,
@@ -433,9 +351,9 @@ async function openaiImages(
   if (canEdit) {
     // Image-to-image: keep the user's product(s), recompose per prompt/style.
     // gpt-image accepts multiple reference images (up to MAX_IMAGES).
-    const normalized = await Promise.all(
-      p.images.map((im) => normalizeForEdit(Buffer.from(im.buf)))
-    );
+    const normalized:Buffer[]=[];
+    if(p.imagegen){for(const im of p.images)normalized.push(await normalizeForEdit(Buffer.from(im.buf)));}
+    else normalized.push(...await Promise.all(p.images.map(im=>normalizeForEdit(Buffer.from(im.buf)))));
     const editOnce = async (transparent: boolean, quality: typeof q) => {
       // 每次请求重新创建 File。兼容服务读取 multipart 流后，File 不可安全地
       // 在并发请求或透明底降级重试之间复用。
@@ -448,6 +366,7 @@ async function openaiImages(
         ...imageGatewayFields(model, true),
         model,
         image: files,
+        ...(p.mask ? {mask:await toFile(await normalizeForEdit(p.mask.buf),"mask.png",{type:"image/png"})}:{}),
         prompt,
         n: 1,
         size: size as "1024x1024" | "1536x1024" | "1024x1536",
@@ -461,9 +380,7 @@ async function openaiImages(
       try {
         r = await editOnce(p.transparent, q);
       } catch (e) {
-        if (p.transparent && transparentUnsupported(e)) {
-          r = await editOnce(false, q); // 退回不透明底重试
-        } else if (q !== qDefault && isQualityUnsupportedError(e)) {
+        if (!p.imagegen && !p.transparent && q !== qDefault && isQualityUnsupportedError(e)) {
           // 上游不识别 quality 参数:同通道退回默认档重试,出图不受影响
           console.error(`[gen-quality-fallback] 同通道退默认档 model=${model} req=${q}`);
           r = await editOnce(p.transparent, qDefault);
@@ -495,9 +412,7 @@ async function openaiImages(
       try {
         r = await generateOnce(p.transparent, q);
       } catch (e) {
-        if (p.transparent && transparentUnsupported(e)) {
-          r = await generateOnce(false, q); // 退回不透明底重试
-        } else if (q !== qDefault && isQualityUnsupportedError(e)) {
+        if (!p.imagegen && !p.transparent && q !== qDefault && isQualityUnsupportedError(e)) {
           // 上游不识别 quality 参数:同通道退回默认档重试,出图不受影响
           console.error(`[gen-quality-fallback] 同通道退默认档 model=${model} req=${q}`);
           r = await generateOnce(p.transparent, qDefault);
@@ -531,7 +446,9 @@ async function newApiFlowImages(
   model: string,
   settings?: { baseUrl: string; apiKey: string }
 ): Promise<GeneratedImage[]> {
-  const basePrompt = p.ratiogen ? ratioPrompt(p) : buildPrompt(p, await getStyleGuide());
+  const targetDimensions = await sourceImageDimensions(p.images[0] ? Buffer.from(p.images[0].buf) : undefined);
+  const effectiveRatio = inheritedImageRatio(p.ratio, targetDimensions);
+  const basePrompt = `${p.compiledPrompt || (p.ratiogen ? ratioPrompt(p) : buildPrompt(p, await getStyleGuide()))}\n\n${imageAspectInstruction(effectiveRatio, targetDimensions)}`;
   const prompt = p.transparent
     ? `${basePrompt}. Use a transparent background and return a PNG with alpha.`
     : basePrompt;
@@ -590,49 +507,15 @@ async function normalizeForEdit(buf: Buffer): Promise<Buffer> {
   }
 }
 
-// 所有比例都落到精确画幅；自定义宽高则进一步输出精确像素尺寸。
-// 上游只支持方/横/竖三档，最终画幅由本地 Sharp 统一保证。
-// 策略:真透明底(抠图)与纯色底(白底图)优先"留白补比例"保主体完整;
-// 其余场景图用 attention 裁切(对齐主体选窗,不硬裁贴边内容)。
-async function enforceOutputShape(
-  images: GeneratedImage[],
-  p: GenParams
-): Promise<GeneratedImage[]> {
-  return Promise.all(images.map(async (image) => {
+// 比例只指导上游构图；默认逐字节保留完整画面，不裁切、不补边。
+// 仅显式像素尺寸允许 contain 适配，绝不使用 cover/attention 丢弃内容。
+async function enforceOutputShape(images: GeneratedImage[], p: GenParams): Promise<GeneratedImage[]> {
+  if (!(p.targetWidth > 0 && p.targetHeight > 0)) return images;
+  return Promise.all(images.map(async image => {
     const decoded = dataUrlToBytes(image.url);
     if (!decoded) return image;
-    try {
-      const mod = (await import("sharp")) as unknown as { default?: typeof import("sharp") } & typeof import("sharp");
-      const sharp = mod.default ?? mod;
-      const input = Buffer.from(decoded.bytes);
-      const meta = await sharp(input).metadata();
-      // 留白底色:抠图(真带 alpha)补透明;纯色边框补同色;其余走裁切。
-      // transparent 请求但上游没给 alpha(降级重试的不透明图)时不算透明底。
-      const padBackground: { r: number; g: number; b: number; alpha?: number } | null =
-        p.transparent && meta.hasAlpha
-          ? { r: 0, g: 0, b: 0, alpha: 0 }
-          : await detectUniformBorder(sharp, input);
-      let output: Buffer;
-      if (p.targetWidth > 0 && p.targetHeight > 0) {
-        output = await sharp(input)
-          .rotate()
-          .resize(p.targetWidth, p.targetHeight, {
-            fit: padBackground ? "contain" : "cover",
-            background: padBackground ?? undefined,
-            position: "centre",
-            kernel: "lanczos3",
-          })
-          .png()
-          .toBuffer();
-      } else if (p.ratio && p.ratio !== "auto") {
-        output = padBackground
-          ? await padToRatio(sharp, input, p.ratio, padBackground)
-          : await cropToRatio(input, p.ratio);
-      } else return image;
-      return { ...image, url: `data:image/png;base64,${output.toString("base64")}` };
-    } catch {
-      return image;
-    }
+    const output = await preserveGeneratedFrame(Buffer.from(decoded.bytes), p);
+    return { ...image, url: `data:image/png;base64,${output.toString("base64")}` };
   }));
 }
 
@@ -647,7 +530,11 @@ async function attachImageDimensions(images: GeneratedImage[]): Promise<Generate
     if (!decoded) return image;
     try {
       const meta = await sharp(Buffer.from(decoded.bytes)).metadata();
-      return { ...image, width: meta.width, height: meta.height };
+      const width = meta.orientation && meta.orientation >= 5 ? meta.height : meta.width;
+      const height = meta.orientation && meta.orientation >= 5 ? meta.width : meta.height;
+      const divisor = (a: number, b: number): number => b ? divisor(b, a % b) : a;
+      const gcd = width && height ? divisor(width, height) : 0;
+      return { ...image, width, height, ...(gcd ? { ratio: `${width! / gcd}:${height! / gcd}` } : {}) };
     } catch { return image; }
   }));
 }
@@ -771,7 +658,7 @@ async function parseParams(request: Request): Promise<GenParams | null> {
           type: file.type || "image/png",
         });
       }
-      if (images.length >= MAX_IMAGES) break;
+      if (images.length >= (currentImagegenStep()?32:MAX_IMAGES)) break;
     }
     return {
       prompt: s("prompt").trim(),
@@ -787,6 +674,7 @@ async function parseParams(request: Request): Promise<GenParams | null> {
       ratiogen: s("ratiogen") === "1",
       email: s("email").trim(),
       images,
+      ...(currentImagegenStep()&&f.get("mask") instanceof File?{mask:{buf:Buffer.from(await (f.get("mask") as File).arrayBuffer()),type:(f.get("mask") as File).type}}:{}),
       parentId: s("parentId").trim(),
       parentIds: parseIds(s("parentIds")),
       templateId: s("templateId").trim(),
@@ -840,6 +728,8 @@ type Job = {
   mode?: string;
   persisted?: boolean;
   error?: string;
+  imagegenOutputError?:string;
+  imagegenOutputWarning?:string;
   createdAt: number;
   sourceUrl?: string | null;
   /** 质量审计:请求档 vs 实际执行档与回退原因(通道不支持时回退默认档)。 */
@@ -888,6 +778,9 @@ async function runJob(
   let billingSettled = false;
   try {
     const saved = await JOBS.get(jobId);
+    const priorNotice = imageOutputNotice(saved?.imagegenOutputError, saved?.imagegenOutputWarning, !!saved?.images?.length);
+    let imagegenOutputError=priorNotice.error;
+    let imagegenOutputWarning=priorNotice.warning;
     let images: GeneratedImage[];
     if (saved?.images?.length) images = saved.images;
     else {
@@ -927,7 +820,7 @@ async function runJob(
       images = await JOBS.paidOperation(jobId, "flow:" + imageModel.id, { id: jobId }, () => newApiFlowImages(p, imageModel.id));
     } else {
       images = apiKey
-        ? await JOBS.paidOperation(jobId, p.transparent ? cutoutModel || "gpt-image-1" : imageModel.id, {
+        ? await JOBS.paidOperation(jobId, imageModel.id, {
             id: jobId, resolution: p.resolution as "1K" | "2K" | "4K", quality: p.quality, ratio:p.ratio,
             task: p.category === "detail" ? "detail" : p.images.length ? "product" : "draft",
             preserveIdentity: p.images.length > 0,
@@ -944,7 +837,11 @@ async function runJob(
       } }));
     }
     const scope = currentModelExecution("image"), post = scope?.businessOption?.postprocess;
-    if (post?.enabled) {
+    const ratioPolicy = scope ? imageRatioValidationPolicy(scope.supplierRouting ? scope.supplierRouting.targets.map(target => target.scope.connection) : [scope.connection]) : undefined;
+    let nativeRatioChecked = false;
+    if(p.transparent){for(const image of images){const raw=dataUrlToBytes(image.url);const pixels=await inspectImagegenPixels(raw?Buffer.from(raw.bytes):(await readManagedObject(image.url,64*1024*1024)).bytes);if(!pixels.transparentPixels||!pixels.visiblePixels)imagegenOutputError="模型未返回有效透明主体；已生成原图保留，实际生成积分已结算，请调整透明能力配置";}}
+    if(imagegenOutputError){await JOBS.patch(jobId,{imagegenOutputError});}
+    else if (post?.enabled) {
       images = await Promise.all(images.map(async (image,index) => {
         const decoded = dataUrlToBytes(image.url);
         const bytes = decoded ? Buffer.from(decoded.bytes) : (await readManagedObject(image.url,64*1024*1024)).bytes;
@@ -954,13 +851,26 @@ async function runJob(
     } else {
     images = await enforceOutputShape(images, p);
     if (!scope?.imagePreset && !(p.targetWidth > 0 && p.targetHeight > 0)) {
+      // Validate the supplier's native grid before an existing, administrator-
+      // permitted local upscale. Its rounding cell must not be measured in 4K
+      // pixels, and no crop/reshape is introduced to satisfy this validation.
+      if (ratioPolicy && p.ratioContractVersion && p.origin === "canvas") {
+        images = await attachImageDimensions(images);
+        imagegenOutputWarning ||= images.map(image => imageRatioWarning(p.ratio, image, ratioPolicy)).find(Boolean);
+        nativeRatioChecked = true;
+      }
       images = await upscaleImages(images, p.resolution);
     }
     }
     images = await attachImageDimensions(images);
+    if (!nativeRatioChecked && p.ratioContractVersion && p.origin === "canvas" && !(p.targetWidth > 0 && p.targetHeight > 0)) {
+      imagegenOutputWarning ||= images.map(image => imageRatioWarning(p.ratio, image, ratioPolicy)).find(Boolean);
+    }
     images = images.map((image, index) => ({ ...image, id: `art-${jobId}-${index}` }));
     images = await persistToStorage(images);
-    await JOBS.patch(jobId, { images });
+    // Keep quality notices with the original result without rejecting delivery.
+    // Recovery must not re-POST a paid image to chase a preferred ratio.
+    await JOBS.patch(jobId, { images, imagegenOutputError, imagegenOutputWarning });
     }
     // Persist the first uploaded source image so "再次生成" can restore it.
     let sourceUrl: string | null = saved?.sourceUrl || null;
@@ -1007,7 +917,7 @@ async function runJob(
             image: im.url,
             gradient: im.gradient,
             style: p.style || null,
-            ratio: p.ratio || null,
+            ratio: im.ratio || p.ratio || null,
             resolution: p.resolution || null,
             source: sourceUrl,
             parentId: parent,
@@ -1052,6 +962,8 @@ async function runJob(
       persisted: useDb,
       createdAt: Date.now(),
       quality,
+      imagegenOutputError,
+      imagegenOutputWarning,
     });
   } catch (e) {
     if (e instanceof ImageOperationPending) { await JOBS.handlePending(jobId, e); return; }
@@ -1060,7 +972,10 @@ async function runJob(
       await JOBS.patch(jobId, { status: exhausted ? "needs_attention" : "pending", error: e.message });
       return;
     }
-    if ((await JOBS.get(jobId, false))?.images?.length) throw e;
+    const retained = await JOBS.get(jobId, false);
+    if(retained&&storedDeliveryCheckpoint(retained)){
+      await JOBS.patch(jobId,{status:"needs_attention",error:"图片已生成，结果保存未完成；请检查原任务恢复，不会重新生成或重复扣费"});return;
+    }
     if (useDb && !billingSettled) await JOBS.settleResults(jobId, 0, "图片生成失败",{state:"failed",items:[]});
     // 原始上游 message 可能含 openai/gpt/quota 等字样,经 safeError 净化后再落库,
     // 避免随 GET 轮询回传给用户暴露所用模型。详细原因只打服务端日志。
@@ -1069,7 +984,8 @@ async function runJob(
       e instanceof Error ? e.message : e
     );
     await JOBS.set(jobId, {
-      status: "error",
+      ...(await JOBS.get(jobId,false)),
+      status:"error",
       error: safeError(e, "图片生成失败,请稍后重试"),
       createdAt: Date.now(),
     });
@@ -1093,9 +1009,10 @@ async function kickGeneration(id: string) {
     if (!imageModel) throw new Error("任务模型暂时不可用");
     if (payload.byok && !provider) throw new Error("自定义图片接口暂时不可用");
     if (provider) await assertUserImageBaseUrlAllowed(provider.baseUrl);
-    await runJob(id, p, settings.apiKey, imageModel, settings.cutoutModel, settings.model,
+    const execute=()=>runJob(id, p, settings.apiKey, imageModel, settings.cutoutModel, settings.model,
       provider ? { ...provider, model: upstreamUserImageModel(p.model) } : null,
       dbEnabled && !!p.email, Number(payload.cost));
+    if(p.imagegen)await withImagegenStep(p.imagegen.request,p.imagegen.intent,execute);else await execute();
   });
 }
 
@@ -1115,9 +1032,15 @@ async function handleObservedPost(request: Request) {
   if (!p) {
     return NextResponse.json({ error: "请求格式不正确" }, { status: 400 });
   }
+  p.ratioContractVersion = currentImagegenStep() ? currentImagegenStep()!.ratioContractVersion : 2;
   try { assertPlatformImageSelection(p.model, request.headers.get("x-naumi-feature-model")); }
   catch (error) { return billingErrorResponse(error); }
   // 改比例(ratiogen)用固定重构图指令,可以没有用户提示词;其余路径仍要求 prompt。
+  const advanced=currentImagegenStep();
+  const inferred=advanced?.intent||legacyImagegenIntent({prompt:p.userPrompt||p.prompt,transparent:p.transparent,origin:p.origin},p.images.length);
+  if(inferred?.conflicts.length)return NextResponse.json({error:inferred.conflicts.join("；")},{status:400});
+  if(inferred?.background!==null&&inferred?.background!==undefined)p.transparent=inferred.background==="transparent";
+  if(advanced)p.imagegen=structuredClone(advanced);
   if (!p.prompt && !p.ratiogen) {
     return NextResponse.json({ error: "prompt 不能为空" }, { status: 400 });
   }
@@ -1147,7 +1070,7 @@ async function handleObservedPost(request: Request) {
   const ip = clientIp(request);
 
   // 按 IP 限流:防脚本化刷接口烧 token。生图较重,30 次/10 分钟足够真实用户。
-  if (!rateLimit(`gen:${ip}`, 30, 600_000)) {
+  if (!currentImagegenStep() && !rateLimit(`gen:${ip}`, 30, 600_000)) {
     return NextResponse.json(
       { error: "请求过于频繁，请稍后再试" },
       { status: 429 }
@@ -1166,6 +1089,9 @@ async function handleObservedPost(request: Request) {
     }
     p.email = actorEmail;
   }
+
+  // New legacy frames were resolved before model binding in POST. Do not choose
+  // the first product image here after the quote/model facts have been frozen.
 
   const userDefaultModel = actorEmail
     ? await getUserDefaultImageModel(actorEmail)
@@ -1196,6 +1122,20 @@ async function handleObservedPost(request: Request) {
       { error: "所选模型不支持参考图生成，请切换图生图模型" },
       { status: 400 }
     );
+  }
+  // Reject a new local size-contract error BEFORE quote/reservation/job creation.
+  // The worker branch above resumes its original frozen contract unchanged.
+  if(imageScope){
+    const candidates=imageScope.supplierRouting?.targets.map(t=>t.scope)||[imageScope];
+    if(candidates.length&&candidates.every(candidate=>unsupportedReverseHubRatio(p.ratio,candidate.connection.options?.imageAdapter)))
+      return NextResponse.json({error:REVERSE_HUB_RATIO_MESSAGE,code:"IMAGEGEN_RATIO_UNSUPPORTED",accepted:false},{status:422});
+  }
+  if (p.ratioContractVersion && imageModel.provider !== "user-openai-images" && imageModel.provider !== "user-chat-completions") {
+    try { exactImageRequestSize(p.ratio, imageScope?.connection.wireModel || model, p.ratioContractVersion === 2); }
+    catch (error) {
+      if (error instanceof ExactImageSizeError) return NextResponse.json({error:error.message,code:error.code,accepted:false},{status:400});
+      throw error;
+    }
   }
   let userProvider: { baseUrl: string; apiKey: string; model: string } | null = null;
   let byokSnapshot: string | undefined;
@@ -1232,8 +1172,11 @@ async function handleObservedPost(request: Request) {
   // 按请求质量基础价叠加尺寸差价，提交时固定报价。
   // 选档→扣费→结算链路;请求档进任务审计,恢复/重放后结算口径不变。
   const qualityAudit = resolveConfiguredImageQuality(p.quality);
-  const billingQuote=useDb?await quoteForRequest(request,{feature:featureForRequest("/api/generate-image",p)!,quantity:p.count,quality:qualityAudit.requested||"medium",resolution:p.resolution,modelId:imageModel.id}):undefined;
+  const billingQuote=useDb?await quoteForRequest(request,{feature:featureForRequest("/api/generate-image",p)!,quantity:p.count,quality:qualityAudit.requested||"medium",resolution:p.resolution,ratio:p.ratio,modelId:imageModel.id},undefined,{allowResolutionFallback:!p.targetWidth&&!p.targetHeight}):undefined;
   if(billingQuote)assertQuotedVersion(requestQuoteConfirmation(request,p),billingQuote);
+  // A new accepted tier fallback is frozen before the job is persisted. Old
+  // job payloads/recovery are never reinterpreted or enlarged to fake 4K.
+  if (!p.targetWidth && !p.targetHeight) p.resolution=billingQuote?.effectiveParameters?.resolution || imageScope?.frozen.facts?.requestedResolution || p.resolution;
   const cost = billingQuote?.requestedCredits ?? (userProvider ? 0 : p.count * await imageQualityCost(qualityAudit, p.resolution));
 
   if (dbEnabled && (await isBanned(p.email, ip))) {
@@ -1277,6 +1220,11 @@ export async function GET(request: Request) {
     return NextResponse.json({ jobs: await JOBS.active(email) });
   }
   const jobId = new URL(request.url).searchParams.get("job");
+  if(jobId?.startsWith("imagegen-")&&/^[a-f0-9-]{36}$/i.test(jobId.slice(9))){
+    const owner=await resolveUserEmail(request);if(!owner)return NextResponse.json({error:"请先登录"},{status:401});
+    const {getImagegenResult}=await import("@/lib/imagegen/dispatch"),result=await getImagegenResult(jobId.slice(9),owner);if(!result)return NextResponse.json({error:"任务不存在或无权访问"},{status:404});
+    return NextResponse.json({status:result.status==="succeeded"?"done":["failed","cancelled","needs_attention"].includes(result.status)?"error":"pending",operationStatus:result.status,stage:result.stage,images:result.artifacts.map(a=>({id:a.artworkId,url:a.url,width:a.width,height:a.height})),error:result.error?.message,warnings:result.warnings,recoveryAvailable:result.recoveryAvailable,billingStatus:result.billingStatus,creditsUsed:result.chargedCredits,user:await getUser(owner)},{headers:{"cache-control":"private, no-store"}});
+  }
   if (jobId) {
     if (dbEnabled && (await resolveUserEmail(request))?.toLowerCase() !== await JOBS.owner(jobId)) {
       return NextResponse.json({ error: "无权查看此任务" }, { status: 403 });
@@ -1288,7 +1236,10 @@ export async function GET(request: Request) {
         error: "任务不存在或已过期，请重试",
       });
     }
+    if(job.status==="pending"&&dbEnabled){const owner=await JOBS.owner(jobId);if(owner&&await storedImageReview(jobId,owner))return NextResponse.json({status:"error",operationStatus:"needs_attention",reviewRequired:true,error:IMAGE_REVIEW_MESSAGE},{headers:{"cache-control":"private, no-store"}});}
     if (job.status === "done") {
+      const notice = imageOutputNotice(job.imagegenOutputError, job.imagegenOutputWarning, !!job.images?.length);
+      if(notice.error)return NextResponse.json({status:"error",error:notice.error,images:(job.images||[]).map(({execution,...image})=>image),creditsUsed:job.creditsUsed,user:job.user});
       return NextResponse.json({
         status: "done",
         ok: true,
@@ -1298,13 +1249,14 @@ export async function GET(request: Request) {
         mock: job.mock,
         persisted: job.persisted,
         quality: job.quality,
+        warnings: notice.warning ? [notice.warning] : undefined,
       });
     }
     if (imageJobPollState(job.status) === "error") {
       const owner = dbEnabled ? await JOBS.owner(jobId) : undefined;
       return NextResponse.json({ status: "error", error: job.error, reviewRequired: job.status === "needs_attention", user: owner ? await getUser(owner) : undefined });
     }
-    return NextResponse.json({ status: "pending", error: job.error || "" });
+    return NextResponse.json({ status: "pending",...((job as {queueState?:string}).queueState?{operationStatus:"queued"}:{}), error: job.error || "" });
   }
 
   // 健康检查:绝不暴露模型名/上游供应商/密钥来源(铁律:绝不泄露所用模型)。
@@ -1321,4 +1273,14 @@ async function createSubmission(request: Request) {
   return withBiRequest(request, () => handleObservedPost(request));
 }
 
-export async function POST(request:Request){const invalid = await canvasParameterError(request); if (invalid) return invalid; return withBillingIntent(request,()=>createSubmission(request));}
+export async function POST(request:Request){
+  const invalid = currentImagegenStep()?null:await canvasParameterError(request); if (invalid) return invalid;
+  // Keep the original fingerprint for idempotent receipts. Only a new accepted action
+  // resolves its frame, before withBiRequest freezes the model/price facts.
+  return withBillingIntent(request,async()=>{
+    if (currentImagegenStep() || imageWorkerAuthorized(request)) return createSubmission(request);
+    if (dbEnabled && !await resolveUserEmail(request)) return NextResponse.json({error:"请先登录后再生成"},{status:401});
+    try { return createSubmission(await normalizeLegacyFrameRequest(request)); }
+    catch (error) { if(error instanceof LegacyFrameError)return NextResponse.json({error:error.message,code:"REFERENCE_FRAME_INVALID"},{status:400});throw error; }
+  });
+}

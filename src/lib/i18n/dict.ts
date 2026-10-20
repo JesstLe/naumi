@@ -2,6 +2,7 @@
 // Anything not yet migrated stays hardcoded (Chinese) in components and simply
 // won't switch — the site degrades gracefully during the rollout.
 import { BRAND } from "@/lib/brand";
+import {videoZh,videoEn} from "./video";
 
 export type Locale = "zh" | "en";
 export const LOCALES: Locale[] = ["zh", "en"];
@@ -14,6 +15,7 @@ export function normalizeLocale(v: string | undefined | null): Locale {
 type Dict = Record<string, unknown>;
 
 const zh: Dict = {
+  video:videoZh,
   nav: {
     home: "首页",
     generate: "生成",
@@ -299,7 +301,7 @@ const zh: Dict = {
     newCanvasHint: "拖入一张或多张图片，或右键添加节点",
     importDropHint: "松开以批量导入图片",
     importUnsupported: "仅支持 PNG、JPG、WebP 图片",
-    importTooLarge: "图片过大（每张不超过 12MB）",
+    importTooLarge: "图片过大（原图每张不超过 64MiB）",
     importEmpty: "图片为空",
     importFailed: "上传失败，请重新拖入此图",
     importSync: "同步画布",
@@ -1020,6 +1022,7 @@ const zh: Dict = {
 };
 
 const en: Dict = {
+  video:videoEn,
   nav: {
     home: "Home",
     generate: "Generate",
@@ -1306,7 +1309,7 @@ const en: Dict = {
     newCanvasHint: "Drop one or more images, or right-click to add a node",
     importDropHint: "Drop to import images",
     importUnsupported: "Only PNG, JPG and WebP images are supported",
-    importTooLarge: "Image too large (12MB maximum per image)",
+    importTooLarge: "Image too large (64MiB maximum per original)",
     importEmpty: "Image is empty",
     importFailed: "Upload failed. Drop this image again to retry",
     importSync: "Sync canvas",

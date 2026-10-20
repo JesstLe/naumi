@@ -108,6 +108,12 @@ upgrade_release_compose() {
   ensure_app_env "$compose" MODEL_CONFIG_ENVELOPE_SECRET '${MODEL_CONFIG_ENVELOPE_SECRET:-}'
   ensure_app_env "$compose" MODEL_CONFIG_TRUSTED_ORIGINS '${MODEL_CONFIG_TRUSTED_ORIGINS:-}'
   ensure_app_env "$compose" STORAGE_DRIVER '${STORAGE_DRIVER:-local}'
+  ensure_app_env "$compose" MEDIA_PRIVATE '${MEDIA_PRIVATE:-0}'
+  ensure_app_env "$compose" R2_ACCOUNT_ID '${R2_ACCOUNT_ID:-}'
+  ensure_app_env "$compose" R2_BUCKET '${R2_BUCKET:-}'
+  ensure_app_env "$compose" R2_ACCESS_KEY_ID '${R2_ACCESS_KEY_ID:-}'
+  ensure_app_env "$compose" R2_SECRET_ACCESS_KEY '${R2_SECRET_ACCESS_KEY:-}'
+  ensure_app_env "$compose" R2_PUBLIC_BASE_URL '${R2_PUBLIC_BASE_URL:-}'
   ensure_app_env "$compose" NAUMI_IMAGE_QUALITY_SUPPORTED '${NAUMI_IMAGE_QUALITY_SUPPORTED:-0}'
   ensure_app_env "$compose" OPENAI_IMAGE_QUALITY '${OPENAI_IMAGE_QUALITY:-medium}'
   ensure_app_env "$compose" NAUMI_PUBLIC_COMMERCE '${NAUMI_PUBLIC_COMMERCE:-0}'
@@ -135,10 +141,39 @@ upgrade_release_compose() {
   echo "COMPOSE_UPGRADE_RESULT=PASS VIDEO_WORKER=present COMMIT=$commit"
 }
 
+if [ "${1:-}" = --staging-media-worker ]; then
+  shift
+  exec bash "$(dirname "$0")/staging/prepare-media-worker.sh" "$@"
+fi
+
+if [ "${1:-}" = --staging-fixed-image ]; then
+  shift
+  exec bash "$(dirname "$0")/staging/deploy-fixed-image.sh" "$@"
+fi
+
 if [ "${1:-}" = --upgrade-compose ]; then
   test "$#" -eq 3
   upgrade_release_compose "$2" "$3"
   exit 0
+fi
+
+# The in-place body is historical. New publication uses a durable lifecycle;
+# offline legacy fixtures have a separate explicit entry, not an environment-only bypass.
+if [ "${1:-}" = --lifecycle ]; then
+  shift
+  exec python3 "$(dirname "$0")/ops/release_lifecycle.py" "$@"
+fi
+if [ "${1:-}" = --offline-legacy-fixture ] &&
+   [ "${NAUMI_VERIFY_RELEASE_FIXTURE:-}" = 1 ] &&
+   [ -f /.dockerenv ] &&
+   [ -f /fixture/NAUMI_OFFLINE_RELEASE_FIXTURE ] &&
+   [ "$(command -v docker)" = /fixture/bin/docker ] &&
+   [ "$(readlink -f /opt/naumi/current)" = /opt/naumi/releases/fixture-old ] &&
+   [ ! -S /var/run/docker.sock ]; then
+  shift
+else
+  echo 'RELEASE_BLOCKED=LEGACY_INPLACE_ENTRY; USE=--lifecycle; LIVE_MUTATIONS=0' >&2
+  exit 78
 fi
 
 test "$#" -eq 3

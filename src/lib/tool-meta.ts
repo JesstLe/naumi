@@ -77,6 +77,11 @@ export const TOOLS: ToolMeta[] = [
   },
   // ── 生成创作(独立全工作台) ──
   {
+    key: "品牌包装策略", en: "Packaging strategy", slug: "packaging-strategy", href: "/tools/packaging-strategy", category: "生成创作",
+    Icon: Palette, desc: "填写产品简报，生成包装定位、创意方向与 SKU 规则",
+    action: "制定包装策略", cost: 0, ctrls: [], workspace: true, live: true, inMenu: true,
+  },
+  {
     key: "AI 生图", en: "AI image", slug: "generate", href: "/generate", category: "生成创作",
     Icon: Sparkles, desc: "一句话直接出商品图,支持多比例多张并发",
     action: "立即生成", cost: 4, ctrls: [], workspace: true, live: true, inMenu: true,
@@ -87,9 +92,19 @@ export const TOOLS: ToolMeta[] = [
     action: "生成视频", cost: 20, ctrls: [], workspace: true, live: true, inMenu: true,
   },
   {
+    key: "3D 工作台", en: "3D product studio", slug: "studio3d", href: "/studio3d", category: "生成创作",
+    Icon: Cuboid, desc: "产品建模、包装贴图、灯光相机与多视角渲染",
+    action: "打开 3D 工作台", cost: 0, ctrls: [], workspace: true, live: true, inMenu: true,
+  },
+  {
     key: "一键套图", en: "Image suite", slug: "suite", href: "/suite", category: "生成创作",
     Icon: Layers, desc: "上传产品图,智能匹配或自定义主图、副图和详情页",
     action: "生成套图", cost: 78, ctrls: [], workspace: true, live: true, inMenu: true,
+  },
+  {
+    key: "参考工作台", en: "Reference workbench", slug: "batchshot", href: "/batchshot", category: "生成创作",
+    Icon: Box, desc: "批量上传产品图+风格参考图,按主图、详情图、SKU 一次出整套任务",
+    action: "打开参考工作台", cost: 0, ctrls: [], workspace: true, live: true, inMenu: true,
   },
   {
     key: "Agent 任务", en: "Agent tasks", slug: "agent", href: "/agent", category: "生成创作",
@@ -251,7 +266,9 @@ export function toolBySlug(slug: string): ToolMeta | undefined {
 }
 
 export function toolByKey(key: string): ToolMeta | undefined {
-  return TOOLS.find((t) => t.key === key);
+  // Keep older label-based callers working; routes and permission IDs stay stable.
+  const canonicalKey = key === "批量出图" ? "参考工作台" : key;
+  return TOOLS.find((t) => t.key === canonicalKey);
 }
 
 export function toolsByCategory(cat: ToolCategory): ToolMeta[] {

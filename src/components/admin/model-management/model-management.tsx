@@ -3,17 +3,26 @@ import {imageModelDisplayId} from "@/lib/image-model-routing";
 import {type ChannelPolicy,CHANNEL_PROTOCOLS} from "@/lib/model-config/channel-policy";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, ArrowUp, ArrowDown, Check, ChevronRight, CircleHelp, Database, ImageIcon, Loader2, Plus, RefreshCw, Search, Unplug, X } from "lucide-react";
+import { ArrowRight, ArrowUp, ArrowDown, Check, ChevronRight, Database, Loader2, Plus, RefreshCw, Search, Unplug, X } from "lucide-react";
 import { authHeader } from "@/lib/supabase";
 import { browserRandomUUID } from "@/lib/browser-crypto";
 import type { ModelManagementState, ManagedModelRow } from "@/lib/model-config/management";
 import type { CatalogEntry } from "@/lib/model-config/catalog-store";
 import { encryptCredential } from "../model-config/provider-editor";
 import styles from "./model-management.module.css";
+import clarity from "./model-management-clarity.module.css";
+import channelStyles from "./channel-policy-editor.module.css";
+import { ChannelPolicyEditor } from "./channel-policy-editor";
+import { ModelMappingCard, ModelMappingHeader, type MappingAction } from "./model-mapping-card";
 import type {ManagedModelCreditPricing} from "@/lib/model-config/credit-overrides";
 import {DISPLAY_QUALITY_IDS,DEFAULT_QUALITY_LABELS} from "@/lib/model-config/quality-policy";
 import {RESOLUTION_FIELDS,RATIO_FIELDS,type ResolutionParameters} from "@/lib/model-config/resolution-policy";
 import {MODEL_CATALOG_REFRESH} from "@/lib/model-config/public-client";
+import type {VideoModelDefinition,VideoWireProfile} from "@/lib/video/capability-schema";
+import {VideoCapabilityEditor} from "../model-config/video-capability-editor";
+import {videoParametersSchema,type VideoParameters} from "@/lib/model-config/video-policy";
+
+import {ImagegenRoutesEditor} from "./imagegen-routes-editor";
 
 type State = ModelManagementState & { catalogs: CatalogEntry[] };
 type Operation = Record<string, unknown> & { action: string; id: string; expectedVersion: number };
@@ -26,6 +35,18 @@ const protocols = [
   ["apimart-images", "APIMart 图片", "https://api.apimart.ai"],
   ["openai-chat", "OpenAI 文字", "https://api.example.com/v1"],
   ["openai-videos", "OpenAI 视频", "https://api.example.com/v1"],
+  ["ark", "火山方舟视频", "https://ark.example.com/api/v3"],
+  ["kie", "KIE 视频", "https://api.example.com/api/v1"],
+  ["apimart", "API Mart 视频", "https://api.apimart.ai"],
+  ["gemini", "Gemini 视频", "https://generativelanguage.googleapis.com"],
+  ["minimax", "MiniMax H3", "https://api.example.com"],
+  ["metaso", "METASO H3", "https://api.example.com"],
+  ["tokendance", "TokenDance", "https://api.example.com"],
+  ["tfrouter", "TF-router 视频", "https://api.toonflow.net/v1"],
+  ["compshare", "Compshare 视频", "https://api.modelverse.cn"],
+  ["comfyui", "ComfyUI 工作流", "https://api.example.com"],
+  ["autodl", "AutoDL 工作流", "https://api.example.com"],
+  ["runninghub", "RunningHub 工作流", "https://api.example.com"],
 ];
 async function api(body?: unknown) {
   const response = await fetch(endpoint, { method: body ? "POST" : "GET", cache: "no-store", headers: { ...await authHeader(), ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -58,6 +79,9 @@ export function ModelManagement() {
   const [channelDraft,setChannelDraft]=useState<ChannelPolicy|null>(null);
   const [resolutionRow,setResolutionRow]=useState<ManagedModelRow|null>(null);
   const [parameters,setParameters]=useState<ManagedModelRow|null>(null);
+  const [videoParameters,setVideoParameters]=useState<ManagedModelRow|null>(null);
+
+  const [advancedRow,setAdvancedRow]=useState<ManagedModelRow|null>(null);
   const [price,setPrice]=useState<ManagedModelRow|null>(null);
   const [register, setRegister] = useState<{ providerId: string; model: string; returnRowId?: string; returnChannelRowId?:string } | null>(null), [refreshing, setRefreshing] = useState<string[]>([]);
   const mounted = useRef(true), loadingGuard = useRef(false), mutationGuard = useRef(false);
@@ -109,21 +133,22 @@ export function ModelManagement() {
     const returnRowId = operation.action === "register" ? register?.returnRowId : undefined;
     const returnChannelRowId = operation.action === "register" ? register?.returnChannelRowId : undefined;
     mutationGuard.current = true; setBusy(true); setError(""); setNotice(""); setPending(operation);
-    setRow(null); setRename(null); setConnect(false); setRegister(null);
+    setRow(null); setRename(null); setConnect(false); setRegister(null);setAdvancedRow(null);
     try { sessionStorage.setItem(pendingKey, JSON.stringify(operation)); } catch {}
     try {
       const result = await api(operation);
-      if (result.publication.phase !== "applied") { setScope(null);setPrice(null);setParameters(null);setResolutionRow(null);setChannelRow(null);setSorting(false); setNotice("发布结果待核对。请点击“核对并继续”，系统会沿用同一操作，不重复创建发布。"); return; }
-      clearPending(); setRow(null); setScope(null);setPrice(null);setParameters(null);setResolutionRow(null);setChannelRow(null);setSorting(false); setConnect(false); setRegister(null);
-      if(["pricing","parameters","resolutions","channels","order","scope","switch","rename"].includes(operation.action))window.dispatchEvent(new Event(MODEL_CATALOG_REFRESH));
-      setNotice(operation.action === "channels" ? "供应通道已生效，新任务使用新策略，已接受任务保留原配置。" : operation.action === "resolutions" ? "分辨率显示与供应通道映射已生效。新任务使用新配置，已接受任务保留原参数。" : operation.action === "order" ? "模型排序已生效，前端各工具按此顺序展示可用模型。" : operation.action === "parameters" ? "显示档位与上游映射已生效。新请求使用新参数，已接受的任务保留原映射。" : operation.action === "pricing" ? "积分售价已生效。前端报价与实际扣费使用同一配置，已开始的任务保留原报价。" : operation.action === "scope" ? "工具范围已生效。新请求使用新范围，已经开始的任务保留原配置。" : operation.action === "rename" ? "显示名称已更新，前端刷新模型列表后生效。" : operation.action === "switch" ? "实际模型已切换。新请求使用新配置，已经开始的任务保留原模型。" : operation.action === "connect" ? "上游已接入，正在自动发现模型 ID。" : "模型已添加到可切换列表。");
+      if (result.publication.phase !== "applied") { setScope(null);setPrice(null);setParameters(null);setVideoParameters(null);setResolutionRow(null);setChannelRow(null);setSorting(false); setNotice("发布结果待核对。请点击“核对并继续”，系统会沿用同一操作，不重复创建发布。"); return; }
+      clearPending(); setRow(null); setScope(null);setPrice(null);setParameters(null);setVideoParameters(null);setResolutionRow(null);setChannelRow(null);setSorting(false); setConnect(false); setRegister(null);
+      if(["pricing","parameters","video-parameters","resolutions","channels","order","scope","switch","rename"].includes(operation.action))window.dispatchEvent(new Event(MODEL_CATALOG_REFRESH));
+      setNotice(operation.action === "video-parameters" ? "视频能力已生效。" : operation.action === "channels" ? "供应通道已生效，新任务使用新策略，已接受任务保留原配置。" : operation.action === "resolutions" ? "分辨率显示与供应通道映射已生效。新任务使用新配置，已接受任务保留原参数。" : operation.action === "order" ? "模型排序已生效，前端各工具按此顺序展示可用模型。" : operation.action === "parameters" ? "显示档位与上游映射已生效。新请求使用新参数，已接受的任务保留原映射。" : operation.action === "pricing" ? "积分售价已生效。前端报价与实际扣费使用同一配置，已开始的任务保留原报价。" : operation.action === "scope" ? "工具范围已生效。新请求使用新范围，已经开始的任务保留原配置。" : operation.action === "rename" ? "显示名称已更新，前端刷新模型列表后生效。" : operation.action === "switch" ? "实际模型已切换。新请求使用新配置，已经开始的任务保留原模型。" : operation.action === "connect" ? "上游已接入，正在自动发现模型 ID。" : "模型已添加到可切换列表。");
       const refreshed = await load(true);
+      if(operation.action==="imagegen-parameters"){window.dispatchEvent(new Event(MODEL_CATALOG_REFRESH));setNotice("图像高级能力与实际参数已发布，新任务使用新映射。");}
       if(returnRowId && refreshed) setRow(refreshed.rows.find(r=>r.id===returnRowId) || null);
       if(returnChannelRowId && refreshed) setChannelRow(refreshed.rows.find(r=>r.id===returnChannelRowId) || null);
     } catch (e) {
       const failure = e as Error & { code?:string; operationNotStaged?: boolean; publication?: { phase: string } };
       if (failure.operationNotStaged || failure.publication?.phase === "failed") clearPending();
-      else {setScope(null);setPrice(null);setParameters(null);setResolutionRow(null);setChannelRow(null);setSorting(false);}
+      else {setScope(null);setPrice(null);setParameters(null);setVideoParameters(null);setResolutionRow(null);setChannelRow(null);setSorting(false);}
       setError(failure.message || "操作失败，请重试");
       if(failure.code==="METADATA_CHANGED")await load(false);
     } finally { setBusy(false); mutationGuard.current = false; }
@@ -133,33 +158,45 @@ export function ModelManagement() {
   }
   const rows = state?.rows.filter(r => (filter === "all" || r.modality === filter) && `${r.label} ${r.alias} ${r.routes.map(x => `${x.model} ${x.provider}`).join(" ")} ${r.features.map(f => f.label).join(" ")}`.toLowerCase().includes(search.toLowerCase())) || [];
   const locked = busy || !!pending;
-  return <main className={styles.page}>
+  return <main className={`${styles.page} ${clarity.page}`}>
     <div className={styles.topline}><span className={styles.miniBrand}><span className={styles.brandMark}>N</span>Naumi <span>模型工作台</span></span><div className={styles.libraryLinks}><Link href="/admin/model-management/library">元数据与成本库 <Database size={14}/></Link><Link href="/admin/bi/models">完整配置中心 <ChevronRight size={14} /></Link></div></div>
-    <header className={styles.hero}><div><h1>把模型连接，变简单。</h1><p>从用户看到的名字，到真正执行的模型。<br />在这里看清每条连接，也能直接更换它。</p></div><button className={styles.primary} onClick={() => { setTab("sources"); setConnect(true); }} disabled={!state || locked}><Plus size={17} />接入上游</button></header>
-    <div className={styles.flow} aria-label="模型连接路径"><span><ImageIcon size={19} /><b>前端名称</b><small>用户看到的名称 / 别名</small></span><ArrowRight size={19} /><span><Database size={19} /><b>实际模型</b><small>请求中真正使用的模型 ID</small></span><ArrowRight size={19} /><span><Unplug size={19} /><b>上游来源</b><small>模型从哪个接口提供</small></span></div>
+    <header className={`${styles.hero} ${clarity.header}`}><h1>模型管理</h1><button className={styles.primary} onClick={() => { setTab("sources"); setConnect(true); }} disabled={!state || locked}><Plus size={17} />接入上游</button></header>
     <div className={styles.tabs}><div role="tablist" aria-label="模型管理"><button role="tab" id="models-tab" aria-selected={tab === "models"} aria-controls="models-panel" onClick={() => setTab("models")}>模型映射 <span>{state?.rows.length ?? "—"}</span></button><button role="tab" id="sources-tab" aria-selected={tab === "sources"} aria-controls="sources-panel" onClick={() => setTab("sources")}>上游来源 <span>{state?.providers.length ?? "—"}</span></button></div><span className={styles.version}>{state ? `模型配置 v${state.version}` : "正在读取生效配置"}<button aria-label="刷新生效配置" disabled={loading || locked} onClick={() => { setError(""); void load(true); }}><RefreshCw size={15} className={loading ? styles.spin : ""} /></button></span></div>
     {error && <div role="alert" className={styles.error}>{error}</div>}
     {notice && <div role="status" className={styles.notice}>{notice}</div>}
     {pending && <div className={styles.pending}><span>有一项发布结果需要核对，已保留操作编号。</span><button className={styles.primary} disabled={busy} onClick={() => void run(pending)}>{busy && <Loader2 size={16} className={styles.spin} />}核对并继续</button></div>}
     {state && !state.managed && <div className={styles.error}>当前实例未启用统一模型配置，下面是注册表中的模型。用户侧仍使用旧配置；请先在完整配置中心完成接入。</div>}
     {!state && loading ? <div className={styles.empty}><Loader2 className={styles.spin} />正在读取前端模型与真实路由…</div> : !state ? <div className={styles.empty}><Unplug /><h2>模型配置暂时无法读取</h2><p>检查数据库和 Router 管理连接后重试。</p><button className={styles.secondary} onClick={() => void load(true)}>重新读取</button></div> : tab === "models" ? <section id="models-panel" role="tabpanel" aria-labelledby="models-tab">
-      <div className={styles.toolbar}><div className={styles.filters} aria-label="模型类型">{[["all", "全部"], ["image", "图片"], ["text", "文字"], ["video", "视频"]].map(([id, label]) => <button key={id} aria-pressed={filter === id} onClick={() => setFilter(id)}>{label}</button>)}</div><button className={styles.secondary} disabled={locked} onClick={()=>setSorting(true)}>调整排序</button><label className={styles.search}><Search size={16} /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="搜索名称、模型 ID 或功能" aria-label="搜索模型" /></label></div>
-      <div className={styles.mapping}><div className={styles.tableHead}><span>前端名称</span><span>实际调用模型 / 上游来源</span><span>操作</span></div>{rows.map(r => <article className={styles.modelRow} key={r.id} data-testid={`managed-model-${r.id}`}>
-        <div className={styles.modelName}><span className={styles.modality}>{types[r.modality]}</span><h2>{r.label}</h2>{r.publicIds.length > 1 && <p>模型家族 · {r.publicIds.length} 个比例分支，统一管理</p>}<div className={styles.scopeSummary}><span>应用工具 {r.features.length} 项</span><button disabled={locked || !state.managed} onClick={()=>setScope(r)}>编辑范围</button></div><div className={styles.featureTags}>{r.features.map(f => <span key={f.id}>{f.label}</span>)}</div>{!r.features.length && <p>尚未应用到工具，可随时重新选择范围。</p>}</div>
-        <div className={styles.routes}>{r.routes.map((route, index) => <div key={`${route.upstreamId}-${route.kind}`} className={styles.route}><span className={styles.routeDot} data-enabled={route.enabled} /><div><code>{route.model}</code><p>{route.provider}<span>{r.supplierRouting || r.conditional || r.preset || r.publicIds.length > 1 ? route.kind : "已配置"}</span></p></div></div>)}{r.conditional && <p className={styles.ruleNote}>具体调用由条件或回退规则决定</p>}</div>
-        <div className={styles.rowActions}><button className={styles.switchButton} disabled={locked || !state.managed} onClick={() => setRename(r)}>修改显示名称</button>{r.modality === "image" && <button className={styles.switchButton} disabled={locked || r.preset || !r.qualityConfig?.routes.every(v=>v.editable)} title={r.preset || !r.qualityConfig?.routes.every(v=>v.editable)?"此路径由外部路由或成本预设管理参数":"配置显示档位与实际传参"} onClick={()=>{setError("");setParameters(r);}}>参数设置</button>}{r.modality === "image" && <button className={styles.switchButton} disabled={locked || !state.managed} onClick={()=>{setError("");setResolutionRow(r);}}>分辨率设置</button>}{r.channelsEditable && <button className={styles.switchButton} disabled={locked || !state.managed} onClick={()=>{setError("");setChannelDraft(null);setChannelRow(r);}}>供应通道{r.supplierRouting?` · ${r.supplierRouting.channels.filter(c=>c.enabled).length}`:""}</button>}<button className={styles.switchButton} disabled={locked || !state.managed || !r.features.length} onClick={() => {setError("");setPrice(r);}}>设置积分</button><button className={styles.switchButton} disabled={locked || !state.managed} onClick={() => {setSwitchProvider(r.routes[0]?.providerId||"");setRow(r);}}>{r.modality==="image"?"更换模型":"更换通道 / 模型"} <ChevronRight size={15} /></button><small className={styles.priceCaption}>{r.pricing?.[0]?.credits!==null && r.pricing?.[0] ? `${r.pricing[0].estimated?"预估":"参考"} ${r.pricing[0].credits} 积分/${r.pricing[0].unit==="image"?"张":r.pricing[0].unit==="item"?"项":"次"}` : "按工具配置售价"}</small></div>
-      </article>)}</div>
+      <div className={`${styles.toolbar} ${clarity.toolbar}`}><div className={styles.filters} aria-label="模型类型">{[["all", "全部"], ["image", "图片"], ["text", "文字"], ["video", "视频"]].map(([id, label]) => <button key={id} aria-pressed={filter === id} onClick={() => setFilter(id)}>{label}</button>)}</div><button className={styles.secondary} disabled={locked} onClick={()=>setSorting(true)}>调整排序</button><label className={styles.search}><Search size={16} /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="搜索名称、模型 ID 或功能" aria-label="搜索模型" /></label></div>
+      <div className={`${styles.mapping} ${clarity.mapping}`}><ModelMappingHeader />{rows.map(r => {
+        const actions: MappingAction[] = [
+          { label: "修改显示名称", group: "display", disabled: locked || !state.managed, onClick: () => setRename(r) },
+          { label: "设置积分", group: "display", disabled: locked || !state.managed || !r.features.length, onClick: () => { setError(""); setPrice(r); } },
+          { label: r.modality === "image" ? "更换模型" : "更换通道 / 模型", group: "routing", disabled: locked || !state.managed, onClick: () => { setSwitchProvider(r.routes[0]?.providerId || ""); setRow(r); } },
+        ];
+        if (r.channelsEditable) actions.push({ label: "供应通道", group: "routing", disabled: locked || !state.managed, onClick: () => { setError(""); setChannelDraft(null); setChannelRow(r); } });
+        if (r.modality === "video") actions.push({ label: "视频能力", group: "parameters", disabled: locked || !state.managed || !r.videoConfig?.routes.length, onClick: () => { setError(""); setVideoParameters(r); } });
+        if (r.modality === "image") actions.push(
+          { label: "参数设置", group: "parameters", disabled: locked || r.preset || !r.qualityConfig?.routes.every(v => v.editable), title: r.preset || !r.qualityConfig?.routes.every(v => v.editable) ? "此路径由外部路由或成本预设管理参数" : "配置显示档位与实际传参", onClick: () => { setError(""); setParameters(r); } },
+          { label: "分辨率设置", group: "parameters", disabled: locked || !state.managed, onClick: () => { setError(""); setResolutionRow(r); } },
+        );
+        if (r.modality === "image" && state.managed) actions.push({ label: "图像高级参数", group: "parameters", disabled: locked, onClick: () => setAdvancedRow(r) });
+        return <ModelMappingCard key={r.id} row={r} actions={actions} scopeDisabled={locked || !state.managed} onScope={() => setScope(r)} />;
+      })}</div>
+      <p className={clarity.listFooter}>显示 {rows.length} / {state.rows.length} 个前端模型</p>
       {!rows.length && <div className={styles.empty}><Search /><h2>{state.rows.length ? "没有匹配的模型" : "前端暂无可见模型"}</h2><p>{state.rows.length ? "尝试其他名称、功能或类型。" : "这里只显示前端当前已启用、可展示的模型。"}</p></div>}
-      <p className={styles.footerNote}><CircleHelp size={15} />同一前端模型用于多个功能时，更换会对这些功能一起生效。模型来源与积分价格由管理后台统一配置。</p>
-    </section> : <section id="sources-panel" role="tabpanel" aria-labelledby="sources-tab"><div className={styles.sourceIntro}><div><h2>让模型有来源。</h2><p>接入上游 URL 和凭据，自动读取模型目录。再将已确认能力的模型加入可切换列表。</p></div><button className={styles.secondary} disabled={locked} onClick={() => setConnect(true)}><Plus size={16} />新增来源</button></div><div className={styles.sources}>{state.providers.map(p => {
+
+    </section> : <section id="sources-panel" role="tabpanel" aria-labelledby="sources-tab"><div className={styles.sourceIntro}><div><h2>上游来源</h2><p>接入上游 URL 和凭据，自动读取模型目录。再将已确认能力的模型加入可切换列表。</p></div><button className={styles.secondary} disabled={locked} onClick={() => setConnect(true)}><Plus size={16} />新增来源</button></div><div className={styles.sources}>{state.providers.map(p => {
       const catalog = state.catalogs.find(c => c.providerId === p.id), refreshingNow = refreshing.includes(p.id);
       return <Source key={p.id} provider={p} catalog={catalog} refreshing={refreshingNow} locked={locked} candidates={state.candidates} onRefresh={() => void refreshProvider(p.id)} onRegister={model => setRegister({ providerId: p.id, model })} />;
     })}</div>{!state.providers.length && <div className={styles.empty}><Unplug /><h2>接入第一个上游来源</h2><p>输入接口地址与 API Key，系统会自动发现模型 ID。</p></div>}</section>}
     {row && state && <SwitchDialog row={state.rows.find(r=>r.id===row.id) || row} state={state} initialProvider={switchProvider} refreshing={refreshing} locked={locked} busy={busy} onRefresh={providerId=>void refreshProvider(providerId)} onRegister={(providerId,model)=>{setSwitchProvider(providerId);setRegister({providerId,model,returnRowId:row.id});setRow(null);}} onClose={() => setRow(null)} onSave={upstreamId => void run(operation("switch", { rowId: row.id, upstreamId }))} />}
     {rename && <RenameDialog row={rename} locked={locked} onClose={() => setRename(null)} onSave={label => void run(operation("rename", { rowId: rename.id, label }))} />}
+    {advancedRow&&state&&<Dialog title="图像高级参数" locked={locked} onClose={()=>setAdvancedRow(null)}><label className={styles.field}>前端模型<select value={advancedRow.id} disabled={locked} onChange={e=>setAdvancedRow(state.rows.find(r=>r.id===e.target.value)||null)}>{state.rows.filter(r=>r.modality==="image").map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label><ImagegenRoutesEditor key={advancedRow.id} row={advancedRow} locked={locked} onSave={routes=>void run(operation("imagegen-parameters",{rowId:advancedRow.id,routes}))}/></Dialog>}
     {channelRow && state && <ChannelsDialog row={state.rows.find(r=>r.id===channelRow.id)||channelRow} state={state} initial={channelDraft} refreshing={refreshing} locked={locked} error={error} onRefresh={id=>void refreshProvider(id)} onRegister={(providerId,model,draft)=>{setChannelDraft(draft);setRegister({providerId,model,returnChannelRowId:channelRow.id});setChannelRow(null);}} onClose={()=>setChannelRow(null)} onSave={policy=>void run(operation("channels",{rowId:channelRow.id,policy}))}/>}
     {resolutionRow && <ResolutionsDialog row={resolutionRow} locked={locked} error={error} onClose={()=>setResolutionRow(null)} onSave={(resolutions,parameters)=>void run(operation("resolutions",{rowId:resolutionRow.id,resolutions,...(parameters!==undefined?{parameters}:{})}))}/>}
     {parameters && <ParametersDialog row={state?.rows.find(r=>r.id===parameters.id) || parameters} locked={locked} error={error} onClose={()=>setParameters(null)} onSave={value=>void run(operation("parameters",{rowId:parameters.id,parameters:value}))}/>}
+    {videoParameters && <VideoParametersDialog row={videoParameters} locked={locked} error={error} onClose={()=>setVideoParameters(null)} onSave={routes=>void run(operation("video-parameters",{rowId:videoParameters.id,routes}))}/>}
     {sorting && state && <OrderDialog rows={state.rows} locked={locked} error={error} onClose={()=>setSorting(false)} onSave={rowIds=>void run(operation("order",{rowIds}))} />}
     {scope && <ScopeDialog row={scope} locked={locked} error={error} onClose={()=>setScope(null)} onSave={(features,canvas)=>void run(operation("scope",{rowId:scope.id,features,...(canvas!==undefined?{canvas}:{})}))}/>}
     {price && <PriceDialog row={price} locked={locked} error={error} onClose={()=>setPrice(null)} onSave={(features,pricing)=>void run(operation("pricing",{rowId:price.id,features,pricing}))}/>}
@@ -323,8 +360,10 @@ function RegisterDialog({ model, protocol, locked, onClose, onSave }: { model: s
   const image = ["openai-images", "apimart-images", "new-api-flow"].includes(protocol), text = protocol === "openai-chat";
   const [edit, setEdit] = useState(false), [vision, setVision] = useState(false), [confirmed, setConfirmed] = useState(false), [references, setReferences] = useState(0);
   const [qualityRank, setQualityRank] = useState(2);
+  const [videoDefinition,setVideoDefinition]=useState<VideoModelDefinition>();
+  const [videoProfile,setVideoProfile]=useState<VideoWireProfile>();
   const [qualities, toggleQuality] = useArray(), [resolutions, toggleResolution] = useArray();
-  return <Dialog title="添加实际模型" onClose={onClose} locked={locked}><div className={styles.dialogBody}><div className={styles.actualModel}><code>{model}</code><span>来自上游模型目录</span></div><p className={styles.ruleNote}>目录仅提供模型 ID。请按供应商文档或已有测试结果确认能力，系统不会从名称猜测能力或成本。</p><fieldset className={styles.capabilities} disabled={locked}>{image && <><label><input type="checkbox" checked={edit} onChange={e => setEdit(e.target.checked)} />支持图片编辑 / 参考图输入</label><label className={styles.field}>可用于的质量档<select value={qualityRank} onChange={e => setQualityRank(Number(e.target.value))}>{[[1,"仅草稿"],[2,"标准"],[3,"高质量"],[4,"精细"],[5,"最高"]].map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label><p>支持的质量参数（不支持可留空）</p><div>{["low", "medium", "high", "xhigh", "max", "auto"].map(q => <label key={q}><input type="checkbox" checked={qualities.includes(q)} onChange={() => toggleQuality(q)} />{q}</label>)}</div><p>已确认的原生尺寸</p><div>{["1K", "2K", "4K"].map(r => <label key={r}><input type="checkbox" checked={resolutions.includes(r)} onChange={() => toggleResolution(r)} />{r}</label>)}</div></>}{text && <label><input type="checkbox" checked={vision} onChange={e => setVision(e.target.checked)} />支持图片理解</label>}{(image || text) && <label className={styles.field}>最大参考图数量<input type="number" min={0} max={32} value={references} onChange={e => setReferences(Number(e.target.value))} /></label>}<label className={styles.confirmation}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />我已确认该模型支持{image ? "图片生成" : text ? "文字生成" : "视频生成"}及上述能力，并可使用当前协议调用。</label></fieldset><p className={styles.ruleNote}>添加不会改变前端名称或当前路由。需要蒙版、保留主体等高级能力时，请使用完整配置中心。</p></div><footer className={styles.dialogFooter}><button className={styles.secondary} disabled={locked} onClick={onClose}>取消</button><button className={styles.primary} disabled={locked || !confirmed} onClick={() => onSave({ confirmed: true, edit, vision, qualityRank, qualities, resolutions, maxReferenceImages: references })}>添加到可切换列表</button></footer></Dialog>;
+  return <Dialog title="添加实际模型" onClose={onClose} locked={locked}><div className={styles.dialogBody}><div className={styles.actualModel}><code>{model}</code><span>来自上游模型目录</span></div><p className={styles.ruleNote}>目录仅提供模型 ID。请按供应商文档或已有测试结果确认能力，系统不会从名称猜测能力或成本。</p><fieldset className={styles.capabilities} disabled={locked}>{image && <><label><input type="checkbox" checked={edit} onChange={e => setEdit(e.target.checked)} />支持图片编辑 / 参考图输入</label><label className={styles.field}>可用于的质量档<select value={qualityRank} onChange={e => setQualityRank(Number(e.target.value))}>{[[1,"仅草稿"],[2,"标准"],[3,"高质量"],[4,"精细"],[5,"最高"]].map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label><p>支持的质量参数（不支持可留空）</p><div>{["low", "medium", "high", "xhigh", "max", "auto"].map(q => <label key={q}><input type="checkbox" checked={qualities.includes(q)} onChange={() => toggleQuality(q)} />{q}</label>)}</div><p>已确认的原生尺寸</p><div>{["1K", "2K", "4K"].map(r => <label key={r}><input type="checkbox" checked={resolutions.includes(r)} onChange={() => toggleResolution(r)} />{r}</label>)}</div></>}{text && <label><input type="checkbox" checked={vision} onChange={e => setVision(e.target.checked)} />支持图片理解</label>}{(image || text) && <label className={styles.field}>最大参考图数量<input type="number" min={0} max={32} value={references} onChange={e => setReferences(Number(e.target.value))} /></label>}{!image&&!text&&<VideoCapabilityEditor value={videoDefinition} profile={videoProfile} onChange={(definition,profile)=>{setVideoDefinition(definition);setVideoProfile(profile);if(typeof definition?.limits?.images==="number")setReferences(definition.limits.images);}}/>}<label className={styles.confirmation}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />我已确认该模型支持{image ? "图片生成" : text ? "文字生成" : "视频生成"}及上述能力，并可使用当前协议调用。</label></fieldset><p className={styles.ruleNote}>添加不会改变前端名称或当前路由。需要蒙版、保留主体等高级能力时，请使用完整配置中心。</p></div><footer className={styles.dialogFooter}><button className={styles.secondary} disabled={locked} onClick={onClose}>取消</button><button className={styles.primary} disabled={locked || !confirmed} onClick={() => onSave({ confirmed: true, edit, vision, qualityRank, qualities, resolutions, maxReferenceImages: references,...(!image&&!text?{videoDefinition,videoProfile}:{}) })}>添加到可切换列表</button></footer></Dialog>;
 }
 
 function ResolutionsDialog({row,locked,error,onClose,onSave}:{row:ManagedModelRow;locked:boolean;error:string;onClose:()=>void;onSave:(resolutions:string[]|null,parameters?:ResolutionParameters|null)=>void}) {
@@ -367,17 +406,16 @@ function ResolutionsDialog({row,locked,error,onClose,onSave}:{row:ManagedModelRo
 function ChannelsDialog({row,state,initial,refreshing,locked,error,onRefresh,onRegister,onClose,onSave}:{row:ManagedModelRow;state:State;initial:ChannelPolicy|null;refreshing:string[];locked:boolean;error:string;onRefresh:(id:string)=>void;onRegister:(providerId:string,model:string,draft:ChannelPolicy)=>void;onClose:()=>void;onSave:(policy:ChannelPolicy|null)=>void}){
  const [mode,setMode]=useState<ChannelPolicy["mode"]>(initial?.mode||row.supplierRouting?.mode||"balanced");
  const [channels,setChannels]=useState<ChannelPolicy["channels"]>(()=>initial?.channels||row.supplierRouting?.channels||row.routes.slice(0,1).map(r=>({upstreamId:r.upstreamId,enabled:true,priority:1,weight:1})));
- const candidateGroups=new Set<string>();const candidates=state.candidates.filter(c=>c.modality===row.modality&&CHANNEL_PROTOCOLS.includes(state.providers.find(p=>p.id===c.providerId)?.protocol||"")&&(row.modality!=="text"||row.candidateIds.includes(c.id))).filter(c=>{const key=c.providerId+":"+(row.modality==="image"?imageModelDisplayId(c.model):c.model);if(channels.some(ch=>ch.upstreamId===c.id)){candidateGroups.add(key);return true;}if(candidateGroups.has(key))return false;candidateGroups.add(key);return true;}),available=candidates.filter(c=>!channels.some(ch=>ch.upstreamId===c.id));
+ const candidateGroups=new Set<string>();const candidates=state.candidates.filter(c=>c.modality===row.modality&&(c.channelCompatible??CHANNEL_PROTOCOLS.includes(state.providers.find(p=>p.id===c.providerId)?.protocol||""))&&(row.modality!=="text"||row.candidateIds.includes(c.id))).filter(c=>{const key=c.providerId+":"+(row.modality==="image"?imageModelDisplayId(c.model):c.model);if(channels.some(ch=>ch.upstreamId===c.id)){candidateGroups.add(key);return true;}if(candidateGroups.has(key))return false;candidateGroups.add(key);return true;}),available=candidates.filter(c=>!channels.some(ch=>ch.upstreamId===c.id));
  const [adding,setAdding]=useState("");const update=(id:string,patch:Partial<ChannelPolicy["channels"][number]>)=>setChannels(old=>old.map(c=>c.upstreamId===id?{...c,...patch}:c));
  const valid=channels.some(c=>c.enabled)&&channels.every(c=>Number.isInteger(c.priority)&&c.priority>=1&&c.priority<=100&&Number.isInteger(c.weight)&&c.weight>=1&&c.weight<=1000);
  return <Dialog title="供应通道与分流" locked={locked} onClose={onClose}><form onSubmit={e=>{e.preventDefault();if(valid)onSave({mode,channels});}}><div className={styles.dialogBody}>
- <h3>{row.label}</h3><p className={styles.ruleNote}>用户仍选择一个模型，平台从下列通道中选择符合本次参数的供应商。积分售价与工具范围沿用当前配置。</p>{error&&<p role="alert" className={styles.error}>{error}</p>}
- <label className={styles.field}>调度方式<select aria-label="调度方式" value={mode} disabled={locked} onChange={e=>setMode(e.target.value as typeof mode)}><option value="balanced">同级分流：优先级分组，组内按权重分配</option><option value="priority">主备优先：按优先级和列表顺序调用</option></select></label>
- <p className={styles.ruleNote}>优先级数字越小越优先；同级权重 7 和 3 约对应 70% 与 30%。满载时自动选择有余量的通道，全部繁忙时保留输入。</p>
- {channels.map(c=>{const candidate=candidates.find(v=>v.id===c.upstreamId),provider=state.providers.find(p=>p.id===candidate?.providerId),capacity=provider&&state.providerCapacity?.[provider.id];return <fieldset key={c.upstreamId} disabled={locked} className={styles.parameterRoute} data-testid={"supplier-channel-"+c.upstreamId}><legend>{candidate?.provider||"已登记通道"} · <code>{candidate?.model||c.upstreamId}</code></legend><label><input type="checkbox" aria-label={"启用通道 "+c.upstreamId} checked={c.enabled} onChange={e=>update(c.upstreamId,{enabled:e.target.checked})}/>启用</label><div className={styles.parameterChoices}><label className={styles.field}>优先级<input aria-label={"通道优先级 "+c.upstreamId} type="number" min={1} max={100} value={c.priority} onChange={e=>update(c.upstreamId,{priority:Number(e.target.value)})}/></label><label className={styles.field}>分流权重<input aria-label={"通道权重 "+c.upstreamId} type="number" min={1} max={1000} disabled={mode==="priority"} value={c.weight} onChange={e=>update(c.upstreamId,{weight:Number(e.target.value)})}/></label></div><p className={styles.ruleNote}>并发 {capacity?.inFlight||0} / {capacity?.maxConcurrent||provider?.maxConcurrent||1} · {({available:"最近调用成功",cooldown:"暂停，等待恢复",recovering:"恢复探测中",failed:"最近调用失败",unobserved:"尚未调用"} as Record<string,string>)[state.channelHealth?.[c.upstreamId]?.state||"unobserved"]} · {candidate?.verified?"能力已登记":"参数能力未全面核对"}</p><button type="button" className={styles.secondary} onClick={()=>setChannels(old=>old.filter(v=>v.upstreamId!==c.upstreamId))}>移除通道</button></fieldset>})}
- <label className={styles.field}>添加供应通道<select aria-label="添加供应通道" value={adding} disabled={locked||channels.length>=20} onChange={e=>setAdding(e.target.value)}><option value="">选择已接入的实际模型</option>{available.map(c=><option key={c.id} value={c.id}>{c.provider} · {c.model}</option>)}</select></label><button type="button" className={styles.secondary} disabled={locked||!adding||channels.length>=20} onClick={()=>{setChannels(old=>[...old,{upstreamId:adding,enabled:true,priority:1,weight:1}]);setAdding("");}}>添加通道</button>
- <ChannelDirectory row={row} state={state} refreshing={refreshing} locked={locked||channels.length>=20} onRefresh={onRefresh} onRegister={(providerId,model)=>onRegister(providerId,model,{mode,channels})}/>
- <p className={styles.ruleNote}>{row.modality==="text"?"通道报错、超时、返回空结果，或流式输出开始前失败时，自动尝试其他可用通道；已输出文字后中断不会拼接其他模型回答。":"通道报错、超时或未返回有效图片时，同一任务自动尝试其他可用通道。"}每条通道最多尝试一次，成功后只结算一次积分；全部失败才结束任务。连续失败的通道会暂停并尝试恢复。</p>
+ {error&&<p role="alert" className={styles.error}>{error}</p>}
+ <ChannelPolicyEditor row={row} state={state} channels={channels} mode={mode} locked={locked} onMode={setMode} onUpdate={update} onRemove={id=>setChannels(old=>old.filter(v=>v.upstreamId!==id))}/>
+ <section className={channelStyles.addSection}><h3>新增通道</h3><div className={channelStyles.addControls}>
+ <label className={styles.field}>添加供应通道<select aria-label="添加供应通道" value={adding} disabled={locked||channels.length>=20} onChange={e=>setAdding(e.target.value)}><option value="">选择已接入的实际模型</option>{[...new Set(available.map(c=>c.providerId))].map(id=><optgroup key={id} label={state.providers.find(p=>p.id===id)?.name||id}>{available.filter(c=>c.providerId===id).map(c=><option key={c.id} value={c.id}>{c.model}</option>)}</optgroup>)}</select></label><button type="button" className={styles.secondary} disabled={locked||!adding||channels.length>=20} onClick={()=>{setChannels(old=>[...old,{upstreamId:adding,enabled:true,priority:1,weight:1}]);setAdding("");}}>添加通道</button>
+ </div><details className={channelStyles.directory}><summary>从上游目录接入新模型</summary><ChannelDirectory row={row} state={state} refreshing={refreshing} locked={locked||channels.length>=20} onRefresh={onRefresh} onRegister={(providerId,model)=>onRegister(providerId,model,{mode,channels})}/></details></section>
+ <details className={channelStyles.help}><summary>调度与失败处理规则</summary><p>{row.modality==="text"?"通道报错、超时、返回空结果，或流式输出开始前失败时，自动尝试其他可用通道；已输出文字后中断不会拼接其他模型回答。":"同步通道失败时可尝试其他通道；异步任务受理后仅查询原任务，受理不明时暂停核查。"}每条通道最多尝试一次，成功后只结算一次积分；全部失败才结束任务。连续失败的通道会暂停并尝试恢复。</p></details>
  </div><footer className={styles.dialogFooter}><button type="button" className={styles.secondary} disabled={locked} onClick={onClose}>取消</button><button type="button" className={styles.secondary} disabled={locked||!row.supplierRouting} onClick={()=>onSave(null)}>恢复单通道</button><button className={styles.primary} disabled={locked||!valid}>保存通道并生效</button></footer></form></Dialog>;
 }
 
@@ -387,4 +425,16 @@ function ChannelDirectory({row,state,refreshing,locked,onRefresh,onRegister}:{ro
  const catalog=state.catalogs.find(c=>c.providerId===providerId),refreshingNow=refreshing.includes(providerId);
  const matches=(catalog?.models||[]).filter(m=>m.id.toLowerCase().includes(query.toLowerCase())),missing=matches.filter(m=>!state.candidates.some(c=>c.providerId===providerId&&c.model===m.id));
  return <section aria-label="新增通道来源"><h3>从已接入上游新增通道</h3><p className={styles.ruleNote}>先选择上游，再添加并确认实际模型；返回后从“添加供应通道”中选入本模型。{row.modality==="text"&&row.features.some(f=>["canvas.assistant","canvas.ocr"].includes(f.id))&&"当前用途需要图片理解能力。"}</p><label className={styles.field}>已接入上游<select aria-label="新增通道的上游来源" value={providerId} disabled={locked} onChange={e=>{setProviderId(e.target.value);setQuery("");}}><option value="">选择上游来源</option>{providers.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>{providerId&&<><button type="button" className={styles.secondary} disabled={locked||refreshingNow} onClick={()=>onRefresh(providerId)}>{refreshingNow?<Loader2 size={14} className={styles.spin}/>:<RefreshCw size={14}/>}刷新此上游目录</button><label className={styles.search}><Search size={14}/><input aria-label="搜索新增通道模型" placeholder="搜索实际模型 ID" value={query} onChange={e=>setQuery(e.target.value)}/></label><p className={styles.ruleNote}>{catalog?.stale?"目录已过期，请刷新后添加。":catalog?.status==="error"?catalog.error:"目录仅代表模型 ID 可访问，不代表全部能力已验证。"}</p><div className={styles.catalogList}>{missing.slice(0,30).map(m=><div key={m.id}><code>{m.id}</code><button type="button" disabled={locked||refreshingNow||catalog?.stale||catalog?.status!=="ok"} onClick={()=>onRegister(providerId,m.id)}>添加并确认能力 <Plus size={13}/></button></div>)}</div>{!missing.length&&<p className={styles.ruleNote}>{matches.length?"匹配模型已接入，兼容的模型可从上方“添加供应通道”选入；不满足用途能力的模型需先核对能力。":"暂无匹配模型，请刷新目录或调整搜索。"}</p>}{missing.length>30&&<p className={styles.ruleNote}>共 {missing.length} 个待接入模型，请搜索缩小范围。</p>}</>}</section>;
+}
+
+function VideoParametersDialog({row,locked,error,onClose,onSave}:{row:ManagedModelRow;locked:boolean;error:string;onClose:()=>void;onSave:(routes:VideoParameters)=>void}){
+  const [routes,setRoutes]=useState<VideoParameters>(()=>row.videoConfig!.routes.map(route=>({upstreamId:route.upstreamId,definition:route.definition,profile:route.profile})));
+  const valid=videoParametersSchema.safeParse(routes).success;
+  const sourceLabels:Record<string,string>={admin:"管理员",vendor:"供应商",adapter:"协议声明",unknown:"未知"};
+  return <Dialog title="视频能力" locked={locked} onClose={onClose}><form onSubmit={event=>{event.preventDefault();if(valid)onSave(routes);}}><fieldset className={styles.dialogBody} disabled={locked}>
+    {routes.map((route,index)=>{const published=row.videoConfig!.routes[index];return <section key={route.upstreamId}><h3>{published.provider} · {published.model}</h3>
+      <details><summary>已发布能力与来源</summary><dl>{Object.entries(published.sources||{}).map(([field,source])=><div key={field}><dt>{field}</dt><dd>{sourceLabels[source]||source}</dd></div>)}</dl>
+        {published.sourceRevision&&<a href={published.sourceRevision.sourceUrl} target="_blank" rel="noreferrer">供应商资料 r{published.sourceRevision.revision}</a>}<pre className="overflow-auto text-xs">{JSON.stringify(published.effective,null,2)}</pre></details>
+      <VideoCapabilityEditor value={route.definition} profile={route.profile} onChange={(definition,profile)=>setRoutes(current=>current.map((item,i)=>i===index?{...item,definition,profile}:item))}/></section>;})}
+    {error&&<p role="alert" className={styles.error}>{error}</p>}</fieldset><footer className={styles.dialogFooter}><button type="button" className={styles.secondary} disabled={locked} onClick={onClose}>取消</button><button type="submit" className={styles.primary} disabled={locked||!valid}>保存并生效</button></footer></form></Dialog>;
 }

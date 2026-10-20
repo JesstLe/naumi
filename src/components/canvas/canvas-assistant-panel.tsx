@@ -1,8 +1,17 @@
 "use client";
+import { CachedImage } from "@/components/cached-image";
+import { CanvasAgentToolCard } from "./canvas-agent-tool-card";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowRight, ArrowRightToLine, ArrowUp, Check, Copy, Frame, History, Image as ImageIcon, Infinity as InfinityIcon, LayoutTemplate, Loader2, MessageSquarePlus, Palette, Plus, RefreshCw, ScanLine, SlidersHorizontal, Type, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowRightToLine, ArrowUp, Check, CircleHelp, Copy, Frame, History, Image as ImageIcon, Infinity as InfinityIcon, LayoutTemplate, Loader2, MessageSquarePlus, Palette, Plus, RefreshCw, ScanLine, SlidersHorizontal, ThumbsDown, ThumbsUp, Type, X } from "lucide-react";
+import { SkillBook } from "@/components/image-skills/skill-book";
+import type { ImageSkill } from "@/lib/image-skills/catalog";
 import { cn } from "@/lib/utils";
+import { agentActivityLabel } from "@/lib/canvas/agent-activity";
+import type {AssistantLiveActivity} from "@/lib/canvas/assistant-live-state";
+import {AssistantLiveStatus} from "./assistant-live-status";
+import type { AgentOrbStep } from "@/lib/canvas/agent-orb";
+import type { OrbAttention } from "../naumi-orb/orb-companion";
 
 export type CanvasAssistantTurn = { id: string; role: "user" | "assistant"; content: string; artifacts?: {id:string;image:string;title:string}[] };
 export type CanvasAssistantTask = { id: string; label: string; prompt: string };
@@ -17,12 +26,20 @@ export type SavedConversation = { id: string; title: string; turns: CanvasAssist
 
 /** Presentation-only sidebar: the parent owns SSE, context, model routing and billing. */
 export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns, input, busy, error,
-  costLabel, labels, tasks, onInputChange, onSend, onNewChat, onRestoreChat, onClose, onPreview,
-  onCopy, renderContent, modelControl, steps = [], onStop, onClearReference, historyLoader, historyScopeKey = "", onRenameHistory, onDeleteHistory, open = true, focusInput = true, contextReady = true,
+  selectedSkill, onSkillSelect, skillAccountKey, skillSessionId, costLabel, labels, tasks, onInputChange, onSend, onNewChat, onRestoreChat, onClose, onPreview,
+  onCopy, onFeedback, feedbackLabels = { positive: "有帮助", negative: "需要改进" }, renderContent, modelControl, steps = [], onStop, onClearReference, onUploadImages, onRemoveReference, uploadingImages = false, uploadError, historyLoader, historyScopeKey = "", onRenameHistory, onDeleteHistory, open = true, focusInput = true, contextReady = true, english = false, responding = false, attention, activity,
 }: {
+  selectedSkill?: ImageSkill | null;
+  onSkillSelect?: (skill: ImageSkill | null) => void;
+  skillAccountKey?: string;
+  skillSessionId?: string;
   open?: boolean;
   focusInput?: boolean;
   contextReady?: boolean;
+  english?: boolean;
+  responding?: boolean;
+  activity?:AssistantLiveActivity;
+  attention?: OrbAttention;
   light: boolean;
   anchorTitle: string;
   contextImages: { id: string; title: string; image: string }[];
@@ -32,9 +49,13 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
   error: string | null;
   costLabel: string;
   modelControl?: ReactNode;
-  steps?: {id:string;label:string;status:"running"|"done"|"error"}[];
+  steps?: AgentOrbStep[];
   onStop?: () => void;
   onClearReference?: () => void;
+  onUploadImages?: (files: File[]) => void;
+  onRemoveReference?: (id: string) => void;
+  uploadingImages?: boolean;
+  uploadError?: string | null;
   historyLoader?: () => Promise<SavedConversation[]>;
   historyScopeKey?: string;
   onRenameHistory?: (id:string,title:string) => Promise<void>;
@@ -48,9 +69,12 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
   onClose: () => void;
   onPreview: (image: { image: string; title: string }) => void;
   onCopy: (content: string) => Promise<boolean>;
+  onFeedback?: (positive: boolean) => void;
+  feedbackLabels?: { positive: string; negative: string };
   renderContent: (content: string) => ReactNode;
 }) {
   const composer = useRef<HTMLTextAreaElement>(null);
+  const uploadInput = useRef<HTMLInputElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
   const keepAtBottom = useRef(true);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -58,6 +82,11 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
   const referenceTrigger = useRef<HTMLButtonElement>(null);
   const [taskPage, setTaskPage] = useState(0);
   const [referencesOpen, setReferencesOpen] = useState(false);
+  const previousReferenceCount = useRef(contextImages.length);
+  useEffect(() => {
+    if(onUploadImages && contextImages.length > previousReferenceCount.current)setReferencesOpen(true);
+    previousReferenceCount.current=contextImages.length;
+  }, [contextImages.length, onUploadImages]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [overlay, setOverlay] = useState(false);
   const [saved, setSaved] = useState<SavedConversation[]>([]);
@@ -74,7 +103,16 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
   const loader=useRef(historyLoader);loader.current=historyLoader;
   useEffect(()=>{if(!historyOpen||!loader.current)return;let active=true;setHistoryLoading(true);setHistoryError("");void loader.current().then(items=>{if(active)setSaved(items);}).catch(()=>{if(active)setHistoryError("历史记录读取失败，请重新打开重试");}).finally(()=>{if(active)setHistoryLoading(false);});return()=>{active=false;};},[historyOpen,historyScopeKey]);
   const [copied, setCopied] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Record<string, boolean>>({});
   const [hour] = useState(() => new Date().getHours());
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!busy) { setElapsed(0); return; }
+    const started = Date.now();
+    const timer = window.setInterval(() => setElapsed(Date.now() - started), 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+  const activityLabel = agentActivityLabel(busy, "running", steps, english, responding, attention);
   const greeting = hour < 12 ? labels.morning : hour < 18 ? labels.afternoon : labels.evening;
   const visibleTasks = tasks.slice((taskPage % Math.max(1, Math.ceil(tasks.length / 4))) * 4, (taskPage % Math.max(1, Math.ceil(tasks.length / 4))) * 4 + 4);
   const iconButton = "canvas-ui-action flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-35";
@@ -121,7 +159,7 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
       scrollArea.current.scrollTop = scrollArea.current.scrollHeight;
       setShowScrollToBottom(false);
     }
-  }, [turns, busy, historyOpen]);
+  }, [turns, busy, steps, historyOpen]);
   useEffect(() => {
     if (!copied) return;
     const timeout = window.setTimeout(() => setCopied(null), 1800);
@@ -138,7 +176,7 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
     ].slice(0, 20));
   }
   function newChat() {
-    if (busy) return;
+    if (busy || uploadingImages) return;
     rememberCurrent();
     onNewChat();
     keepAtBottom.current = true;
@@ -171,10 +209,10 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
     <header className="flex h-14 shrink-0 items-center justify-between px-4">
       <div className="flex min-w-0 items-center gap-2.5"><span className="canvas-ui-section flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border"><InfinityIcon className="h-4 w-4" aria-hidden="true" /></span><h2 className="text-[13px] font-semibold">{labels.title}</h2></div>
       <div className="flex items-center gap-1">
-        <button type="button" aria-label={labels.newChat} title={labels.newChat} disabled={busy || (!turns.length && !input.trim())} className={iconButton} onClick={newChat}>
+        <button type="button" aria-label={labels.newChat} title={labels.newChat} disabled={busy || uploadingImages || (!turns.length && !input.trim())} className={iconButton} onClick={newChat}>
           <MessageSquarePlus className="h-[18px] w-[18px]" aria-hidden="true" />
         </button>
-        <button type="button" aria-label={historyOpen ? labels.back : labels.history} title={historyOpen ? labels.back : labels.history} aria-pressed={historyOpen} disabled={busy}
+        <button type="button" aria-label={historyOpen ? labels.back : labels.history} title={historyOpen ? labels.back : labels.history} aria-pressed={historyOpen} disabled={busy || uploadingImages}
           className={iconButton} onClick={() => setHistoryOpen(open => !open)}>
           <History className="h-[18px] w-[18px]" aria-hidden="true" />
         </button>
@@ -221,21 +259,27 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
           {tasks.length > 4 && <button type="button" className="canvas-ui-action mt-5 flex items-center gap-2 rounded-lg px-1 py-1.5 text-[12px]"
             onClick={() => setTaskPage(page => page + 1)}><RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />{labels.changeTasks}</button>}
         </section>}
-        {turns.map(turn => turn.role === "user" ? <div key={turn.id} className="flex justify-end">
+        {turns.map((turn,index) => turn.role === "user" ? <div key={turn.id} className="flex justify-end">
           <div className="canvas-ui-message max-w-[90%] whitespace-pre-wrap break-words rounded-[16px] rounded-br-[5px] px-3.5 py-2.5 text-[13px] leading-6">{turn.content}</div>
         </div> : <article key={turn.id} className="min-w-0 text-[13px] leading-6">
-          <div className="min-w-0 break-words canvas-ui-text">{renderContent(turn.content)}</div>
+          <div className="min-w-0 break-words canvas-ui-text" data-testid="canvas-assistant-answer">{renderContent(turn.content)}{busy&&responding&&!attention&&index===turns.length-1&&<span aria-hidden="true" className="ml-0.5 inline-block h-3 w-0.5 rounded-sm bg-current align-middle opacity-60 motion-safe:animate-pulse" data-testid="assistant-stream-caret"/>}</div>
           {!!turn.artifacts?.length && <div className="mt-3 grid grid-cols-2 gap-2" data-testid="canvas-assistant-results">{turn.artifacts.map(art => <button type="button" key={art.id} onClick={() => onPreview(art)} className="overflow-hidden rounded-xl border border-[var(--canvas-ui-border)] text-left">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={art.image} alt={art.title} className="aspect-square w-full object-contain" /><span className="block truncate px-2 py-1 text-[11px]">{art.title}</span>
+            <CachedImage src={art.image} alt={art.title} className="aspect-square w-full object-contain" /><span className="block truncate px-2 py-1 text-[11px]">{art.title}</span>
           </button>)}</div>}
-          {turn.content.trim() && !busy && <button type="button" aria-label={copied === turn.id ? labels.copied : labels.copy} title={copied === turn.id ? labels.copied : labels.copy}
+          {turn.content.trim() && !busy && <div className="mt-1 flex items-center gap-1"><button type="button" aria-label={copied === turn.id ? labels.copied : labels.copy} title={copied === turn.id ? labels.copied : labels.copy}
             className={cn(iconButton, "mt-1")} onClick={() => { void onCopy(turn.content).then(ok => { if (ok) setCopied(turn.id); }); }}>
             {copied === turn.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          </button>}
+          </button>{onFeedback && [true, false].map(positive => <button type="button" key={String(positive)} className={cn(iconButton, feedback[turn.id] === positive && "bg-[var(--canvas-ui-border)]")}
+            aria-label={positive ? feedbackLabels.positive : feedbackLabels.negative} title={positive ? feedbackLabels.positive : feedbackLabels.negative} aria-pressed={feedback[turn.id] === positive}
+            onClick={() => { if (feedback[turn.id] === positive) return; setFeedback(current => ({ ...current, [turn.id]: positive })); onFeedback(positive); }}>
+            {positive ? <ThumbsUp className="h-3.5 w-3.5" /> : <ThumbsDown className="h-3.5 w-3.5" />}
+          </button>)}</div>}
         </article>)}
-        {!!steps.length && <div data-testid="canvas-assistant-progress" className="space-y-2 rounded-xl border border-[var(--canvas-ui-border)] p-3 text-[12px]">{steps.map(step => <div key={step.id} className="flex items-center gap-2">{step.status === "running" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : step.status === "error" ? <X className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}<span>{step.label}</span></div>)}</div>}
-        {busy && <div role="status" className="canvas-ui-muted flex items-center gap-2 text-[12px]"><Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />{labels.thinking}</div>}
+        {!!steps.length && <div data-testid="canvas-assistant-progress" className="space-y-2">{steps.map(step => <CanvasAgentToolCard key={step.id} step={step} busy={busy} english={english} sources={contextImages} results={turns.flatMap(turn => turn.artifacts || [])} onPreview={onPreview} />)}</div>}
+        {busy && <AssistantLiveStatus activity={activity} elapsed={elapsed} now={Date.now()} english={english} responding={responding}
+          attention={attention} label={attention||steps.some(step=>step.status==="running")?activityLabel:undefined}/>}
+        {!busy && attention && <div role="status" data-testid="canvas-assistant-attention" className="canvas-ui-muted flex items-center gap-2 text-[12px]"><CircleHelp className="h-3.5 w-3.5" aria-hidden="true" />{activityLabel}</div>}
       </div>}
     </div>
     {showScrollToBottom && !historyOpen && <button type="button" data-testid="canvas-assistant-scroll-bottom" aria-label={labels.scrollToBottom} title={labels.scrollToBottom}
@@ -243,10 +287,17 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
       onClick={() => { if (scrollArea.current) scrollArea.current.scrollTop = scrollArea.current.scrollHeight; keepAtBottom.current = true; setShowScrollToBottom(false); }}><ArrowDown className="h-4 w-4" aria-hidden="true" /></button>}
     </div>
 
-    <footer className="shrink-0 px-3 pb-3 pt-2">
+    <footer className="shrink-0 px-3 pb-3 pt-2"
+      onDragOver={event => { if (onUploadImages && event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.stopPropagation(); } }}
+      onDrop={event => { if (!onUploadImages || !event.dataTransfer.files.length) return; event.preventDefault(); event.stopPropagation(); if (!busy && !uploadingImages) onUploadImages(Array.from(event.dataTransfer.files)); }}
+      onPaste={event => { const files = Array.from(event.clipboardData.files); if (!onUploadImages || !files.length) return; event.preventDefault(); event.stopPropagation(); if (!busy && !uploadingImages) onUploadImages(files); }}>
+      {onUploadImages && <input ref={uploadInput} data-testid="canvas-assistant-upload-input" type="file" accept="image/png,image/jpeg,image/webp" multiple className="hidden" disabled={busy || uploadingImages}
+        onChange={event => { const files = Array.from(event.target.files || []); event.target.value = ""; if (files.length && !busy && !uploadingImages) onUploadImages(files); }} />}
+      {uploadError && <div role="alert" className="mb-2 rounded-xl bg-[#fff5f3] px-3 py-2 text-[12px] text-[#b44f43]">{uploadError}</div>}
+      {uploadingImages && <div role="status" className="canvas-ui-muted mb-2 flex items-center gap-2 text-[12px]"><Loader2 className="h-3.5 w-3.5 animate-spin" />{english ? "Adding images…" : "正在添加图片…"}</div>}
       {error && <div role="alert" className="mb-2 rounded-xl border border-[#f0c8c3] bg-[#fff5f3] px-3 py-2 text-[12px] text-[#b44f43]">
         {error}
-        <button type="button" disabled={busy || !input.trim()} className="ml-2 font-semibold underline disabled:opacity-40" onClick={onSend}>{labels.retry}</button>
+        <button type="button" disabled={busy || uploadingImages || !input.trim()} className="ml-2 font-semibold underline disabled:opacity-40" onClick={onSend}>{labels.retry}</button>
       </div>}
       <div ref={referenceArea} data-testid="canvas-assistant-composer" className="relative rounded-[20px] border border-[var(--canvas-ui-border)] p-3 shadow-[0_2px_12px_rgba(15,23,42,0.02)] transition-[border-color,box-shadow] focus-within:border-[var(--canvas-ui-border-strong)] focus-within:shadow-[0_0_0_3px_var(--canvas-ui-soft)]">
         <div className="mb-2 flex min-w-0 items-center justify-between gap-2">
@@ -255,33 +306,34 @@ export function CanvasAssistantPanel({ light, anchorTitle, contextImages, turns,
             className="canvas-ui-action flex min-w-0 max-w-[160px] items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px]" onClick={() => setReferencesOpen(open => !open)}>
             <span className="flex shrink-0 -space-x-2" aria-hidden="true">{contextImages.slice(0, 2).map(image => <span key={image.id} className="canvas-ui-surface-solid h-5 w-5 overflow-hidden rounded border border-[var(--canvas-ui-border)]">
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={image.image} alt="" className="h-full w-full object-cover" /></span>)}</span><span className="truncate">{anchorTitle}</span><span className="canvas-ui-section shrink-0 rounded px-1 text-[10px] tabular-nums">{contextImages.length}</span>
+              <CachedImage src={image.image} alt="" className="h-full w-full object-cover" /></span>)}</span><span className="truncate">{anchorTitle}</span><span className="canvas-ui-section shrink-0 rounded px-1 text-[10px] tabular-nums">{contextImages.length}</span>
           </button>}
         </div>
         {referencesOpen && <div data-testid="canvas-assistant-references" className="canvas-ui-surface canvas-ui-surface-solid absolute bottom-[calc(100%+8px)] left-0 right-0 rounded-[16px] border p-3 shadow-lg">
-          <div className="mb-2 flex items-center justify-between text-[12px] font-semibold"><span>{labels.references}</span>{onClearReference && <button type="button" disabled={busy} className={iconButton} onClick={()=>{onClearReference();setReferencesOpen(false);}} aria-label="移除图片参考" title="移除图片参考"><X className="h-3.5 w-3.5" /></button>}<button type="button" aria-label={labels.closeReferences} className={iconButton} onClick={() => setReferencesOpen(false)}><X className="h-3.5 w-3.5" /></button></div>
+          <div className="mb-2 flex items-center justify-between text-[12px] font-semibold"><span>{labels.references}</span>{onClearReference && <button type="button" disabled={busy || uploadingImages} className={iconButton} onClick={()=>{onClearReference();setReferencesOpen(false);}} aria-label="移除图片参考" title="移除图片参考"><X className="h-3.5 w-3.5" /></button>}<button type="button" aria-label={labels.closeReferences} className={iconButton} onClick={() => setReferencesOpen(false)}><X className="h-3.5 w-3.5" /></button></div>
           <div className="flex gap-2 overflow-x-auto">
-            {contextImages.map((image, index) => <button key={image.id} type="button" onClick={() => onPreview(image)} title={`${index === 0 ? labels.currentImage : labels.upstreamImage}: ${image.title}`}
+            {contextImages.map((image, index) => <div key={image.id} className="relative shrink-0"><button type="button" onClick={() => onPreview(image)} title={`${english ? "Image" : "图"} ${index + 1}: ${image.title}`}
               className={cn("h-12 w-12 shrink-0 overflow-hidden rounded-lg border", index === 0 ? "border-[#16849a]" : "border-[var(--canvas-ui-border)]")}>
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={image.image} alt={image.title || (index === 0 ? labels.currentImage : labels.upstreamImage)} className="h-full w-full object-cover" />
-            </button>)}
+              <CachedImage src={image.image} alt={image.title || (index === 0 ? labels.currentImage : labels.upstreamImage)} className="h-full w-full object-cover" />
+            </button><span className="canvas-ui-surface-solid absolute bottom-0 left-0 rounded px-1 text-[10px]">{index + 1}</span>{onRemoveReference && <button type="button" disabled={busy || uploadingImages} aria-label={`${english ? "Remove image" : "移除图片"} ${index + 1}`} className="canvas-ui-surface-solid absolute -right-1 -top-1 rounded-full border p-0.5" onClick={() => onRemoveReference(image.id)}><X className="h-3 w-3" /></button>}</div>)}
           </div>
         </div>}
         <textarea ref={composer} data-testid="canvas-assistant-input" aria-label={labels.placeholder} rows={2} value={input} disabled={busy}
           placeholder={labels.placeholder} onChange={event => onInputChange(event.target.value)}
           onKeyDown={event => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault(); event.stopPropagation(); if (!busy && input.trim()) onSend();
+              event.preventDefault(); event.stopPropagation(); if (!busy && !uploadingImages && input.trim()) onSend();
             }
           }}
           className="canvas-ui-text block min-h-[64px] max-h-36 w-full resize-none border-0 bg-transparent p-0 text-[13px] leading-6 outline-none placeholder:text-[var(--canvas-ui-muted)] disabled:opacity-60" />
         <div className="mt-2 flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <button ref={referenceTrigger} type="button" disabled={!contextImages.length} aria-label={labels.references} title={labels.references} aria-expanded={referencesOpen} className={cn(iconButton, "canvas-ui-control rounded-full")} onClick={() => setReferencesOpen(open => !open)}><Plus className="h-4 w-4" aria-hidden="true" /></button>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            {onSkillSelect && <SkillBook compact selected={selectedSkill || null} onSelect={onSkillSelect} accountKey={skillAccountKey || ""} busy={busy} sessionId={skillSessionId} hasConversation={turns.some(turn => turn.role === "assistant" && !!turn.content.trim())} onUse={prompt => { if (!input.trim()) onInputChange(prompt); composer.current?.focus(); }} />}
+            <button ref={referenceTrigger} type="button" disabled={onUploadImages ? busy || uploadingImages : !contextImages.length} aria-label={onUploadImages ? (english ? "Add images" : "添加图片") : labels.references} title={onUploadImages ? (english ? "Add images" : "添加图片") : labels.references} aria-expanded={onUploadImages ? undefined : referencesOpen} className={cn(iconButton, "canvas-ui-control rounded-full")} onClick={() => onUploadImages ? uploadInput.current?.click() : setReferencesOpen(open => !open)}><Plus className="h-4 w-4" aria-hidden="true" /></button>
             {modelControl ? <div className="min-w-0 flex-1" data-testid="canvas-assistant-model">{modelControl}</div> : <span className="canvas-ui-muted inline-flex items-center gap-1.5 text-[12px] font-semibold"><InfinityIcon className="h-4 w-4" aria-hidden="true" />{labels.agent}</span>}
           </div>
-          <button type="button" aria-label={busy && onStop ? "停止任务" : labels.send} title={busy && onStop ? "停止任务" : labels.send} disabled={busy ? !onStop : !input.trim()} onClick={busy && onStop ? onStop : onSend}
+          <button type="button" aria-label={busy && onStop ? "停止任务" : labels.send} title={busy && onStop ? "停止任务" : labels.send} disabled={busy ? !onStop : uploadingImages || !input.trim()} onClick={busy && onStop ? onStop : onSend}
             className="canvas-ui-primary flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-35">
             {busy ? <span className="h-3 w-3 rounded-sm bg-current" aria-hidden="true" /> : <ArrowUp className="h-[18px] w-[18px]" aria-hidden="true" />}
           </button>

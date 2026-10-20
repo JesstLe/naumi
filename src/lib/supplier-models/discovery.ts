@@ -7,6 +7,29 @@ import { readBounded } from "../supplier-cost/io";
 import { decimalMicros } from "../supplier-cost/money";
 import { unknownSupplierMetadata, type SupplierMetadata, type SupplierPrice } from "./types";
 import type { ModelProvider } from "../model-config/types";
+import {videoDefinitionSchema,type VideoModelDefinition} from "../video/capability-schema";
+
+/** Only explicit supplier declarations are translated; names and independent size lists are not evidence of combinations. */
+export function documentedVideoDefinition(raw:any):VideoModelDefinition|undefined{
+  if(!raw||typeof raw!=="object")return undefined;
+  const direct=raw.videoDefinition||raw.capabilities?.video||raw.parameterMetadata?.video;
+  if(direct){const parsed=videoDefinitionSchema.safeParse(direct);return parsed.success?parsed.data:undefined;}
+  const source=raw.video_capabilities||raw;
+  if(!Array.isArray(source.mode)&&!Array.isArray(source.durationResolutionMap))return undefined;
+  const aliases:Record<string,string>={text:"text",singleImage:"single_image",startEndRequired:"frames_required",startFrameOptional:"first_optional",endFrameOptional:"last_optional"};
+  const modes:string[]=[],limits:Record<string,number>={};
+  for(const mode of source.mode||[]){
+    if(typeof mode==="string"&&aliases[mode])modes.push(aliases[mode]);
+    else if(Array.isArray(mode)){
+      modes.push("reference");for(const count of mode){const match=typeof count==="string"&&count.match(/^(image|video|audio)Reference:(\d+)$/);if(match)limits[`${match[1]}s`]=Number(match[2]);}
+    }
+  }
+  const definition={...(modes.length?{modes:[...new Set(modes)]}:{}),...(Object.keys(limits).length?{limits}:{}),
+    ...(Array.isArray(source.durationResolutionMap)?{durationResolutionMap:source.durationResolutionMap.map((m:any)=>({durations:m.durations||m.duration,resolutions:m.resolutions||m.resolution}))}:{}),
+    ...(source.audio!==undefined?{audio:source.audio===true?"required":source.audio===false?"disabled":source.audio}:{}),
+    ...(Array.isArray(source.aspectRatios)?{aspectRatios:source.aspectRatios}:{})};
+  const parsed=videoDefinitionSchema.safeParse(definition);return parsed.success?parsed.data:undefined;
+}
 
 // Source data is evidence, never credentials or executable configuration.
 export function cleanSource(value: any): any {
@@ -16,6 +39,28 @@ export function cleanSource(value: any): any {
   return value;
 }
 export const sourceHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** Explicit native catalog fields only; directory membership is not a live test.
+ * Used to initialize new records. Refreshes retain separately sourced raw data,
+ * and cannot replace administrator capabilities, prices or execution mappings. */
+export function reverseHubCatalogMetadata(row: any, url: string, observedAt: string): SupplierMetadata | undefined {
+  if (row?.provider !== "jimeng" || row.evidence !== "catalog") return undefined;
+  const image = row.image_capabilities, video = row.video_capabilities;
+  const caps = image || video;
+  if (!caps || caps.source !== "native_catalog" || !Array.isArray(row.operations)) return undefined;
+  const metadata = unknownSupplierMetadata();
+  metadata.family = image ? "即梦图片" : "即梦视频"; metadata.brand = "即梦";
+  metadata.modality = image ? "image" : "video";
+  metadata.capabilityState = "documented"; metadata.capabilitySource = "Reverse Hub 原生执行器模型目录（未逐项实测）";
+  metadata.capabilityUrl = url; metadata.checkedAt = observedAt.slice(0, 10);
+  metadata.capabilities.generate = row.operations.includes(image ? "image.generate" : "video.generate");
+  metadata.capabilities.edit = row.operations.includes("image.edit");
+  for (const name of ["resolutions", "ratios"] as const) if (Array.isArray(caps[name]) && caps[name].length <= 50 && caps[name].every((v: any) => typeof v === "string" && v.length <= 100)) metadata.capabilities[name] = caps[name];
+  if (Number.isInteger(caps.max_reference_images) && caps.max_reference_images >= 0 && caps.max_reference_images <= 32) metadata.capabilities.maxReferences = caps.max_reference_images;
+  metadata.parameterMetadata.nativeCatalog = { defaultResolution: caps.default_resolution || null, ...(video ? { durations: video.durations || null, defaultDuration: video.default_duration || null } : {}) };
+  metadata.notes = "目录声明与实测证据分开保存；未提供采购报价，成本未知。";
+  return metadata;
+}
 export type PublicSupplierDirectory = { url: string; fetchedAt: string; hash: string; body: any;specifications?:SupplierSpecificationCatalog };
 export async function discoverPublicSupplierDirectory(provider: ModelProvider, trustedOrigins: readonly string[], fetcher?: typeof fetch): Promise<PublicSupplierDirectory | null> {
   if (!["openai-images", "new-api-flow", "openai-chat", "openai-videos"].includes(provider.protocol)) return null;

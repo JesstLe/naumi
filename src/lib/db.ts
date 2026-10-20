@@ -1,4 +1,4 @@
-import {randomUUID} from "node:crypto";
+import {randomUUID,createHash} from "node:crypto";
 import { creationProvenance, type ArtworkProvenance } from "@/lib/artwork-provenance";
 import { currentArtworkCreation } from "@/lib/artwork-provenance-context";
 import type {ProductReceipt} from "@/lib/payments";
@@ -9,7 +9,8 @@ import {BillingError} from "@/lib/billing/types";
 import "server-only";
 import { Pool, type PoolClient } from "pg";
 import { excludeImportedHistory, isImportedHistory } from "./staging-history";
-import { ensureBillingSchema } from "@/lib/billing/schema";
+import { applyBillingSchema,markBillingSchemaReady } from "@/lib/billing/schema";
+import {withSchemaInitialization} from "./schema-initialization";
 import {
   type PlanKey,
   type PromptTemplate,
@@ -19,6 +20,7 @@ import type { SessionUser, Invoice } from "@/lib/auth-context";
 import { remoteTemplateImageSource } from "@/lib/template-image-cache";
 import type { CompetitorItem } from "@/lib/competitor-types";
 import { OPERATOR_EMAIL } from "@/lib/operator";
+import { RETIRED_BUSINESS_PROJECTS, isRetiredBusinessProject } from "./retired-business-projects";
 
 // ---------------------------------------------------------------------------
 // Postgres persistence. Active only when DATABASE_URL is set; otherwise the
@@ -56,9 +58,18 @@ function getPool(): Pool {
 }
 
 async function ensureSchema(): Promise<void> {
+  if(process.env.FLEET_PORTAL_ONLY==='1'||process.env.NAUMI_AUTH_LOGIN_ONLY==='1'){
+    // Central sidecar must never run general application migrations against a live mixed-version site.
+    // Fleet's additive namespace is initialized separately; business/auth schema stays server-owned.
+    if(!schemaReady)schemaReady=(async()=>{
+      await getPool().query('SELECT email,name,role,banned,auth_revoked_before,account_expires_at FROM app_users LIMIT 0');
+      await getPool().query('SELECT k,v FROM app_settings LIMIT 0');
+    })().catch(error=>{schemaReady=null;throw error;});
+    return schemaReady;
+  }
   if (!schemaReady) {
-    schemaReady = (async () => {
-      await getPool().query(`
+    schemaReady = withSchemaInitialization(getPool(),async schemaDb => {
+      await schemaDb.query(`
         CREATE TABLE IF NOT EXISTS app_users (
           email         text PRIMARY KEY,
           name          text NOT NULL,
@@ -70,6 +81,21 @@ async function ensureSchema(): Promise<void> {
         );
         ALTER TABLE app_users ADD COLUMN IF NOT EXISTS management_version integer NOT NULL DEFAULT 0;
         ALTER TABLE app_users ADD COLUMN IF NOT EXISTS auth_revoked_before timestamptz;
+        ALTER TABLE app_users ADD COLUMN IF NOT EXISTS account_expires_at timestamptz;
+        -- Additive feature ACL schema must exist before any billed transaction.
+        -- Lazy FK DDL inside an Agent transaction can wait on that transaction's app_users lock.
+        CREATE TABLE IF NOT EXISTS app_feature_access (
+          email text PRIMARY KEY REFERENCES app_users(email) ON DELETE CASCADE,
+          mode text NOT NULL CHECK(mode IN ('default','custom')),
+          allowed jsonb NOT NULL DEFAULT '[]', version integer NOT NULL DEFAULT 0,
+          updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE TABLE IF NOT EXISTS app_feature_access_audit (
+          id uuid PRIMARY KEY, email text NOT NULL, actor text NOT NULL,
+          fingerprint text NOT NULL, before_policy jsonb NOT NULL, after_policy jsonb NOT NULL,
+          created_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS app_feature_access_audit_email ON app_feature_access_audit(email,created_at DESC);
         CREATE TABLE IF NOT EXISTS app_user_image_providers (
           id             text PRIMARY KEY,
           email          text NOT NULL REFERENCES app_users(email) ON DELETE CASCADE,
@@ -167,6 +193,7 @@ async function ensureSchema(): Promise<void> {
           created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS app_image_jobs_owner ON app_image_jobs(email, kind, created_at DESC);
+        CREATE INDEX IF NOT EXISTS app_image_jobs_queue_leases ON app_image_jobs(kind,lease_until) WHERE lease_token IS NOT NULL;
         CREATE INDEX IF NOT EXISTS app_image_jobs_active ON app_image_jobs(email, kind, created_at DESC)
           WHERE snapshot->>'status' NOT IN ('done','error');
         CREATE INDEX IF NOT EXISTS app_image_jobs_due ON app_image_jobs(updated_at)
@@ -323,6 +350,9 @@ async function ensureSchema(): Promise<void> {
         CREATE INDEX IF NOT EXISTS app_video_tasks_artwork_idx ON app_video_tasks(email, artwork_id);
         ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS poll_lock_until timestamptz;
         ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS credits_refunded boolean NOT NULL DEFAULT false;
+        ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS cancellation_requested_at timestamptz;
+        ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS cancellation_sent_at timestamptz;
+        ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS cancellation_supported boolean;
         -- 视频子系统重写(Phase 1):规范化参数、来源、能力快照与后台恢复调度。
         ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS provider_id text NOT NULL DEFAULT 'openai-videos';
         ALTER TABLE app_video_tasks ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'canvas';
@@ -555,7 +585,7 @@ async function ensureSchema(): Promise<void> {
       );
       const pkColumn = providerPk.rows[0]?.column_name;
       if (pkColumn === "email") {
-        await getPool().query(`
+        await schemaDb.query(`
           CREATE TABLE app_user_image_providers_new (
             id             text PRIMARY KEY,
             email          text NOT NULL REFERENCES app_users(email) ON DELETE CASCADE,
@@ -581,8 +611,8 @@ async function ensureSchema(): Promise<void> {
             ON app_user_image_providers (email);
         `);
       }
-      await ensureBillingSchema(getPool());
-    })().catch(error => { schemaReady = null; throw error; });
+      await applyBillingSchema(schemaDb);
+    }).then(()=>{markBillingSchemaReady(getPool());}).catch(error => { schemaReady = null; throw error; });
   }
   return schemaReady;
 }
@@ -662,11 +692,16 @@ async function liveBatchBalance(emailRaw: string): Promise<number> {
 async function refreshBalance(emailRaw: string): Promise<number> {
   const email = emailRaw.toLowerCase();
   await expireDueBatches(email);
-  const bal = await liveBatchBalance(email);
-  await getPool()
-    .query(`UPDATE app_users SET credits_total = $2 WHERE email = $1`, [email, bal])
-    .catch(() => {});
-  return bal;
+  return withBillingTransaction(getPool(),async tx=>{
+    // Read principal after the wallet lock has been acquired. A value read before
+    // waiting can otherwise overwrite a settlement that committed while waiting.
+    await tx.query("SELECT email FROM app_users WHERE email=$1 FOR UPDATE",[email]);
+    const {rows}=await tx.query(`UPDATE app_users SET credits_total=(
+      SELECT COALESCE(SUM(remaining),0) FROM app_credit_batches
+      WHERE email=$1 AND expires_at>now() AND remaining>0
+    ) WHERE email=$1 RETURNING credits_total`,[email]);
+    return Number(rows[0]?.credits_total??0);
+  });
 }
 
 /** 事务内按 FIFO(先到期先扣)从活批次扣 n 本金。返回实际扣到的数(正常 = n)。 */
@@ -676,6 +711,10 @@ async function deductPrincipalFIFO(
   n: number
 ): Promise<number> {
   if (n <= 0) return 0;
+  // Match the transactional billing wallet: lock the owner before any credit
+  // batch. Mixing the legacy FIFO path with user-first settlement otherwise
+  // forms a user/batch lock cycle under concurrent completion.
+  await client.query("SELECT email FROM app_users WHERE email=$1 FOR UPDATE",[email]);
   const { rows } = await client.query(
     `SELECT id, remaining FROM app_credit_batches
       WHERE email = $1 AND expires_at > now() AND remaining > 0
@@ -1123,7 +1162,10 @@ export async function totalPaidCents(emailRaw: string): Promise<number> {
 async function toSessionUser(row: UserRow): Promise<SessionUser> {
   // creditsTotal = 活批次余额(顺带跑过期 + 同步镜像);creditsUsed = 在途占位。
   // remaining = creditsTotal - creditsUsed 对所有现有读取点继续成立。
-  const creditsTotal = await refreshBalance(row.email);
+  // Login-only sidecars read the live wallet without unrelated business DDL/expiry writes.
+  const creditsTotal = process.env.NAUMI_AUTH_LOGIN_ONLY==='1'
+    ? Number((await getPool().query('SELECT COALESCE(SUM(remaining),0)::int AS total FROM app_credit_batches WHERE email=$1 AND expires_at>now() AND remaining>0',[row.email])).rows[0].total)
+    : await refreshBalance(row.email);
   return {
     name: row.name,
     email: row.email,
@@ -2138,7 +2180,7 @@ export type ArtworkRecord = {
   canvasY?: number | null;
   width?: number | null; // 原图实际像素宽度
   height?: number | null;
-  processingKind?: "base" | "resize" | "native" | "ai-upscale" | null;
+  processingKind?: "base" | "resize" | "native" | "ai-upscale" | "imagegen" | null;
   postprocessStatus?: "succeeded" | "failed-kept-base" | "pending" | null;
   canvasWidth?: number | null; // 无限画布节点显示尺寸；与原图像素分离
   canvasHeight?: number | null;
@@ -2455,17 +2497,31 @@ export async function deleteCanvasTextNodes(
 export async function deleteCanvasNodesAtomically(
   emailRaw: string,
   artworkIds: string[],
-  textIds: string[]
-): Promise<{ artworks: number; textNodes: number }> {
+  textIds: string[],
+  videoIds:string[]=[],
+  operationId?:string
+): Promise<{ artworks: number; textNodes: number;videoNodes:number }> {
   await ensureSchema();
   const email = emailRaw.toLowerCase();
-  const cleanArtworkIds = Array.from(new Set(artworkIds.filter(Boolean))).slice(0, 200);
-  const cleanTextIds = Array.from(new Set(textIds.filter(Boolean))).slice(0, 200);
+  const cleanArtworkIds = Array.from(new Set(artworkIds.filter(Boolean)));
+  const cleanTextIds = Array.from(new Set(textIds.filter(Boolean)));
+  const cleanVideoIds=Array.from(new Set(videoIds.filter(Boolean)));
+  if([cleanArtworkIds,cleanTextIds,cleanVideoIds].some(ids=>ids.length>200))throw new Error("单次删除节点过多");
+  if(cleanVideoIds.length)await (await import("./canvas/video-node-repository")).ensureVideoNodeSchema();
+  const fingerprint=createHash("sha256").update(JSON.stringify({delete:{artworkIds:[...cleanArtworkIds].sort(),textIds:[...cleanTextIds].sort(),videoIds:[...cleanVideoIds].sort()}})).digest("hex");
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",[email]);
+    if(operationId){const saved=(await client.query("SELECT fingerprint FROM app_canvas_history_ops WHERE email=$1 AND id=$2",[email,operationId])).rows[0];
+      if(saved){if(saved.fingerprint!==fingerprint)throw new Error("操作编号已使用");await client.query("COMMIT");return {artworks:cleanArtworkIds.length,textNodes:cleanTextIds.length,videoNodes:cleanVideoIds.length};}}
+    if(cleanVideoIds.length)await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",[`video-node-graph:${email}`]);
+    for(const [table,ids] of [["app_artworks",cleanArtworkIds],["app_canvas_text_nodes",cleanTextIds],["app_canvas_video_nodes",cleanVideoIds]] as const){
+      if(ids.length&&(await client.query(`SELECT id FROM ${table} WHERE email=$1 AND id=ANY($2::text[]) FOR UPDATE`,[email,ids])).rowCount!==ids.length)throw new Error("节点不存在或无权修改");
+    }
     let artworks = 0;
     let textNodes = 0;
+    if(cleanVideoIds.length)await client.query("UPDATE app_canvas_video_nodes SET deleted_at=now(),revision=revision+1,updated_at=now() WHERE email=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL",[email,cleanVideoIds]);
     if (cleanArtworkIds.length) {
       const result = await client.query(
         `UPDATE app_artworks SET deleted_at = now()
@@ -2482,8 +2538,9 @@ export async function deleteCanvasNodesAtomically(
       );
       textNodes = result.rowCount ?? 0;
     }
+    if(operationId)await client.query("INSERT INTO app_canvas_history_ops(id,email,fingerprint) VALUES($1,$2,$3)",[operationId,email,fingerprint]);
     await client.query("COMMIT");
-    return { artworks, textNodes };
+    return { artworks:operationId?cleanArtworkIds.length:artworks, textNodes:operationId?cleanTextIds.length:textNodes,videoNodes:cleanVideoIds.length };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -2502,6 +2559,24 @@ export async function addArtworks(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+    await addArtworksTx(client,email,items,batchId);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** Use an existing transaction when artifacts and their durable task settle together. */
+export async function addArtworksTx(
+  client: PoolClient,
+  emailRaw: string,
+  items: Omit<ArtworkRecord,"createdAt">[],
+  batchId?: string
+): Promise<void> {
+    const email=emailRaw.toLowerCase();
     for (const a of items) {
       // 稳定分组:有父节点 → 继承父节点的 group_id(同一项目);无父(新根)→ 用自己的 id。
       let groupId: string = a.groupId ?? a.id;
@@ -2551,13 +2626,25 @@ export async function addArtworks(
         ]
       );
     }
-    await client.query("COMMIT");
-  } catch (e) {
-    await client.query("ROLLBACK");
-    throw e;
-  } finally {
-    client.release();
-  }
+}
+
+/** Workbench needs eight previews and counts, not prompts/source/canvas metadata. */
+export async function getWorkbenchArtworks(emailRaw: string, dayStart: Date, dayEnd: Date) {
+  await ensureSchema();
+  const email = emailRaw.toLowerCase();
+  const filter = "email = $1 AND deleted_at IS NULL AND image_url <> '' AND status <> 'failed'";
+  const [recent, counts] = await Promise.all([
+    getPool().query(`SELECT id, title, image_url, status, gradient, created_at FROM app_artworks
+      WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 8`, [email]),
+    getPool().query(`SELECT count(*)::int AS total,
+      count(*) FILTER (WHERE created_at >= $2 AND created_at < $3)::int AS today
+      FROM app_artworks WHERE ${filter}`, [email, dayStart, dayEnd]),
+  ]);
+  return {
+    artworks: recent.rows.map(r => ({id:r.id, title:r.title, image:r.image_url, status:r.status,
+      gradient:r.gradient, createdAt:new Date(r.created_at).toISOString()})),
+    stats: counts.rows[0] as {total:number; today:number},
+  };
 }
 
 export async function listArtworks(
@@ -3041,6 +3128,7 @@ export async function addArtworkParent(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [email]);
     const { rows } = await client.query(
       `SELECT id, parent_id, parent_ids, group_id
          FROM app_artworks
@@ -3058,7 +3146,7 @@ export async function addArtworkParent(
 
     // 服务端再次做防环校验，不能只依赖可被绕过的前端判断。
     const graph = await client.query(
-      `SELECT id, parent_id, parent_ids
+      `SELECT id, parent_id, parent_ids, source_url AS source
          FROM app_artworks
         WHERE email = $1 AND group_id = $2 AND deleted_at IS NULL`,
       [email, target.group_id]
@@ -3073,19 +3161,19 @@ export async function addArtworkParent(
       seen.add(current);
       const node = byId.get(current);
       if (!node) continue;
-      if (node.parent_id) stack.push(node.parent_id as string);
+      if (node.parent_id && (node.source !== "canvas-add" || node.parent_ids?.includes(node.parent_id))) stack.push(node.parent_id as string);
       if (Array.isArray(node.parent_ids)) {
         stack.push(...(node.parent_ids as string[]).filter(Boolean));
       }
     }
 
-    const primary: string | null = target.parent_id ?? null;
     const cur: string[] = Array.isArray(target.parent_ids)
       ? (target.parent_ids as string[])
       : [];
     const set = new Set(cur);
-    if (parentId !== primary) set.add(parentId);
-    if (!primary) set.delete(parentId);
+    // parent_id also groups canvas-add uploads into a project. A deliberate
+    // connection must remain explicit even when it equals that grouping parent.
+    set.add(parentId);
     await client.query(
       `UPDATE app_artworks
           SET parent_id = COALESCE(parent_id, $3), parent_ids = $4::jsonb
@@ -3125,26 +3213,30 @@ export async function removeArtworkParent(
   await ensureSchema();
   if (!id || !parentId) return;
   const email = emailRaw.toLowerCase();
-  const { rows } = await getPool().query(
-    `SELECT parent_id, parent_ids FROM app_artworks WHERE email = $1 AND id = $2`,
-    [email, id]
-  );
-  if (!rows.length) return;
-  const primary: string | null = rows[0].parent_id ?? null;
-  const cur: string[] = Array.isArray(rows[0].parent_ids)
-    ? (rows[0].parent_ids as string[])
-    : [];
-  const next = cur.filter((p) => p && p !== parentId);
-  if (primary === parentId) {
-    await getPool().query(
-      `UPDATE app_artworks SET parent_id = NULL WHERE email = $1 AND id = $2`,
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [email]);
+    const { rows } = await client.query(
+      `SELECT parent_id, parent_ids, source_url AS source FROM app_artworks
+       WHERE email = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE`,
       [email, id]
     );
-  }
-  await getPool().query(
-    `UPDATE app_artworks SET parent_ids = $3::jsonb WHERE email = $1 AND id = $2`,
-    [email, id, JSON.stringify(next)]
-  );
+    if (rows.length) {
+      const row = rows[0];
+      const next = (Array.isArray(row.parent_ids) ? row.parent_ids : []).filter((p: string) => p && p !== parentId);
+      // canvas-add primary is the project membership, not the removable input.
+      const primary = row.source === "canvas-add" || row.parent_id !== parentId ? row.parent_id : null;
+      await client.query(
+        `UPDATE app_artworks SET parent_id = $3, parent_ids = $4::jsonb WHERE email = $1 AND id = $2`,
+        [email, id, primary, JSON.stringify(next)]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally { client.release(); }
 }
 
 // 画布用:软删除某用户名下指定的一批作品(标记 deleted_at,进回收站,不真删)。
@@ -3275,7 +3367,7 @@ export async function deleteArtwork(id: string): Promise<boolean> {
     if ((used.rowCount ?? 0) === 0) {
       // Fire-and-forget; failure isn't critical and shouldn't block the response.
       const { deleteImageByUrl } = await import("./storage");
-      void deleteImageByUrl(imageUrl);
+      void deleteImageByUrl(imageUrl).catch(() => { console.warn("STORAGE_CLEANUP_PENDING operation=delete-template-media"); });
     }
   }
   return true;
@@ -4004,9 +4096,6 @@ export type ProjectRow = {
 const DEFAULT_PROJECTS = [
   { slug: "naumi", name: "Naumi 工具台", description: "AI 生图/套图/A+/精修/换色 美工工作站", url: "/", icon: "Sparkles", color: "#4F46E5", category: "美工", agent_tool: true, sort_index: 1 },
   { slug: "sycm", name: "生意参谋助手", description: "品牌星图选词 → 生意参谋核对 → 淘宝前十比对", url: "", icon: "TrendingUp", color: "#2E7CF6", category: "运营", agent_tool: true, sort_index: 2 },
-  { slug: "review-monitor", name: "差评巡检", description: "淘宝商品评价采集与差词统计", url: "", icon: "ShieldAlert", color: "#C2882E", category: "运营", agent_tool: true, sort_index: 3 },
-  { slug: "scm", name: "SCM 上架", description: "阿里健康 SCM 新品/组套自动上架", url: "", icon: "PackagePlus", color: "#7C3AED", category: "运营", agent_tool: true, sort_index: 4 },
-  { slug: "yutang", name: "鱼塘任务 · 澜序协作", description: "营销单派发：A 端放单 → B 端手机回传订单 → 评价管理", url: "", icon: "Fish", color: "#0E9F8A", category: "营销", agent_tool: true, sort_index: 5 },
   { slug: "rag", name: "经营知识库", description: "高管/经理助理 RAG 问答(规划中)", url: "", icon: "BookOpen", color: "#6D5BF6", category: "管理", agent_tool: false, sort_index: 6 },
 ] as const;
 
@@ -4053,8 +4142,10 @@ export async function seedProjects(): Promise<void> {
 export async function listProjects(onlyVisible = true): Promise<ProjectRow[]> {
   await ensureSchema();
   const { rows } = await getPool().query(
-    `SELECT * FROM app_projects ${onlyVisible ? "WHERE visible = true" : ""}
+    `SELECT * FROM app_projects
+      WHERE NOT (lower(trim(slug)) = ANY($1::text[])) ${onlyVisible ? "AND visible = true" : ""}
       ORDER BY sort_index ASC, id ASC`,
+    [RETIRED_BUSINESS_PROJECTS],
   );
   return rows as ProjectRow[];
 }
@@ -4064,6 +4155,7 @@ export async function upsertProject(p: {
   icon?: string; color?: string; category?: string;
   agent_tool?: boolean; run_type?: string; visible?: boolean; sort_index?: number;
 }): Promise<void> {
+  if (isRetiredBusinessProject(p.slug)) throw new Error("该业务项目已废弃");
   await ensureSchema();
   await getPool().query(
     `INSERT INTO app_projects
@@ -4591,6 +4683,12 @@ export async function copyComfyWorkflow(email: string, id: string): Promise<stri
 // ── 视频生成任务(OpenAI videos 协议,聚合商/官方端点通用) ──────────────────────
 
 export type VideoTaskRow = {
+  cursorCreatedAt?:string;
+  updatedAt?:string;
+  errorCode?: string;
+  cancellationRequestedAt?: string;
+  cancellationSentAt?: string;
+  supplierCancellationSupported?: boolean;
   billingQuote?:import("@/lib/billing/types").BillingQuote;
   id: string;
   upstreamId: string;
@@ -4637,6 +4735,12 @@ export type VideoResultRow = {
 
 function mapVideoTask(r: Record<string, unknown>): VideoTaskRow {
   return {
+    ...(typeof r.cursor_created_at==="string"?{cursorCreatedAt:r.cursor_created_at}:{}),
+    ...(r.updated_at?{updatedAt:new Date(r.updated_at as string).toISOString()}:{}),
+    errorCode:String(r.error_code||""),
+    cancellationRequestedAt:r.cancellation_requested_at?new Date(r.cancellation_requested_at as string).toISOString():undefined,
+    cancellationSentAt:r.cancellation_sent_at?new Date(r.cancellation_sent_at as string).toISOString():undefined,
+    supplierCancellationSupported:typeof r.cancellation_supported==="boolean"?r.cancellation_supported:undefined,
     billingQuote:r.billing_quote as import("@/lib/billing/types").BillingQuote|undefined,
     id: String(r.id),
     upstreamId: String(r.upstream_id ?? ""),
@@ -4701,7 +4805,7 @@ export async function createVideoTask(input: {
       input.email.toLowerCase(),
       input.upstreamId,
       input.model,
-      input.prompt.slice(0, 1000),
+      input.prompt,
       input.size,
       input.seconds,
       input.cost,
@@ -4751,6 +4855,7 @@ export async function createVideoTask(input: {
  * repeat adapter.create with the same idempotency key.
  */
 export async function createVideoTaskWithReservation(input: {
+  onReserved?: (client: PoolClient, task: VideoTaskRow) => Promise<void>;
   billingQuote?:import("@/lib/billing/types").BillingQuote;
   id: string;
   email: string;
@@ -4788,6 +4893,8 @@ export async function createVideoTaskWithReservation(input: {
       [email, idempotencyKey]
     );
     if (existing.rows[0]) {
+      const oldDigest=existing.rows[0].parameters?.creationInputDigest,newDigest=(input.parameters as Record<string,unknown>|undefined)?.creationInputDigest;
+      if(oldDigest&&newDigest&&oldDigest!==newDigest)throw new BillingError("OPERATION_CONFLICT","操作编号已用于不同视频任务",409);
       if(input.billingQuote&&existing.rows[0].billing_request_fingerprint&&existing.rows[0].billing_request_fingerprint!==requestHash)throw new BillingError("OPERATION_CONFLICT","操作编号已用于不同任务",409);
       await client.query("COMMIT");
       return { task: mapVideoTask(existing.rows[0] as Record<string, unknown>), created: false };
@@ -4822,7 +4929,7 @@ export async function createVideoTaskWithReservation(input: {
         input.id,
         email,
         input.model,
-        input.prompt.slice(0, 1000),
+        input.prompt,
         input.size,
         input.seconds,
         input.cost,
@@ -4840,8 +4947,10 @@ export async function createVideoTaskWithReservation(input: {
         input.billingQuote?JSON.stringify(input.billingQuote):null,requestHash,
       ]
     );
+    const task = mapVideoTask(created.rows[0] as Record<string, unknown>);
+    if (input.onReserved) await input.onReserved(client, task);
     await client.query("COMMIT");
-    return { task: mapVideoTask(created.rows[0] as Record<string, unknown>), created: true };
+    return { task, created: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     throw error;
@@ -4885,6 +4994,15 @@ export async function markVideoTaskCreationUnknown(input: {
   );
 }
 
+export async function markVideoTaskAttention(email:string,id:string,code:string,message:string){
+  await ensureSchema();await getPool().query(`UPDATE app_video_tasks SET status='needs_attention',error_code=$3,error=$4,
+    next_poll_at=NULL,poll_lock_until=NULL,updated_at=now() WHERE email=$1 AND id=$2 AND status IN ('queued','processing')`,[email.toLowerCase(),id,code,message.slice(0,500)]);
+}
+export async function resumeVideoTaskPolling(email:string,id:string){
+  await ensureSchema();const result=await getPool().query(`UPDATE app_video_tasks SET status='processing',error_code='',error='',poll_attempts=0,next_poll_at=now(),updated_at=now()
+    WHERE email=$1 AND id=$2 AND status='needs_attention' AND error_code='poll_unknown' AND upstream_id<>''`,[email.toLowerCase(),id]);return !!result.rowCount;
+}
+
 export async function bindUnknownVideoTaskUpstream(input: {
   email: string;
   id: string;
@@ -4911,9 +5029,10 @@ export async function getVideoTask(
   const { rows } = await getPool().query(
     `SELECT id, upstream_id, model, prompt, status, progress, cost, artwork_id, video_url, error,
             provider_id, source, source_id, parameters, video_references, capability_snapshot,
-            next_poll_at, poll_attempts, seconds, created_at, completed_at,
+            next_poll_at, poll_attempts, seconds, created_at, updated_at, completed_at,
             provider_snapshot, response_body, last_response, error_detail, result_storage_key,
             idempotency_key,billing_quote
+            , cancellation_requested_at,cancellation_sent_at,cancellation_supported,error_code
        FROM app_video_tasks
       WHERE email = $1 AND id = $2`,
     [email.toLowerCase(), id]
@@ -4981,8 +5100,12 @@ export async function completeVideoTask(input: {
   videoUrl: string;
   resultStorageKey?: string;
   lastResponse?: unknown;
+  artworks?:Omit<ArtworkRecord,"createdAt">[];
+  resultAssets?:import("./video/result-assets").SavedVideoResultAsset[];
+  resultMetadataWarnings?:Array<{artworkId:string;code:string;expected:unknown;actual:unknown}>;
 }): Promise<void> {
   await ensureSchema();
+  await (await import("./canvas/video-node-repository")).ensureVideoNodeSchema();
   const email = input.email.toLowerCase();
   let meterOn = false;
   const client = await getPool().connect();
@@ -4995,8 +5118,9 @@ export async function completeVideoTask(input: {
       artwork_id: string;
       video_url: string;
       result_storage_key: string;
+      source: string;
     }>(
-      `SELECT status, cost, artwork_id, video_url, result_storage_key,billing_quote,parameters FROM app_video_tasks
+      `SELECT status, cost, artwork_id, video_url, result_storage_key,billing_quote,parameters,source FROM app_video_tasks
         WHERE email = $1 AND id = $2 FOR UPDATE`,
       [email, input.id]
     );
@@ -5015,6 +5139,29 @@ export async function completeVideoTask(input: {
       await client.query("COMMIT");
       return;
     }
+    if(task.status==="failed"||task.status==="cancelled")throw new Error("终止的视频任务不能再次结算完成");
+    if(input.resultAssets?.length){
+      const existing=(await client.query("SELECT id,email,image_url,video_url FROM app_artworks WHERE id=ANY($1::text[]) FOR SHARE",[input.resultAssets.map(asset=>asset.artworkId)])).rows;
+      for(const row of existing){const asset=input.resultAssets.find(item=>item.artworkId===row.id)!;
+        if(row.email!==email||(asset.kind==="image"?row.image_url:row.video_url||row.image_url)!==asset.url)throw new Error("视频产物作品身份冲突，不能完成结算");}
+    }
+    const projectKey=task.parameters?.projectKey;
+    let detached=false;
+    if(typeof task.parameters?.nodeId==="string"){
+      const node=(await client.query("SELECT deleted_at FROM app_canvas_video_nodes WHERE email=$1 AND id=$2 FOR UPDATE",[email,task.parameters.nodeId])).rows[0];detached=!node||!!node.deleted_at;
+    }
+    if(typeof projectKey==="string"){
+      const project=(await client.query("SELECT deleted_at FROM app_canvas_video_projects WHERE email=$1 AND project_key=$2 FOR SHARE",[email,projectKey])).rows[0];detached=detached||!!project?.deleted_at;
+    }
+    if(input.artworks)await addArtworksTx(client,email,input.artworks.map(art=>({...art,origin:detached||task.source==="workbench"?"workbench":art.origin})));
+    if(input.resultAssets)for(const asset of input.resultAssets)await client.query("UPDATE app_artworks SET image_width=$3,image_height=$4 WHERE email=$1 AND id=$2",[email,asset.artworkId,asset.probe?.width||null,asset.probe?.height||null]);
+    if(typeof projectKey==="string"&&/^(?:tree|batch):[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(projectKey)){
+      const kind=projectKey.slice(0,projectKey.indexOf(":")),projectId=projectKey.slice(projectKey.indexOf(":")+1);
+      const linked=await client.query(`UPDATE app_artworks SET group_id=CASE WHEN $3='tree' THEN $4 ELSE group_id END,
+        batch_id=CASE WHEN $3='batch' THEN $4 ELSE batch_id END WHERE email=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL`,[email,input.artworks?.map(art=>art.id)||[input.artworkId],kind,projectId]);
+      if(!linked.rowCount)throw new Error("视频产物不存在，不能完成项目关联");
+    }
+    if(task.parameters?.workflowRunId&&task.parameters?.workflowNodeId){const {completeWorkflowTaskTx}=await import("./video/workflow-links");await completeWorkflowTaskTx(client,email,task.parameters.workflowRunId,task.parameters.workflowNodeId,input.id,input.resultAssets);}
     if(task.billing_quote){await settleTaskBillingTx(client,input.id,email,task.billing_quote,`led-video-${input.id}`,{state:"succeeded",items:[{id:input.id,state:"succeeded",executedQuality:task.parameters?.qualityAudit?.executed||task.billing_quote.facts.quality}]});}else if (meterOn && Number(task.cost) > 0) {
       const ledgerId = `led-video-${input.id}`;
       const seen = await client.query(`SELECT 1 FROM app_ledger WHERE id = $1`, [ledgerId]);
@@ -5037,9 +5184,11 @@ export async function completeVideoTask(input: {
       `UPDATE app_video_tasks SET
          status = 'completed', progress = 100, artwork_id = $3, video_url = $4,
          error = '', poll_lock_until = NULL, completed_at = now(), updated_at = now(),
-         result_storage_key = $5, last_response = $6::jsonb
+         result_storage_key = $5, last_response = $6::jsonb,
+         parameters=CASE WHEN $7::jsonb IS NULL THEN parameters ELSE parameters || jsonb_build_object('resultAssets',$7::jsonb,'resultArtworkIds',$8::jsonb,'resultMetadataWarnings',$9::jsonb) END
        WHERE email = $1 AND id = $2`,
-      [email, input.id, input.artworkId, input.videoUrl, input.resultStorageKey || "", JSON.stringify(input.lastResponse ?? {})]
+      [email, input.id, input.artworkId, input.videoUrl, input.resultStorageKey || "", JSON.stringify(input.lastResponse ?? {}),input.resultAssets?JSON.stringify(input.resultAssets):null,
+        JSON.stringify(input.resultAssets?.map(asset=>asset.artworkId)||[]),JSON.stringify(input.resultMetadataWarnings||[])]
     );
     await client.query(
       `INSERT INTO app_video_results
@@ -5053,6 +5202,10 @@ export async function completeVideoTask(input: {
       [email, input.id, `vid-result-${input.id}`, input.artworkId, input.videoUrl, input.resultStorageKey || ""]
     );
     await client.query(`DELETE FROM app_gen_reservations WHERE job_id = $1`, [input.id]);
+    if (typeof task.parameters?.nodeId === "string") {
+      const { completeVideoNodeTx } = await import("@/lib/canvas/video-node-repository");
+      await completeVideoNodeTx(client, email, task.parameters.nodeId, input.id, input.artworkId);
+    }
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -5083,6 +5236,7 @@ export async function failVideoTask(input: {
     const task = locked.rows[0];
     meterOn=task?.billing_quote?.facts.metered??await creditMeteringEnabled();
     if (!task) throw new Error("视频任务不存在");
+    if(["completed","failed","cancelled"].includes(task.status)){await client.query("COMMIT");return;}
     if(task.billing_quote&&task.status!=="completed"){await settleTaskBillingTx(client,input.id,email,task.billing_quote,`led-video-${input.id}`,{state:"failed",items:[]});}else if (!task.billing_quote&&task.status !== "completed" && !task.credits_refunded && meterOn && Number(task.cost) > 0) {
       await client.query(
         `UPDATE app_users SET credits_used = GREATEST(credits_used - $2, 0)
@@ -5142,10 +5296,10 @@ export async function updateVideoTask(
 /** 任务列表(工作台/恢复用):按创建时间倒序。 */
 export async function listVideoTasks(
   email: string,
-  opts: { status?: string; source?: string; sourceIds?: string[]; limit?: number } = {}
+  opts: { status?: string; source?: string; sourceIds?: string[]; projectKey?: string; nodeId?: string; limit?: number;cursor?:{createdAt:string;id:string};pendingOnly?:boolean } = {}
 ): Promise<VideoTaskRow[]> {
   await ensureSchema();
-  const limit = Math.min(Math.max(opts.limit ?? 30, 1), 500);
+  const limit = Math.min(Math.max(Math.trunc(opts.limit ?? 30), 1), 501);
   const params: unknown[] = [email.toLowerCase()];
   let where = `email = $1`;
   if (opts.status) {
@@ -5160,45 +5314,24 @@ export async function listVideoTasks(
     params.push(Array.from(new Set(opts.sourceIds.filter(Boolean))).slice(0, 500));
     where += ` AND source_id = ANY($${params.length}::text[])`;
   }
+  for (const [field, value] of [["projectKey", opts.projectKey], ["nodeId", opts.nodeId]]) {
+    if (value) { params.push(value); where += ` AND parameters->>'${field}' = $${params.length}`; }
+  }
+  if(opts.pendingOnly)where += " AND status IN ('queued','processing','needs_attention')";
+  if(opts.cursor){params.push(opts.cursor.createdAt,opts.cursor.id);where += ` AND (created_at,id)<($${params.length-1}::timestamptz,$${params.length}::text)`;}
   const { rows } = await getPool().query(
-    `SELECT id, upstream_id, model, prompt, status, progress, cost, artwork_id, video_url, error,
+    `SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,id, upstream_id, model, prompt, status, progress, cost, artwork_id, video_url, error,
             provider_id, source, source_id, parameters, video_references, capability_snapshot,
-            next_poll_at, poll_attempts, seconds, created_at, completed_at,
-            provider_snapshot, response_body, last_response, error_detail, result_storage_key
+            next_poll_at, poll_attempts, seconds, created_at, updated_at, completed_at,
+            provider_snapshot, response_body, last_response, error_detail, result_storage_key,
+            idempotency_key,billing_quote,error_code,cancellation_requested_at,cancellation_sent_at,cancellation_supported
        FROM app_video_tasks
       WHERE ${where}
-      ORDER BY created_at DESC
-      LIMIT ${limit}`,
+      ORDER BY created_at DESC,id DESC
+      ${opts.pendingOnly?"":`LIMIT ${limit}`}`,
     params
   );
-  return rows.map((r: Record<string, unknown>) => ({
-    id: String(r.id),
-    upstreamId: String(r.upstream_id ?? ""),
-    model: String(r.model ?? ""),
-    prompt: String(r.prompt ?? ""),
-    status: (r.status as VideoTaskRow["status"]) ?? "processing",
-    progress: Number(r.progress ?? 0),
-    cost: Number(r.cost ?? 0),
-    artworkId: String(r.artwork_id ?? ""),
-    videoUrl: String(r.video_url ?? ""),
-    error: String(r.error ?? ""),
-    providerId: String(r.provider_id ?? "openai-videos"),
-    source: String(r.source ?? "canvas"),
-    sourceId: String(r.source_id ?? ""),
-    parameters: (r.parameters ?? {}) as Record<string, unknown>,
-    videoReferences: (r.video_references ?? []) as unknown[],
-    capabilitySnapshot: (r.capability_snapshot ?? {}) as Record<string, unknown>,
-    seconds: String(r.seconds ?? ""),
-    pollAttempts: Number(r.poll_attempts ?? 0),
-    nextPollAt: r.next_poll_at ? new Date(r.next_poll_at as string).toISOString() : undefined,
-    createdAt: r.created_at ? new Date(r.created_at as string).toISOString() : "",
-    completedAt: r.completed_at ? new Date(r.completed_at as string).toISOString() : undefined,
-    providerSnapshot: (r.provider_snapshot ?? {}) as Record<string, unknown>,
-    responseBody: String(r.response_body ?? ""),
-    lastResponse: (r.last_response ?? {}) as Record<string, unknown>,
-    errorDetail: (r.error_detail ?? {}) as Record<string, unknown>,
-    resultStorageKey: String(r.result_storage_key ?? ""),
-  }));
+  return rows.map((row:Record<string,unknown>)=>mapVideoTask(row));
 }
 
 /** 删除已结束的视频任务历史。作品与媒体可能仍被画布引用，因此只删任务/结果记录。 */
@@ -5372,7 +5505,7 @@ export async function scheduleVideoTaskRetry(
             error_code = CASE WHEN $6 THEN 'result_settlement_retry' ELSE error_code END,
             poll_lock_until = NULL,
             updated_at = now()
-      WHERE email = $1 AND id = $2
+      WHERE email = $1 AND id = $2 AND status IN ('queued','processing')
       RETURNING poll_attempts`,
     [
       email.toLowerCase(),

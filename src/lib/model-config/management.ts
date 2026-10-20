@@ -1,4 +1,4 @@
-import {channelEditable} from "./channel-policy";
+import {channelEditable,channelProtocol} from "./channel-policy";
 import type { ModelConfig, ModelSnapshot, Modality } from "./types";
 import { ModelConfigError } from "./types";
 import { FEATURE_BINDINGS } from "./business";
@@ -11,7 +11,7 @@ import type { FeatureId } from "../billing/rules/registry";
 import {resolutionConfiguration} from "./resolution-policy";
 import { qualityConfiguration, qualityPolicySchema } from "./quality-policy";
 
-export const MODEL_MANAGEMENT_PROTOCOLS = ["openai-images", "new-api-flow", "apimart-images", "openai-chat", "openai-videos"] as const;
+export const MODEL_MANAGEMENT_PROTOCOLS = ["openai-images", "new-api-flow", "apimart-images", "openai-chat", "openai-videos", "ark", "kie", "apimart", "gemini", "minimax", "metaso", "tokendance", "tfrouter", "compshare", "comfyui", "autodl", "runninghub"] as const;
 export const featureNames: Record<string, string> = {
   "image.generate": "自由生图", "image.suite": "组图", "image.aplus": "A+ 页面",
   "canvas.image": "画布生图", "canvas.expand": "画布扩图", "canvas.text-edit": "画布改字", "canvas.annotate": "画布标注",
@@ -29,20 +29,23 @@ export type ManagedModelRow = {
   canvasUnified?:boolean;
   resolutionConfig?:ReturnType<typeof resolutionConfiguration>;
   qualityConfig?: ReturnType<typeof qualityConfiguration>;
+  videoConfig?:import("./video-policy").VideoConfiguration;
+
+  imagegenConfig?: {routes:import("./imagegen-policy").ImagegenRoutePolicy[]};
   scopeOptions: {id:string;label:string;selected:boolean;available:boolean;adminDefault:boolean;reason?:string}[];
   pricing?: {feature:string;label:string;unit:string;credits:number|null;estimated:boolean;override?:import("./credit-overrides").ManagedModelCreditPricing}[];
 };
-export type ManagedModelCandidate = { id: string; model: string; label: string; providerId: string; provider: string; modality: string; verified: boolean };
+export type ManagedModelCandidate = { id: string; model: string; label: string; providerId: string; provider: string; modality: string; verified: boolean; channelCompatible?: boolean };
 export type ManagedModelCreditGrid = {quality:string;resolution:string;credits:number|null;available:boolean;effectiveQuality:string;estimated:boolean}[];
 export type ModelManagementState = {
   version: number; managed: boolean; rows: ManagedModelRow[]; candidates: ManagedModelCandidate[];
-  billingVersion?:number;channelHealth?:Record<string,{state:string;failures:number;retryAt:string|null;lastStatus:number|null}>;providerCapacity?:Record<string,{maxConcurrent:number;inFlight:number}>;
+  billingVersion?:number;channelHealth?:Record<string,{state:string;failures:number;retryAt:string|null;lastStatus:number|null}>;providerCapacity?:Record<string,{maxConcurrent:number;inFlight:number;unlimited?:boolean}>;
   providers: { id: string; name: string; baseUrl: string; protocol: string; maxConcurrent:number; enabled: boolean; configured: boolean }[];
 };
 
 export function managedModelCandidates(config: ModelConfig): ManagedModelCandidate[] {
   return config.upstreamModels.filter(u => u.enabled && config.providers.some(p => p.id === u.providerId && p.enabled && p.credentialRef))
-    .map(u => ({ id: u.id, model: u.model, label: u.label, modality: u.modality, verified: u.capabilities.verified, providerId: u.providerId, provider: config.providers.find(p => p.id === u.providerId)!.name }));
+    .map(u => ({ id: u.id, model: u.model, label: u.label, modality: u.modality, verified: u.capabilities.verified, channelCompatible:channelProtocol(config.providers.find(p=>p.id===u.providerId)!.protocol,u.parameterMap), providerId: u.providerId, provider: config.providers.find(p => p.id === u.providerId)!.name }));
 }
 
 /** Receives the same public catalogs consumed by the frontend, after selection policy. */

@@ -1,5 +1,9 @@
+import { applicationAPIMartImages } from "./apimart-image-policy";
+import {currentImagegenStep} from "../imagegen/context";
+import {mapImagegenParameters,imagegenWireRequest} from "../imagegen/parameters";
+import {publishedImagegenCapabilities,IMAGEGEN_FIELDS_BY_CAPABILITY} from "../imagegen/capabilities";
 import { stageRoutingFetch } from "./stage-routing";
-import { apimartPresetFetch } from "./apimart-preset";
+import { apimartImagesFetch } from "./apimart-preset";
 import "server-only";
 import {channelRoutingFetch} from "./channel-fetch";
 import OpenAI from "openai";
@@ -11,19 +15,34 @@ import { appendImageGatewayFields } from "../image-gateway";
 import { supplierCostFetch } from "../supplier-cost/collect";
 import {mapResolution,RESOLUTION_FIELDS} from "./resolution-policy";
 import {policyQuality} from "./quality-policy";
+import { reverseHubImageFetch } from "./reverse-hub-images";
+import { healthObservedFetch } from "../model-health/observe";
 const managedClients = new WeakSet<OpenAI>();
 export const isManagedModelClient = (client: OpenAI) => managedClients.has(client);
 
 export function executionFetch(scope: ModelExecutionScope, options: ValidationOptions = {}): typeof fetch {
+  return healthObservedFetch(scope, executionTransport(scope, options), options);
+}
+function executionTransport(scope: ModelExecutionScope, options: ValidationOptions): typeof fetch {
   if(scope.supplierRouting)return channelRoutingFetch(scope,options);
   if (scope.businessOption && !scope.audited) return stageRoutingFetch(scope, options);
   const { connection, frozen, parameterMap } = scope;
-  if (scope.imagePreset && connection.protocol === "apimart-images") {
-    const adapter=apimartPresetFetch(scope,options);
+  if (connection.options?.imageAdapter === "reverse-hub") {
+    const adapter = reverseHubImageFetch(scope, options);
+    return async (input, init) => {
+      try { return await adapter(input, init); }
+      catch (error) {
+        if (error instanceof ModelConfigError) return Response.json({ error: { message: error.message, code: error.code, billing_status: "not_charged" } }, { status: error.code === "CONFIG_UNAVAILABLE" ? 429 : error.status });
+        throw error;
+      }
+    };
+  }
+  if (connection.protocol === "apimart-images" && (scope.imagePreset || applicationAPIMartImages(connection.protocol,parameterMap))) {
+    const adapter=apimartImagesFetch(scope,options);
     return async(input,init)=>{try{return await adapter(input,init);}catch(error){
       // The SDK otherwise hides our definite parameter/output rejection inside
       // a connection error. Unknown paid acceptance remains Pending, not 4xx.
-      if(error instanceof ModelConfigError && ["INVALID_REQUEST","MODEL_INCOMPATIBLE","OPERATION_CONFLICT"].includes(error.code))return Response.json({error:{message:error.message,type:"naumi_preset_rejection",code:error.code}},{status:error.status});
+      if(error instanceof ModelConfigError && ["INVALID_REQUEST","MODEL_INCOMPATIBLE","OPERATION_CONFLICT","MODEL_PARAMETER_UNAVAILABLE","PROVIDER_BUSY","CHANNEL_DISABLED","CONFIG_UNAVAILABLE"].includes(error.code))return Response.json({error:{message:error.message,type:"naumi_async_image_rejection",code:error.code,...(error.code!=="OPERATION_CONFLICT"?{billing_status:"not_charged"}:{})}},{status:error.status});
       throw error;
     }};
   }
@@ -46,13 +65,21 @@ export function executionFetch(scope: ModelExecutionScope, options: ValidationOp
         if(parameterMap.resolutionPolicy)mapResolution(body,parameterMap.resolutionPolicy,frozen.facts?.requestedResolution||resolution,frozen.facts?.ratio);
         else if (resolution && parameterMap.resolution?.[resolution]) body.size = parameterMap.resolution[resolution];
       }
+      const advanced=currentImagegenStep();
+      if(advanced&&frozen.modality==="image"){
+        const pixelOverride=advanced.request.parameters.width!==undefined&&advanced.request.parameters.height!==undefined;
+        for(const [key,fields] of Object.entries(IMAGEGEN_FIELDS_BY_CAPABILITY))if(key!=="pixelSize"||pixelOverride)for(const field of fields)if(field!=="omit")delete body[field];
+        const extra=mapImagegenParameters(imagegenWireRequest(advanced.request),publishedImagegenCapabilities(scope.capabilities),parameterMap.imagegen||{});Object.assign(body,extra);
+        if(advanced.intent.background==="transparent"&&parameterMap.imagegen?.transparent!=="omit"&&!parameterMap.imagegen?.transparent)body.background="transparent";
+      }
       return body;
     };
     if (request.headers.get("content-type")?.includes("multipart/form-data")) {
       const form = await request.formData(); const fields = map(Object.fromEntries(Array.from(form.entries()).filter(([, value]) => typeof value === "string")));
       if(parameterMap.resolutionPolicy)for(const field of RESOLUTION_FIELDS)if(!Object.prototype.hasOwnProperty.call(fields,field))form.delete(field);
       if (parameterMap.qualityPolicy?.mode === "omit") form.delete("quality");
-      for (const [key, value] of Object.entries(fields)) if (typeof value === "string") form.set(key, value);
+      for (const [key, value] of Object.entries(fields)) if (["string","number","boolean"].includes(typeof value)) form.set(key, String(value));
+      const advanced=currentImagegenStep();if(advanced)for(const [key,names] of Object.entries(IMAGEGEN_FIELDS_BY_CAPABILITY))if(key!=="pixelSize"||advanced.request.parameters.width!==undefined)for(const field of names)if(field!=="omit"&&!Object.hasOwn(fields,field))form.delete(field);
       const headers = new Headers(request.headers); headers.delete("content-type"); headers.delete("content-length");
       return transport(request.url, { method: request.method, headers, body: form, signal: request.signal });
     }
@@ -66,7 +93,7 @@ export function executionFetch(scope: ModelExecutionScope, options: ValidationOp
     try { return await mappedFetch(input, init); }
     catch (error) {
       // SDKs otherwise turn this local pre-submission rejection into an unknown connection failure.
-      if (error instanceof ModelConfigError && error.code === "PROVIDER_BUSY") return Response.json({ error: { message: error.message, type: "naumi_capacity", billing_status: "not_charged", code: error.code } }, { status: 429 });
+      if (error instanceof ModelConfigError && ["PROVIDER_BUSY", "CHANNEL_DISABLED", "CONFIG_UNAVAILABLE"].includes(error.code)) return Response.json({ error: { message: error.message, type: "naumi_capacity", billing_status: "not_charged", code: error.code } }, { status: error.code === "CONFIG_UNAVAILABLE" ? 429 : error.status });
       throw error;
     }
   };
@@ -100,7 +127,7 @@ function flowImageFetch(scope: ModelExecutionScope, options: ValidationOptions):
   return async (input, init) => {
     try { return await submit(input, init); }
     catch (error) {
-      if (error instanceof ModelConfigError && ["MODEL_INCOMPATIBLE", "INVALID_REQUEST", "PROVIDER_BUSY", "UPSTREAM_REJECTED_NOT_CHARGED"].includes(error.code)) return Response.json({ error: { message: error.message, type: "naumi_pre_submission", billing_status: "not_charged", code: error.code } }, { status: error.status });
+      if (error instanceof ModelConfigError && ["MODEL_INCOMPATIBLE", "INVALID_REQUEST", "PROVIDER_BUSY", "CHANNEL_DISABLED", "CONFIG_UNAVAILABLE", "UPSTREAM_REJECTED_NOT_CHARGED"].includes(error.code)) return Response.json({ error: { message: error.message, type: "naumi_pre_submission", billing_status: "not_charged", code: error.code } }, { status: error.code === "CONFIG_UNAVAILABLE" ? 429 : error.status });
       throw error;
     }
   };

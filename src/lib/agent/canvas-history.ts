@@ -4,6 +4,7 @@ import {NextResponse} from "next/server";
 import {authenticatedEmail} from "../request-auth";
 import {getPool,listArtworks,listArtworksByIds,listAgentSessions,getAgentSession,renameAgentSession,deleteAgentSession} from "../db";
 import {getSession,removeRuntimeSession,renameRuntimeSession} from "./runtime";
+import {AgentHarness} from "./harness";
 
 export const canvasProjectSessionPrefix=(projectKey:string)=>canvasSessionPrefix("project:"+projectKey);
 export const canvasSessionPrefix=(anchorId:string)=>"cv-"+createHash("sha256").update(anchorId).digest("hex").slice(0,12)+"-";
@@ -27,10 +28,14 @@ export async function canvasAgentHistory(request:Request){
  if(request.method==="GET"){
   if(!id){await listAgentSessions(email,1);const rows=await getPool().query("SELECT id,title,updated_at FROM app_agent_sessions WHERE email=$1 AND id LIKE ANY($2::text[]) ORDER BY updated_at DESC LIMIT 50",[email.toLowerCase(),prefixes.map(prefix=>prefix+"%")]);return NextResponse.json({sessions:rows.rows.map(row=>({id:row.id,title:row.title,updatedAt:row.updated_at,anchorId:anchors.find(art=>row.id.startsWith(canvasSessionPrefix(art.id)))?.id}))});}
   await getSession(email,id)?.persistPending;
-  const saved=await getAgentSession(email,id);if(!saved)return NextResponse.json({error:"会话不存在"},{status:404});
+  const rawSaved=await getAgentSession(email,id);if(!rawSaved)return NextResponse.json({error:"会话不存在"},{status:404});
+  const saved=(getSession(email,id)?.harness || new AgentHarness(email,id)).sanitize(rawSaved);
   const steps=Array.isArray(saved.steps)?saved.steps:[];
   const latest=(steps as any[]).findLast(step=>step.type==="canvas_turn");
   if(latest&&"anchorId" in latest)anchorId=anchors.some(art=>art.id===latest.anchorId)?latest.anchorId:"";
+  // Older sessions have no contextIds and retain the original anchor fallback.
+  const latestIds=Array.isArray((latest as any)?.contextIds)?Array.from(new Set<string>((latest as any).contextIds.filter((value:unknown):value is string=>typeof value==='string'))).slice(0,5):undefined;
+  const referenceIds=latestIds?(await listArtworksByIds(email,latestIds)).map(art=>art.id).sort((a,b)=>latestIds.indexOf(a)-latestIds.indexOf(b)):undefined;
   const messages: {role:string;content:string}[]=Array.isArray(saved.messages)?saved.messages.filter((message:any)=>["user","assistant"].includes(message?.role)&&typeof message?.content==="string"):[];
   const artifactIds:string[]=Array.from(new Set<string>(steps.flatMap((step:any)=>step.type==="artifacts"?(step.artifacts||[]).map((art:any)=>String(art.id)):[])));
   const owned=await listArtworksByIds(email,artifactIds),byId=new Map(owned.map(art=>[art.id,art]));
@@ -48,7 +53,9 @@ export async function canvasAgentHistory(request:Request){
   const pending=(steps as any[])[currentTurn];if(pending&&pending.messageIndex>=turns.length)turns.push({id:id+"-pending",role:"user",content:String(pending.message),artifacts:[]});
   const terminal=steps.slice(Math.max(0,currentTurn)).findLast((step:any)=>step.type==="canvas_terminal") as any;
   const status=running?"running":terminal?.status||(error||interrupted?"failed":"completed");
-  return NextResponse.json({session:{id:saved.id,title:saved.title,anchorId,projectKey,turns,steps:saved.steps,running,status,error:error?.message||(interrupted&&!terminal?"任务因服务中断而停止，请核对已有结果，避免重复生图":undefined)}});
+  const attentionEvent=steps.slice(Math.max(0,currentTurn)).findLast((step:any)=>step.type==="attention") as any;
+  const attention=["waiting","restricted"].includes(attentionEvent?.kind)?attentionEvent.kind:undefined;
+  return NextResponse.json({session:{id:saved.id,title:saved.title,anchorId,referenceIds,projectKey,turns,steps:saved.steps,running,status,attention,error:error?.message||(interrupted&&!terminal?"任务因服务中断而停止，请核对已有结果，避免重复生图":undefined)}});
  }
  if(!id)return NextResponse.json({error:"缺少会话编号"},{status:400});
  if(getSession(email,id)?.running || getSession(email,id)?.canvasExecuting)return NextResponse.json({error:"任务仍在执行，请先停止"},{status:409});

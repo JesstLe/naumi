@@ -19,7 +19,7 @@ async function main(){
     if(req.url==="/internal/config/activate"){digest=body.digest;return res.end(JSON.stringify({id:body.id,digest,phase:"applied"}));}
     if(req.url?.startsWith("/internal/config/publications/")){res.statusCode=404;return res.end("{}");}
     wire.push(body);
-    if(failFirst&&body.model==="wire-image-one"){res.statusCode=503;return res.end(JSON.stringify({error:{message:"fixture unavailable"}}));}
+    if(failFirst&&body.model==="wire-image-one"){res.statusCode=503;return res.end(JSON.stringify({error:{message:"fixture unavailable",billing_status:"not_charged"}}));}
     if(req.url==="/v1/chat/completions"){res.setHeader("content-type","text/event-stream");return res.end('data: '+JSON.stringify({choices:[{delta:{content:'![image](data:image/png;base64,'+png.toString("base64")+')'}}]})+'\n\ndata: [DONE]\n\n');}
     res.end(JSON.stringify({data:[{b64_json:png.toString("base64")}]}));
   });
@@ -64,6 +64,11 @@ async function main(){
     const legacyFrozen=await executor.resolve({binding:"image.generate",snapshot:original,billing,facts:{task:"product",quality:"medium",resolution:"1K",requestedResolution:"2K",needsEdit:false,preserveIdentity:false,needsText:false,nativeResolution:false,references:0}});
     const legacyScope=(await executor.describe(legacyFrozen)).supplierRouting!.targets[0].scope;
     const transport=(await import("../src/lib/model-config/clients")).executionFetch(legacyScope,{trustedOrigins:[f.origin]});
+    const {withImagegenStep}=await import("../src/lib/imagegen/context"),{imagegenRequestSchema}=await import("../src/lib/imagegen/schema");
+    const advanced=imagegenRequestSchema.parse({version:1,operationId:randomUUID(),entry:"canvas",mode:"generate",prompt:"fixture",parameters:{resolution:"4K"}}),intent={background:null,operation:"generate" as const,conflicts:[],requirements:[]};
+    for(const field of ["resolution","image_size"] as const){const direct=(await import("../src/lib/model-config/clients")).executionFetch({...legacyScope,parameterMap:{...legacyScope.parameterMap,resolutionPolicy:{mode:"map",field,values:{"2K":"native-2K"}}}},{trustedOrigins:[f.origin]});
+      for(const multipart of [false,true]){const form=new FormData();form.set("prompt","fixture");form.set("size","stale");form.set("image",new File([png],"ref.png",{type:"image/png"}));const response=await withImagegenStep(advanced,intent,()=>direct(f.origin+`/v1/images/${multipart?"edits":"generations"}`,{method:"POST",headers:multipart?{}:{"content-type":"application/json"},body:multipart?form:JSON.stringify({prompt:"fixture",size:"stale"})}));await response.text();assert.equal(wire.at(-1)[field],"native-2K",`${field} mapping survives advanced ${multipart?"multipart":"JSON"}`);assert.equal(wire.at(-1).size,undefined);}
+    }
     const legacyResponse=await transport(f.origin+"/v1/images/generations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"stale",prompt:"legacy mixed route",size:"1024x1024"})});await legacyResponse.text();assert.equal(wire.at(-1).size,"2048x2048","A legacy channel retains its recorded native mapping alongside custom channels");
     failFirst=true;await executor.run(frozen,()=>client.images.generate({model:"stale",prompt:"fallback",size:"1024x1024"}));assert.equal(wire.at(-1).model,"nano-banana-pro");assert.equal(wire.at(-1).resolution,"2k");assert.equal(wire.at(-1).size,"1:1","Resolution and aspect ratio are distinct fields");
     const restore={action:"resolutions",id:randomUUID(),expectedVersion:mapped.version,rowId:row.id,resolutions:["1K"],parameters:null};assert.equal((await handler(request(restore))).status,200);

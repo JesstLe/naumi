@@ -1,7 +1,7 @@
 "use client";
+import { useManagementEntry } from "./use-management-entry";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
 import {
   ChevronRight,
   Gem,
@@ -9,14 +9,12 @@ import {
   LogOut,
   Moon,
   Settings,
-  ShieldCheck,
   Sun,
+  Users,
 } from "lucide-react";
 import type { SessionUser } from "@/lib/auth-context";
-import { supabaseEnabled } from "@/lib/auth-mode";
 import { displayEmail } from "@/lib/account-identity";
 import { useI18n } from "@/lib/i18n/locale-context";
-import { browserSupabase } from "@/lib/supabase";
 import { cn } from "@/lib/utils";
 
 export const ACCOUNT_THEME_EVENT = "naumi:theme-change";
@@ -36,73 +34,16 @@ export function toggleAccountTheme() {
   return dark;
 }
 
-export function useAccountAdminStatus(user: SessionUser | null) {
-  const [isAdmin, setIsAdmin] = useState(false);
-
-  useEffect(() => {
-    if (!user) {
-      setIsAdmin(false);
-      return;
-    }
-    try {
-      const raw = sessionStorage.getItem("naumi:adminVerifiedV1");
-      if (raw) {
-        const cached = JSON.parse(raw) as { email: string; ts: number };
-        if (cached.email === user.email && Date.now() - cached.ts <= 5 * 60 * 1000) {
-          setIsAdmin(true);
-        }
-      }
-    } catch {
-      /* ignore stale cache */
-    }
-
-    let cancelled = false;
-    void (async () => {
-      try {
-        let token: string | undefined;
-        if (supabaseEnabled) {
-          try {
-            const { data } = await browserSupabase().auth.getSession();
-            token = data.session?.access_token;
-          } catch {
-            /* cookie auth can still be probed */
-          }
-        }
-        const response = await fetch("/api/admin/settings", {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
-        if (cancelled) return;
-        setIsAdmin(response.ok);
-        try {
-          if (response.ok) {
-            sessionStorage.setItem(
-              "naumi:adminVerifiedV1",
-              JSON.stringify({ email: user.email, ts: Date.now() })
-            );
-          } else {
-            sessionStorage.removeItem("naumi:adminVerifiedV1");
-          }
-        } catch {
-          /* ignore cache failures */
-        }
-      } catch {
-        if (!cancelled) setIsAdmin(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [user]);
-
-  return isAdmin;
+/** Legacy consumers use the same canonical discovery as account settings. */
+export function useTeamEntryAccess(user: SessionUser | null) {
+  const { data } = useManagementEntry(user);
+  return !!data?.allowed && data.href === '/team';
 }
 
 export function AccountDockMenu({
   user,
   remaining,
   dark,
-  isAdmin,
   className,
   onClose,
   onToggleTheme,
@@ -112,7 +53,6 @@ export function AccountDockMenu({
   user: SessionUser;
   remaining: number;
   dark: boolean;
-  isAdmin: boolean;
   className?: string;
   onClose: () => void;
   onToggleTheme: () => void;
@@ -122,6 +62,7 @@ export function AccountDockMenu({
   const { t, locale } = useI18n();
   const L = (zh: string, en: string) => (locale === "en" ? en : zh);
   const initial = user.name.trim().charAt(0).toUpperCase() || user.email.charAt(0).toUpperCase() || "U";
+  const { data: entry } = useManagementEntry(user);
 
   return (
     <div
@@ -190,16 +131,16 @@ export function AccountDockMenu({
         <Settings className="h-4 w-4" />
         {t("menu.security")}
       </Link>
-      {isAdmin && (
-        <Link
-          href="/admin"
-          onClick={onClose}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[13px] text-foreground hover:bg-secondary"
-        >
-          <ShieldCheck className="h-4 w-4" />
-          {t("menu.admin")}
-        </Link>
-      )}
+      {entry?.allowed && <Link
+        data-testid="account-management-entry"
+        role="menuitem"
+        href={entry.href}
+        onClick={onClose}
+        className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] text-foreground hover:bg-secondary"
+      >
+        <span className="flex items-center gap-2"><Users className="h-4 w-4" />{entry?.enterprise ? L("企业管理", "Enterprise") : L("团队入口", "Team access")}</span>
+        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+      </Link>}
       <div className="my-1 h-px bg-border" />
       <button
         type="button"

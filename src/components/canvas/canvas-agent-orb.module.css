@@ -5,9 +5,15 @@
 .floating[data-dragging="true"] button { cursor: grabbing; }
 .status { display: flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 9px; margin-top: 5px; border: 1px solid rgb(220 224 230 / .85); border-radius: 12px; background: rgb(255 255 255 / .94); color: #303640; font-size: 10px; line-height: 1; font-weight: 550; white-space: nowrap; box-shadow: 0 2px 8px rgb(25 30 42 / .05); pointer-events: none; }
 .status i { width: 5px; height: 5px; border-radius: 50%; background: #979da8; }
+.status { max-width: 88px; box-sizing: border-box; }
+.status i { flex-shrink: 0; }
+.status > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .status[data-state="thinking"] i, .status[data-state="searching"] i, .status[data-state="working"] i { background: #6763d8; }
 .status[data-state="done"] i { background: #339273; }
 .status[data-state="error"] i { background: #bd5656; }
+.status[data-state="waiting"] i { background: #b68a3e; }
+.status[data-state="restricted"] i { background: #bd5656; }
+.status[data-state="receiving"] i, .status[data-state="connecting"] i, .status[data-state="replying"] i, .status[data-state="focused"] i { background: #6763d8; }
 .floating[data-theme="dark"] .ball { filter: drop-shadow(0 8px 10px rgb(0 0 0 / .3)); }
 .floating[data-theme="dark"] .status { background: rgb(35 39 48 / .95); border-color: rgb(94 102 118 / .65); color: #e5e7ed; box-shadow: 0 2px 8px rgb(0 0 0 / .18); }
 .floating[data-theme="dark"] .status[data-state="thinking"] i, .floating[data-theme="dark"] .status[data-state="searching"] i, .floating[data-theme="dark"] .status[data-state="working"] i { background: #aaa6f3; }

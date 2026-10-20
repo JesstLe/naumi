@@ -65,9 +65,6 @@ services:
       PADDLE_OCR_TIMEOUT_MS: ${PADDLE_OCR_TIMEOUT_MS:-35000}
       PADDLE_OCR_MAX_ATTEMPTS: ${PADDLE_OCR_MAX_ATTEMPTS:-2}
       PADDLE_OCR_MIN_CONFIDENCE: ${PADDLE_OCR_MIN_CONFIDENCE:-0.12}
-      YUTANG_API_BASE: ${YUTANG_API_BASE:-http://host.docker.internal:8766}
-      YUTANG_USER: ${YUTANG_USER:-h13365319844}
-      YUTANG_PASS: ${YUTANG_PASS:-renda2026}
       AGENT_VISION_MODEL: ${AGENT_VISION_MODEL:-qwen3.8-flash}
       # 只影响竞品/爆款参考图反推；image 复用生图通道，不改全局 Agent。
       REFERENCE_VISION_SOURCE: ${REFERENCE_VISION_SOURCE:-agent}
@@ -79,6 +76,7 @@ services:
       SETTINGS_SECRET: ${SETTINGS_SECRET:?请先运行安装器或配置独立随机 SETTINGS_SECRET}
       # Filesystem / R2 / S3-compatible (Garage、MinIO、OSS、COS) storage.
       STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      MEDIA_REMOTE_ACCESS: ${MEDIA_REMOTE_ACCESS:-redirect}
       MEDIA_DIR: /data/media
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_REGION: ${S3_REGION:-us-east-1}
@@ -100,6 +98,9 @@ services:
       INTERNAL_APP_ORIGIN: http://127.0.0.1:3000
       # 外置视频 worker 通过内部鉴权端点驱动恢复，app 内不再启动定时器。
       NAUMI_VIDEO_WORKER: "0"
+      MEDIA_WORKER_ORIGIN: http://media-worker:3001
+      MEDIA_WORKER_SECRET: ${MEDIA_WORKER_SECRET:?请配置独立随机 MEDIA_WORKER_SECRET}
+      MEDIA_JOB_DIR: /scratch
       VIDEO_WORKER_SECRET: ${VIDEO_WORKER_SECRET:?请配置独立随机 VIDEO_WORKER_SECRET}
       VIDEO_API_BASE_URL: ${VIDEO_API_BASE_URL:-}
       VIDEO_API_KEY: ${VIDEO_API_KEY:-}
@@ -108,13 +109,41 @@ services:
       VIDEO_PROVIDERS_JSON: ${VIDEO_PROVIDERS_JSON:-}
       # Optional: Pro license (or enter it in the first-run wizard instead)
     extra_hosts:
-      # 宿主机服务(鱼塘 8766)从容器内访问走 host.docker.internal
+      # 保留其他应用服务所需的宿主机网关别名
       - "host.docker.internal:host-gateway"
     volumes:
       - appdata:/data
+      - mediajobs:/scratch
     depends_on:
       db:
         condition: service_healthy
+
+  media-worker:
+    image: ghcr.io/jesstle/naumi:latest
+    restart: unless-stopped
+    user: "0:0"
+    command: ["node", "scripts/video-media-worker.mjs"]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SYS_CHROOT, SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 160
+    mem_limit: 3g
+    cpus: 2
+    environment:
+      MEDIA_WORKER_SECRET: ${MEDIA_WORKER_SECRET:?}
+      MEDIA_JOB_DIR: /scratch
+    volumes:
+      - mediajobs:/scratch
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - /tmp/naumi-media-sandbox:rw,exec,nosuid,nodev,size=2g,mode=755
+      - /data:size=1m,mode=755
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3001/health',{headers:{authorization:'Bearer '+process.env.MEDIA_WORKER_SECRET}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
 
   video-worker:
     image: ghcr.io/jesstle/naumi:latest
@@ -131,3 +160,4 @@ services:
 volumes:
   pgdata:
   appdata:
+  mediajobs:

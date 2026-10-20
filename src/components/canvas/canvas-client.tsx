@@ -1,4 +1,12 @@
 "use client";
+import { CachedImage } from "@/components/cached-image";
+import { browserImageArchive } from '@/lib/browser-image-archive';
+import { cachedImageBlob, imageCacheSource, ImageCacheDenied, readBrowserImage } from '@/lib/browser-image-cache';
+import { useFeatureAccess, FeatureVisible } from "@/lib/feature-access/client";
+
+
+import { loadAccountSnapshot, invalidateBrowserData } from "@/lib/browser-data-cache";
+import { isHostedImageUrl as hasRenderableImage } from "@/lib/media-url";
 import {useBilling} from "@/lib/billing/client";
 import { browserRandomUUID } from "@/lib/browser-crypto";
 import type {FeatureId} from "@/lib/billing/types";
@@ -8,25 +16,73 @@ import { copyText } from "@/lib/clipboard";
 import { createImageDownloadName } from "@/lib/download";
 import { clipboardImageFiles } from "@/lib/canvas/clipboard-files";
 import { CANVAS_RATIO_OPTIONS, CANVAS_RESOLUTIONS, CANVAS_MAX_COUNT, normalizeCanvasRatio, normalizeCanvasResolution, normalizeCanvasCount, normalizeCanvasQuality, canvasModelParameters, canvasCombinationSupported } from "@/lib/canvas/generation-parameters";
-import { separateCanvasDocks } from "@/lib/canvas/dock-placement";
+import { canvasDockLayout, canvasOverlaySafeArea, type NodeScreen } from "@/lib/canvas/dock-layout";
+import { createProjectRootResolver } from "@/lib/canvas/project-roots";
+import { knownCanvasNodeMeasurement } from "@/lib/canvas/node-measurement";
+import {canvasGenerationReferences,explicitCanvasParent,synchronizeCanvasArtworks,imageAspectDisplaySize} from "@/lib/canvas/input-references";
+import { canvasFocusViewport } from "@/lib/canvas/upload-visibility";
+import { stableArtworkPositions, canvasNodePosition, readPlacementCache, type CanvasPoint } from "@/lib/canvas/stable-placement";
+import { canvasTextEditPatch } from "@/lib/canvas/text-edit-history";
 import { smartLayout } from "@/lib/canvas/smart-layout";
+import { CanvasComposerShell, CanvasComposerFooter, CanvasComposerOptions } from "./composer-shell";
 import { CanvasParameterPopover } from "./parameter-popover";
+import {submitCanvasImagegen} from "@/lib/imagegen/canvas-client";
+import {FrameRatioDialog,useCanvasFrameChoice} from "./frame-ratio-dialog";
+import {canvasReceipts,clearCanvasReceipt,moveCanvasReceipt} from "@/lib/imagegen/canvas-receipts";
+import {pollImagegen} from "@/lib/imagegen/client";
+import {imageOutputWarningText} from "@/lib/imagegen/output-advisory";
+import {VideoGenerationNode} from "./video/generation-node";
+import {VideoSettingsDialog,type VideoNodeDraft} from "./video/settings-dialog";
+import {VideoNodeToolbar} from "./video/node-toolbar";
+import {VideoResultDock} from "./video/result-dock";
+import {useVideoCatalog} from "./video/use-video-catalog";
+import {useVideoNodes} from "./video/use-video-nodes";
+import {useVideoTasks} from "./video/use-video-tasks";
+import {VideoPlayer,mediaDownloadHref,type VideoPlayerAction} from "./video/player";
+import {MediaActionsDialog,type MediaInputChoice} from "./video/media-actions";
+import {useMediaJobs} from "./video/use-media-jobs";
+import {videoHistoryDraft} from "@/lib/video/client-history";
+import {useVideoAssets,VideoAssetImportError} from "./video/use-video-assets";
+import {VideoHistoryPicker} from "./video/history-picker";
+import type {CanvasVideoNode} from "@/lib/canvas/video-node-schema";
+import {catalogCapability,reconcileVideoSettings,videoModeRoles,type VideoCatalogModel,type VideoInputChoice} from "@/lib/video/client-settings";
+import {readVideoReceipt,prepareVideoReceipt,saveVideoReceipt,clearVideoReceipt} from "@/lib/video/canvas-receipts";
+import type {PublicVideoTaskView} from "@/lib/video/service";
+import type {PublicQuote} from "@/lib/billing/client";
+import { CanvasPerformanceProbe, recordCanvasNativeMove } from "./canvas-performance-probe";
+import {CanvasImage} from './canvas-image';
+import { classifyGenerationFailure, generationFailureBlocks, generationFailureMessage, generationFailureTitle, assertGenerationResultsPresent, type GenerationFailure } from '@/lib/canvas/generation-failure';
+import { ImagegenHttpError, ImagegenPreparationCancelled } from '@/lib/imagegen/http';
+import { useImageNodeDraft } from './use-image-node-draft';
+import { imageDraftScope } from '@/lib/canvas/image-node-drafts';
+import { CanvasRenderLayerGuard } from './canvas-render-layer-guard';
+import { CanvasEdgeHoverHint, type CanvasEdgeHoverHandle } from './canvas-edge-hover-hint';
+import { canvasZoomState } from '@/lib/canvas/viewport-state';
+import { shouldVirtualizeCanvas } from '@/lib/canvas/virtualization';
+import { CanvasModelSelect } from "./model-select";
 import { CanvasActionMenu, CanvasActionPanel } from "./canvas-action-menu";
+import { CanvasHelpDialog } from "./canvas-help-dialog";
 import { ContextMenuSurface, ContextMenuItem as Item } from "./context-menu-surface";
+import { selectionRunTargets, runSelectionBatch } from "@/lib/canvas/selection-run";
 import { BatchSelectionToolbar } from "./batch-selection-toolbar";
 import { GenerationPlaceholder } from "./generation-placeholder";
-import { generationPlaceholderSize, placeGenerationPreview, type GenerationStage } from "@/lib/canvas/generation-feedback";
+import { GenerationSubmitAction } from "./generation-submit-action";
+import { generationPlaceholderSize, generationPositionForTask, placeGenerationPreview, type GenerationStage } from "@/lib/canvas/generation-feedback";
+import type { ImageSkill } from "@/lib/image-skills/catalog";
 import { CanvasAssistantPanel } from "./canvas-assistant-panel";
+import { assistantReferences, assistantAttachmentCapacity, MAX_ASSISTANT_IMAGES } from "@/lib/canvas/assistant-references";
 import { useWorkflowPaste } from "./use-workflow-paste";
 import { WorkflowDecorationNode, WorkflowGroupNode } from "./workflow-import-nodes";
 import type { ImportedManifest } from "@/lib/canvas/workflow-clipboard";
 import { CanvasAgentToggle } from "./canvas-agent-toggle";
 import { CanvasAgentOrb } from "./canvas-agent-orb";
-import { AssistantRichText } from "./assistant-richtext";
 import { restoredOrbOutcome, type AgentOrbOutcome, type AgentOrbStep } from "@/lib/canvas/agent-orb";
+import { useOrbCompanion } from "../naumi-orb/use-orb-companion";
+import { classifyAgentFailure } from "@/lib/agent/recovery";
+import { agentOrbState } from "@/lib/canvas/agent-orb";
+import { reduceAgentProgress } from "@/lib/canvas/agent-progress";
+import {receiveAssistantActivity,type AssistantLiveActivity} from "@/lib/canvas/assistant-live-state";
 import { useCanvasAssistantDisclosure } from "@/lib/canvas/assistant-disclosure";
-import { NodePropertiesPanel } from "./node-properties-panel";
-import { ImageCropDialog } from "./image-crop-dialog";
 import { defaultNodeSettings, validNodeSettings, nodeTextStyle, type CanvasNodeSettings, type CanvasCrop } from "@/lib/canvas/node-settings";
 const DEFAULT_CANVAS_SETTINGS = defaultNodeSettings();
 
@@ -44,8 +100,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
-import NextImage from "next/image";
-import { useRouter } from "next/navigation";
+import dynamic from "next/dynamic";
+import NextImage from "@/components/cached-next-image";
+import { useWorkspaceRouter as useRouter } from "@/lib/desktop/navigation";
 import {
   ReactFlow,
   MiniMap,
@@ -119,30 +176,36 @@ import {
   Hand,
   ImagePlus,
   Copy,
+  Box,
+  Ruler,
+  Focus,
+  ArrowUp,
   type LucideIcon,
 } from "lucide-react";
 import { authHeader } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth-context";
+import { useCanvasCredits } from "./use-canvas-credits";
 import { useAuthModal } from "@/lib/auth-modal-context";
 import { useI18n } from "@/lib/i18n/locale-context";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { cdnUrl } from "@/lib/cdn";
+import { cdnUrl, cdnThumb, onImgError } from "@/lib/cdn";
 import { ImageLightbox } from "@/components/image-lightbox";
-import { AnnotateEditorModal } from "@/components/canvas/annotate-editor";
-import {
-  CanvasComfyDialog,
-  type ComfyRunPayload,
-  type ComfyRunResult,
-} from "@/components/canvas/canvas-comfy-dialog";
+import type { ComfyRunPayload, ComfyRunResult } from "@/components/canvas/canvas-comfy-dialog";
 import { BRAND, BRAND_CANVAS_LOGO } from "@/lib/brand";
-import { TemplatesClient } from "@/components/templates/templates-client";
-import { CreditPacks } from "@/components/credits/credit-packs";
-import { PayQrModal } from "@/components/credits/pay-qr-modal";
-import { AccountClient } from "@/components/account/account-client";
-import { SecurityClient } from "@/components/account/security-client";
-import { GenerateClient } from "@/components/generate/generate-client";
-import { CheckoutClient } from "@/components/checkout/checkout-client";
+const panelLoading = () => <div role="status" className="p-4 text-sm text-slate-500">加载中…</div>;
+const AssistantRichText = dynamic(() => import("./assistant-richtext").then(module => module.AssistantRichText), { ssr: false, loading: panelLoading });
+const ImageCropDialog = dynamic(() => import("./image-crop-dialog").then(module => module.ImageCropDialog), { ssr: false, loading: panelLoading });
+const NodePropertiesPanel = dynamic(() => import("./node-properties-panel").then(module => module.NodePropertiesPanel), { ssr: false, loading: panelLoading });
+const AnnotateEditorModal = dynamic(() => import("./annotate-editor").then(module => module.AnnotateEditorModal), { ssr: false, loading: panelLoading });
+const CanvasComfyDialog = dynamic(() => import("./canvas-comfy-dialog").then(module => module.CanvasComfyDialog), { ssr: false, loading: panelLoading });
+const TemplatesClient = dynamic(() => import("@/components/templates/templates-client").then(module => module.TemplatesClient), { ssr: false, loading: panelLoading });
+const CreditPacks = dynamic(() => import("@/components/credits/credit-packs").then(module => module.CreditPacks), { ssr: false, loading: panelLoading });
+const PayQrModal = dynamic(() => import("@/components/credits/pay-qr-modal").then(module => module.PayQrModal), { ssr: false, loading: panelLoading });
+const AccountClient = dynamic(() => import("@/components/account/account-client").then(module => module.AccountClient), { ssr: false, loading: panelLoading });
+const SecurityClient = dynamic(() => import("@/components/account/security-client").then(module => module.SecurityClient), { ssr: false, loading: panelLoading });
+const GenerateClient = dynamic(() => import("@/components/generate/generate-client").then(module => module.GenerateClient), { ssr: false, loading: panelLoading });
+const CheckoutClient = dynamic(() => import("@/components/checkout/checkout-client").then(module => module.CheckoutClient), { ssr: false, loading: panelLoading });
 import { usePaymentConfig } from "@/lib/payment-context";
 import { useRecharge } from "@/lib/recharge-modal-context";
 import {
@@ -150,7 +213,6 @@ import {
   AccountDockMenu,
   currentThemeIsDark,
   toggleAccountTheme,
-  useAccountAdminStatus,
 } from "@/components/account/account-dock-menu";
 import { cn, formatDate } from "@/lib/utils";
 import { bytesLabel, prepareImageUploads, uploadFormData } from "@/lib/client-image-upload";
@@ -189,8 +251,8 @@ const IMAGE_NODE_MAX_H = 2400;
 const PORT_Y = NODE_LABEL_H + 100; // 默认空白节点连接点垂直居中
 const X_GAP = 90; // 层间横向间距
 const Y_GAP = 48; // 同层兄弟纵向间距
-const MAX_TOTAL_IMAGES = 6; // 节点图 + 追加参考图 合计上限
-const MAX_UPLOAD = 12 * 1024 * 1024;
+const MAX_TOTAL_IMAGES = 16; // 节点图 + 追加参考图 合计上限
+const MAX_UPLOAD = 64 * 1024 * 1024;
 const MAX_GENERATION_COUNT = CANVAS_MAX_COUNT;
 type CanvasPrimaryTool = "move" | "marquee" | "hand";
 // 扩图可选目标比例(ratioTilesC 同款,去掉 auto 与极端档 2:1/1:2)
@@ -237,6 +299,8 @@ const CANVAS_MAX_ZOOM = Number.MAX_SAFE_INTEGER;
 type DesktopPlatform = "mac" | "windows" | "other";
 
 const CANVAS_NODE_CLIPBOARD_TYPE = "application/x-naumi-canvas-node";
+// Persistent controls block their own events; only modal layers block the canvas.
+const CANVAS_MODAL_SELECTOR = '.fixed.inset-0, [data-canvas-hotkeys-blocked="true"][aria-modal="true"]';
 
 function isEditableClipboardTarget(target: EventTarget | null): boolean {
   const element = target instanceof Element ? target : null;
@@ -322,6 +386,8 @@ const DETAIL_MODULE_ORDER = [
 ] as const;
 
 type CanvasGenerationTask = {
+  failure?: GenerationFailure;
+  onCheck?: () => Promise<void>;
   stage?: GenerationStage;
   startedAt?: number;
   previewSize?: { width: number; height: number };
@@ -343,14 +409,12 @@ function fmt(s: string, vars: Record<string, string | number>): string {
   );
 }
 
-function hasRenderableImage(image: string): boolean {
-  return /^https?:\/\//.test(image) || image.startsWith("/media/");
-}
 
 type Project = {
   key: string;
   members: Artwork[];
   textNodes: CanvasTextNode[];
+  videoNodes?: CanvasVideoNode[];
   isSuite: boolean;
   cover: string;
   count: number;
@@ -389,22 +453,6 @@ type CanvasTextNode = {
   productIds?: string[];
 };
 
-type CanvasVideoCapability = {
-  providerId: string;
-  modelId: string;
-  label: string;
-  modes: string[];
-  durations: number[];
-  aspectRatios: string[];
-  resolutions: string[];
-  maxReferenceImages: number;
-  maxReferenceVideos?: number;
-  maxReferenceAudios?: number;
-  supportsFirstFrame?: boolean;
-  supportsLastFrame?: boolean;
-  isDefault?: boolean;
-  note?: string;
-};
 
 type OcrBox = { x: number; y: number; width: number; height: number };
 type OcrSegment = {
@@ -479,10 +527,7 @@ function artworkImageSize(art: Pick<Artwork, "width" | "height">) {
     withCanvas.canvasHeight &&
     withCanvas.canvasHeight > 0
   ) {
-    return {
-      width: Math.round(withCanvas.canvasWidth),
-      height: Math.round(withCanvas.canvasHeight),
-    };
+    return imageAspectDisplaySize(Math.round(withCanvas.canvasWidth), Math.round(withCanvas.canvasHeight), art.width, art.height);
   }
   return adaptiveCanvasImageSize(art.width, art.height);
 }
@@ -535,10 +580,11 @@ function RatioIcon({ w, h }: { w: number; h: number }) {
     else bw = Math.max(7, Math.round((M * w) / h));
   }
   return (
-    <span
-      className="block rounded-[3px] border-[1.5px] border-current"
-      style={{ width: bw, height: bh }}
-    />
+    <svg width="18" height="18" viewBox="0 0 18 18" fill="none"
+      className="shrink-0" aria-hidden="true" focusable="false">
+      <rect x={(18 - bw) / 2} y={(18 - bh) / 2} width={bw} height={bh}
+        rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
   );
 }
 
@@ -710,8 +756,8 @@ function ImageCountControl({
 function isSuiteBatch(id?: string | null): boolean {
   return !!id && id.startsWith("suite-");
 }
-function projectKey(a: Artwork, byId: Map<string, Artwork>): string {
-  const r = rootOf(a, byId);
+function projectKey(a: Artwork, byId: Map<string, Artwork>, resolveRoot = (art: Artwork) => rootOf(art, byId)): string {
+  const r = resolveRoot(a);
   if (isSuiteBatch(r.batchId)) return `batch:${r.batchId}`;
   // 稳定分组:优先用 group_id(删中间节点也不变,下游节点不会跑去别的项目);
   // 没有 group_id 的老数据回退到"血缘树根 id"。
@@ -729,7 +775,7 @@ type TextNodeCtx = {
   onRemove: (id: string) => void;
   onCopy: (text: string) => void;
   onContentChange: (id: string, content: string) => void;
-  onContentCommit: (id: string, content: string) => void;
+  onContentCommit: (id: string, content: string, initialContent?: string) => void;
   onResize: (id: string, bounds: { x: number; y: number; width: number; height: number }) => void;
   onToggleExpand: (id: string) => void;
 };
@@ -737,6 +783,7 @@ const TextNodeContext = createContext<TextNodeCtx | null>(null);
 
 function TextCanvasNode({ data, selected }: NodeProps) {
   const ctx = useContext(TextNodeContext);
+  const editInitialContent = useRef<string | undefined>(undefined);
   const d = data as {
     __id: string;
     title: string;
@@ -829,7 +876,11 @@ function TextCanvasNode({ data, selected }: NodeProps) {
             style={nodeTextStyle(d.settings || DEFAULT_CANVAS_SETTINGS)}
             value={d.content}
             onChange={(event) => ctx?.onContentChange(d.__id, event.target.value)}
-            onBlur={(event) => ctx?.onContentCommit(d.__id, event.currentTarget.value)}
+            onFocus={() => { editInitialContent.current = d.content; }}
+            onBlur={(event) => {
+              ctx?.onContentCommit(d.__id, event.currentTarget.value, editInitialContent.current);
+              editInitialContent.current = undefined;
+            }}
             onPointerDown={(event) => event.stopPropagation()}
             className={cn(!d.settings?.text.color && "canvas-ui-text", "nodrag nowheel h-full min-h-[96px] w-full resize-none overflow-auto border-0 bg-transparent p-0 text-[12px] leading-[1.65] outline-none")}
           />
@@ -921,6 +972,8 @@ function PendNode({ data, selected }: NodeProps) {
     fileName?: string;
     fileInfo?: string;
     generating?: boolean;
+    generationFailure?: GenerationFailure;
+    onGenerationCheck?: () => Promise<void>;
     generationStage?: GenerationStage;
     generationStartedAt?: number;
     generationSize?: { width: number; height: number };
@@ -936,7 +989,7 @@ function PendNode({ data, selected }: NodeProps) {
   };
   const sel = selected || d.selected;
   return (
-    <div style={d.generating ? { width: d.generationSize?.width ?? 384 } : undefined} className={cn("group relative w-[320px]", d.lightCanvas ? "canvas-ui-light" : "canvas-ui-dark")}>
+    <div style={d.generating || d.generationFailure ? { width: d.generationSize?.width ?? 384 } : undefined} className={cn("group relative w-[320px]", d.lightCanvas ? "canvas-ui-light" : "canvas-ui-dark")}>
       {/* 标签(图片上方,对齐原型 .lb2) */}
       <div className="canvas-ui-text mb-1.5 flex h-[30px] items-center gap-1.5 truncate pl-0.5 text-[clamp(14px,0.85vw,18px)] font-semibold">
         <ImageIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -944,7 +997,7 @@ function PendNode({ data, selected }: NodeProps) {
       </div>
       {/* 占位卡(原型 .nb2 + .ph2:单层卡片,选中=teal) */}
       <div
-        style={d.generating ? { height: d.generationSize?.height ?? 384 } : undefined}
+        style={d.generating || d.generationFailure ? { height: d.generationSize?.height ?? 384 } : undefined}
         className={cn(
           "canvas-ui-node-card relative flex h-[200px] flex-col items-center justify-center rounded-[12px] border px-5 text-center transition-all",
           sel
@@ -952,7 +1005,9 @@ function PendNode({ data, selected }: NodeProps) {
             : "border-dashed"
         )}
       >
-        {d.needsAttention ? (
+        {d.generationFailure ? (
+          <GenerationPlaceholder failure={d.generationFailure} onCheck={d.onGenerationCheck} />
+        ) : d.needsAttention ? (
           <div className="flex w-full flex-col items-center gap-2.5">
             <AlertTriangle className="h-6 w-6 text-[#b7791f]" />
             <div className="canvas-ui-text text-[13px] font-semibold">
@@ -1083,119 +1138,8 @@ function CometEdge({
  * 时长显示。未选中自动暂停；选中后可聚焦视频表面并用空格播放。
  * 所有媒体控件都隔离 React Flow 的拖动、滚轮和平移快捷键。
  */
-function VideoNodeSurface({ url, selected, kind, onExtract }: { url: string; selected: boolean; kind: "video" | "audio"; onExtract?: (kind: "frame" | "audio", timestamp: number) => void }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [durationMs, setDurationMs] = useState(0);
-  const [currentTime, setCurrentTime] = useState(0);
-
-  useEffect(() => {
-    if (!selected) {
-      videoRef.current?.pause();
-      audioRef.current?.pause();
-    }
-  }, [selected]);
-
-  const togglePlayback = () => {
-    const video = kind === "audio" ? audioRef.current : videoRef.current;
-    if (!video) return;
-    if (video.paused) void video.play();
-    else video.pause();
-  };
-  const controlStyle = { background: "rgba(15,23,42,0.72)", color: "#e2e6ed" };
-
-  return (
-    <div
-      className={cn(
-        "relative h-full w-full overflow-hidden rounded-[10px]",
-        kind === "audio" ? "bg-slate-100 p-3" : "bg-black"
-      )}
-      onKeyDown={(event) => event.stopPropagation()}
-    >
-      {kind === "audio" ? <audio
-        ref={audioRef}
-        src={url}
-        controls
-        className="nodrag nowheel nokey mt-8 w-full"
-        onLoadedMetadata={(event) => setDurationMs(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration * 1000 : 0)}
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
-      /> : <video
-        ref={videoRef}
-        src={url}
-        tabIndex={selected ? 0 : -1}
-        aria-label="视频播放器，空格播放或暂停"
-        playsInline
-        loop
-        className="nodrag nowheel nokey block h-full w-full object-contain outline-none"
-        onLoadedMetadata={(event) =>
-          setDurationMs(
-            Number.isFinite(event.currentTarget.duration)
-              ? event.currentTarget.duration * 1000
-              : 0
-          )
-        }
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onKeyDown={(event) => {
-          if (selected && event.code === "Space") {
-            event.preventDefault();
-            event.stopPropagation();
-            togglePlayback();
-          }
-        }}
-      />}
-      {durationMs > 0 && (
-        <span
-          className="pointer-events-none absolute left-2 top-2 z-10 flex h-6 items-center rounded-md px-1.5 text-[10px] font-medium opacity-80 backdrop-blur"
-          style={controlStyle}
-        >
-          {new Date(durationMs).toISOString().slice(14, 19)}
-        </span>
-      )}
-      {kind === "video" && selected && onExtract && <div data-testid="canvas-video-extract-controls" className="nodrag nowheel nokey absolute right-1.5 top-1.5 z-10 flex gap-1">
-        <button type="button" title="抽取首帧" className="rounded-md bg-white/90 px-1.5 py-1 text-[10px] font-semibold text-slate-700" onClick={(event) => { event.stopPropagation(); onExtract("frame", 0); }}>首帧</button>
-        <button type="button" title="抽取当前帧" className="rounded-md bg-white/90 px-1.5 py-1 text-[10px] font-semibold text-slate-700" onClick={(event) => { event.stopPropagation(); onExtract("frame", videoRef.current?.currentTime || 0); }}>当前帧</button>
-        <button type="button" title="抽取尾帧" className="rounded-md bg-white/90 px-1.5 py-1 text-[10px] font-semibold text-slate-700" onClick={(event) => { event.stopPropagation(); onExtract("frame", Math.max(0, (videoRef.current?.duration || 0) - 0.01)); }}>尾帧</button>
-        <button type="button" title="拆分音轨" className="rounded-md bg-white/90 px-1.5 py-1 text-[10px] font-semibold text-slate-700" onClick={(event) => { event.stopPropagation(); onExtract("audio", 0); }}>音轨</button>
-      </div>}
-      {kind === "video" && selected && durationMs > 0 && <div data-testid="canvas-video-timeline" className="nodrag nowheel nokey absolute bottom-1.5 left-1/2 z-10 flex w-[calc(100%-76px)] -translate-x-1/2 items-center gap-1.5 rounded-md bg-black/70 px-2 py-1">
-        <span className="text-[9px] tabular-nums text-white/80">{new Date(currentTime * 1000).toISOString().slice(14, 19)}</span>
-        <input aria-label="视频时间轴" type="range" min={0} max={Math.max(0.01, durationMs / 1000)} step={0.01} value={Math.min(currentTime, durationMs / 1000)} onChange={(event) => { const time = Number(event.target.value); setCurrentTime(time); if (videoRef.current) videoRef.current.currentTime = time; }} className="h-1.5 min-w-0 flex-1 accent-teal-400" />
-        <span className="text-[9px] tabular-nums text-white/80">{new Date(durationMs).toISOString().slice(14, 19)}</span>
-      </div>}
-      <button
-        data-testid="canvas-media-playback"
-        type="button"
-        title={isPlaying ? "暂停" : "播放"}
-        aria-label={isPlaying ? "暂停" : "播放"}
-        className="nodrag nowheel nokey absolute bottom-1.5 left-1.5 z-10 grid h-6 w-6 place-items-center rounded-md opacity-75 backdrop-blur transition-opacity hover:opacity-100"
-        style={controlStyle}
-        onClick={(event) => {
-          event.stopPropagation();
-          togglePlayback();
-        }}
-      >
-        {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-      </button>
-      <button
-        data-testid="canvas-media-preview"
-        type="button"
-        title="放大预览"
-        aria-label="放大预览"
-        className="nodrag nowheel nokey absolute bottom-1.5 right-1.5 z-10 grid h-6 w-6 place-items-center rounded-md opacity-75 backdrop-blur transition-opacity hover:opacity-100"
-        style={controlStyle}
-        onClick={(event) => {
-          event.stopPropagation();
-          window.open(url, "_blank");
-        }}
-      >
-        <Maximize2 className="h-3 w-3" />
-      </button>
-    </div>
-  );
+function VideoNodeSurface({url,selected,kind,onExtract}:{url:string;selected:boolean;kind:"video"|"audio";onExtract?:(action:VideoPlayerAction)=>void}) {
+  return <VideoPlayer url={url} selected={selected} kind={kind} compact onProcess={onExtract}/>;
 }
 
 function ArtNode({ data, selected, id: nodeId }: NodeProps) {
@@ -1210,6 +1154,8 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
     prompt?: string;
     date?: string;
     pending?: boolean;
+    generationFailure?: GenerationFailure;
+    onGenerationCheck?: () => Promise<void>;
     generationStage?: GenerationStage;
     generationStartedAt?: number;
     generationCount?: number;
@@ -1223,6 +1169,7 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
     intrinsicWidth?: number | null;
     processingKind?: Artwork["processingKind"];
     intrinsicHeight?: number | null;
+    inspectOriginal?: boolean;
     lightCanvas?: boolean;
     onDimensions?: (id: string, width: number, height: number) => void;
     workflowPresentation?: { rotation: number; flipX: boolean; opacity: number };
@@ -1234,20 +1181,32 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
     ) => void;
     onCanvasRatioRepair?: (id: string, width: number, height: number) => void;
     onRenameRequest?: (id: string, label: string) => void;
-    onVideoExtract?: (id: string, kind: "frame" | "audio", timestamp: number) => void;
+    onVideoExtract?: (id: string, action: VideoPlayerAction) => void;
+    onCutout?: (id: string) => void;
+    cutoutBusy?: boolean;
+    cutoutBlocked?: boolean;
     settings?: CanvasNodeSettings;
     readOnly?: boolean;
   };
+  const { can: canNodeFeature } = useFeatureAccess();
   const imageWidth = d.width && d.width > 0 ? Math.round(d.width) : undefined;
   const imageHeight = d.height && d.height > 0 ? Math.round(d.height) : undefined;
   // 节点边界=图片区域(标题绝对定位悬在图上方,不占边界),端口对齐图片竖直中点
   const portY = (imageHeight ?? 110) / 2;
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [forceOriginal, setForceOriginal] = useState(false);
+  const preview = !forceOriginal && !!d.intrinsicWidth && !!d.intrinsicHeight;
+  const previousImage = useRef(d.image);
+  useEffect(() => {
+    if (previousImage.current === d.image) return;
+    previousImage.current = d.image;
+    setForceOriginal(false); setNaturalSize(null); aspectFixedRef.current = false;
+  }, [d.image]);
   const title = d.pending
     ? d.label
     : `${d.version ? `v${d.version}` : ""}${d.date ? ` · ${formatDate(d.date)}` : ""}${d.prompt ? `\n${d.prompt}` : ""}`;
-  // 白边自愈必须以浏览器实际解码出的 naturalWidth/naturalHeight 为准，不能信任
-  // 可能过期的数据库尺寸。这里只静默修复显示高度，不写坐标、不污染用户撤销栈。
+  // 缺尺寸/预览宽高比与元数据不符时回源解码；缩略图像素绝不回写为原图尺寸。
+  // 这里只静默修复显示高度，不写坐标、不污染用户撤销栈。
   const aspectFixedRef = useRef(false);
   useEffect(() => {
     if (aspectFixedRef.current || nodeId.startsWith("art-import-") || d.pending || d.videoUrl || !naturalSize) return;
@@ -1335,14 +1294,21 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
         )}
       >
         {d.pending ? (
-          <GenerationPlaceholder stage={d.generationStage} startedAt={d.generationStartedAt} count={d.generationCount} completed={d.generationCompleted} />
+          <GenerationPlaceholder stage={d.generationStage} startedAt={d.generationStartedAt} count={d.generationCount} completed={d.generationCompleted} failure={d.generationFailure} onCheck={d.onGenerationCheck} />
+        ) : d.videoUrl && d.category==="media" ? (
+          <div className="flex h-full items-center justify-center p-3"><a className="nodrag nowheel nokey rounded-lg bg-current/5 px-3 py-2 text-xs" href={mediaDownloadHref(d.videoUrl,d.label)} download>下载 {d.label}</a></div>
         ) : d.videoUrl ? (
-          <VideoNodeSurface url={d.videoUrl} selected={selected} kind={d.category === "audio" ? "audio" : "video"} onExtract={(kind, timestamp) => d.onVideoExtract?.(d.id, kind, timestamp)} />
+          <VideoNodeSurface url={d.videoUrl} selected={selected} kind={d.category === "audio" ? "audio" : "video"} onExtract={action => d.onVideoExtract?.(d.id, action)} />
         ) : (
           <>
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={cdnUrl(d.image as string)}
+            <CanvasImage
+              key={d.image as string}
+              source={d.image as string}
+              forceOriginal={forceOriginal || !!d.inspectOriginal}
+              hasDimensions={!!d.intrinsicWidth && !!d.intrinsicHeight}
+              decoding="async"
+              onError={event => { if(event.currentTarget.dataset.mediaVariant!=='original')setForceOriginal(true);else onImgError(event,d.image as string); }}
               alt={d.label}
               draggable={false}
               width={imageWidth}
@@ -1350,15 +1316,20 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
               onLoad={(event) => {
                 const image = event.currentTarget;
                 if (!(image.naturalWidth > 0) || !(image.naturalHeight > 0)) return;
+                const optimized = preview && image.dataset.mediaVariant !== 'original';
+                if (optimized && Math.abs(image.naturalWidth / image.naturalHeight - d.intrinsicWidth! / d.intrinsicHeight!) > 0.02) {
+                  setForceOriginal(true); return;
+                }
+                const width = optimized ? d.intrinsicWidth! : image.naturalWidth;
+                const height = optimized ? d.intrinsicHeight! : image.naturalHeight;
                 setNaturalSize((current) =>
-                  current?.width === image.naturalWidth && current.height === image.naturalHeight
+                  current?.width === width && current.height === height
                     ? current
-                    : { width: image.naturalWidth, height: image.naturalHeight }
+                    : { width, height }
                 );
                 if (
-                  d.intrinsicWidth !== image.naturalWidth ||
-                  d.intrinsicHeight !== image.naturalHeight
-                ) d.onDimensions?.(d.id, image.naturalWidth, image.naturalHeight);
+                  d.intrinsicWidth !== width || d.intrinsicHeight !== height
+                ) d.onDimensions?.(d.id, width, height);
               }}
               className="block h-full w-full object-contain"
               style={d.workflowPresentation ? { transform: `rotate(${d.workflowPresentation.rotation}deg) scaleX(${d.workflowPresentation.flipX ? -1 : 1})`, opacity: d.workflowPresentation.opacity } : undefined}
@@ -1369,6 +1340,11 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
               {!d.readOnly && <button type="button" className="nodrag nopan rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
                 disabled={d.settings?.locked} onClick={event=>{event.stopPropagation();d.onFill?.();}}>补充图片</button>}
             </div>}
+            {selected && canNodeFeature("cutout") && !d.readOnly && !d.missingAsset && d.onCutout && <button type="button" data-testid="canvas-image-quick-cutout"
+              aria-label="去背景，保留主体" title="去背景，保留主体" disabled={d.cutoutBusy || d.cutoutBlocked || d.settings?.locked}
+              className="nodrag nopan absolute right-2 top-2 z-20 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white/95 px-2 py-1.5 text-[11px] font-medium text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50"
+              onPointerDown={event=>event.stopPropagation()} onClick={event=>{event.stopPropagation();d.onCutout?.(d.id);}}>
+              {d.cutoutBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin"/> : <Scissors className="h-3.5 w-3.5"/>}去背景</button>}
             {selected && d.rootLabel && (
               <span className="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
                 {d.rootLabel}
@@ -1384,12 +1360,14 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
         id="in"
         type="target"
         position={Position.Left}
+        title="连接参考图输入" aria-label="连接参考图输入"
+        isConnectable={!d.readOnly && !d.settings?.locked}
         style={{ top: portY }}
         className={cn(
           "canvas-ui-port art-port !flex !h-12 !w-12 !-left-6 !-translate-y-1/2 !items-center !justify-center !rounded-full !border-2 !text-[26px] !font-medium !leading-none shadow-lg transition-all",
           selected
             ? "!opacity-100"
-            : "!pointer-events-none !opacity-0 group-hover:!pointer-events-auto group-hover:!opacity-100"
+            : "!opacity-0 group-hover:!opacity-100"
         )}
       >
         <span className="pointer-events-none leading-none">+</span>
@@ -1399,6 +1377,8 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
           id="out"
           type="source"
           position={Position.Right}
+          title="拖动连接到其他图片" aria-label="拖动连接到其他图片"
+          isConnectable={!d.readOnly && !d.settings?.locked}
           style={{ top: portY }}
           className={cn(
             "canvas-ui-port art-port !flex !h-12 !w-12 !-right-6 !-translate-y-1/2 !items-center !justify-center !rounded-full !border-2 !text-[26px] !font-medium !leading-none shadow-lg transition-all",
@@ -1422,14 +1402,13 @@ function lineageChain(
   const chain = new Set<string>();
   if (!selectedId) return chain;
   const byId = new Map(members.map((m) => [m.id, m]));
-  // 某节点的全部父(primary + 多输入);canvas-add 独立节点无血缘父
+  // 项目归属不是输入；显式连线仍参与血缘和助手上下文。
   const parentsOf = (m: Artwork): string[] => {
-    if (m.source === "canvas-add") return [];
-    const ps: string[] = [];
-    if (m.parentId && byId.has(m.parentId)) ps.push(m.parentId);
+    const ps = new Set<string>();
+    if (m.parentId && byId.has(m.parentId) && explicitCanvasParent(m, m.parentId)) ps.add(m.parentId);
     for (const pid of m.parentIds ?? [])
-      if (pid && byId.has(pid) && pid !== m.parentId) ps.push(pid);
-    return ps;
+      if (pid && byId.has(pid)) ps.add(pid);
+    return [...ps];
   };
   const childrenOf = new Map<string, string[]>();
   for (const m of members) {
@@ -1472,12 +1451,11 @@ function assistantContext(members: Artwork[], anchorId: string): Artwork[] {
   const anchor = byId.get(anchorId);
   if (!anchor) return [];
   const parentsOf = (m: Artwork): string[] => {
-    if (m.source === "canvas-add") return [];
-    const ps: string[] = [];
-    if (m.parentId && byId.has(m.parentId)) ps.push(m.parentId);
+    const ps = new Set<string>();
+    if (m.parentId && byId.has(m.parentId) && explicitCanvasParent(m, m.parentId)) ps.add(m.parentId);
     for (const pid of m.parentIds ?? [])
-      if (pid && byId.has(pid) && pid !== m.parentId) ps.push(pid);
-    return ps;
+      if (pid && byId.has(pid)) ps.add(pid);
+    return [...ps];
   };
   const out: Artwork[] = [anchor];
   const seen = new Set([anchorId]);
@@ -1499,7 +1477,7 @@ function assistantContext(members: Artwork[], anchorId: string): Artwork[] {
   return out.slice(0, 5);
 }
 
-// 把一组作品(可能是森林:多个根)排成整齐的血缘树布局
+// 构造展示节点与血缘连线；渲染不重新整理已有坐标。
 function layoutGraph(
   arts: Artwork[],
   rootLabel: string,
@@ -1510,73 +1488,17 @@ function layoutGraph(
   ) => void,
   onCanvasRatioRepair: (id: string, width: number, height: number) => void,
   onRenameRequest: (id: string, label: string) => void,
-  onVideoExtract: (id: string, kind: "frame" | "audio", timestamp: number) => void
+  onVideoExtract: (id: string, action: VideoPlayerAction) => void,
+  generatedPositions = new Map<string, CanvasPoint>()
 ): { nodes: Node[]; edges: Edge[] } {
   const byId = new Map(arts.map((a) => [a.id, a]));
   const sorted = [...arts].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
-  const children = new Map<string, string[]>();
-  const roots: string[] = [];
-  for (const a of sorted) {
-    // 手动加的节点(canvas-add:上传/副本/从历史)是独立节点:不连父、自成一格
-    const p =
-      a.parentId && byId.has(a.parentId) && a.source !== "canvas-add"
-        ? a.parentId
-        : null;
-    if (p) {
-      const arr = children.get(p) ?? [];
-      arr.push(a.id);
-      children.set(p, arr);
-    } else {
-      roots.push(a.id);
-    }
-  }
-  // 按图片真实像素尺寸布局，确保 900×900 图片在画布坐标中就是 900×900，
-  // 同时为每一层预留该层最宽节点，避免大图与下游节点重叠。
-  const pos: Record<string, { x: number; y: number }> = {};
-  const depthById = new Map<string, number>();
-  const assignDepth = (id: string, depth: number) => {
-    if ((depthById.get(id) ?? -1) >= depth) return;
-    depthById.set(id, depth);
-    for (const child of children.get(id) ?? []) assignDepth(child, depth + 1);
-  };
-  roots.forEach((root) => assignDepth(root, 0));
-  const widthByDepth = new Map<number, number>();
-  for (const art of sorted) {
-    const depth = depthById.get(art.id) ?? 0;
-    widthByDepth.set(depth, Math.max(widthByDepth.get(depth) ?? 0, artworkNodeSize(art).width));
-  }
-  const xByDepth = new Map<number, number>();
-  let xCursor = 0;
-  const maxDepth = Math.max(0, ...Array.from(depthById.values()));
-  for (let depth = 0; depth <= maxDepth; depth++) {
-    xByDepth.set(depth, xCursor);
-    xCursor += (widthByDepth.get(depth) ?? NODE_W) + X_GAP;
-  }
-  let leafY = 0;
-  const place = (id: string, depth: number) => {
-    const kids = children.get(id) ?? [];
-    const size = artworkNodeSize(byId.get(id) as Artwork);
-    if (kids.length === 0) {
-      pos[id] = { x: xByDepth.get(depth) ?? 0, y: leafY };
-      leafY += size.height + Y_GAP;
-    } else {
-      kids.forEach((k) => place(k, depth + 1));
-      const centers = kids.map((k) => pos[k].y + artworkNodeSize(byId.get(k) as Artwork).height / 2);
-      pos[id] = {
-        x: xByDepth.get(depth) ?? 0,
-        y: (Math.min(...centers) + Math.max(...centers)) / 2 - size.height / 2,
-      };
-    }
-  };
-  roots.forEach((r) => place(r, 0));
+  // Rendering allocates only missing positions; only tidyLayout performs a global layout.
+  const positions = stableArtworkPositions(sorted.map(art => ({ ...art, ...artworkNodeSize(art) })), generatedPositions);
   const nodes: Node[] = sorted.map((a, idx) => {
     const isRoot = !(a.parentId && byId.has(a.parentId));
     const canvasSize = artworkImageSize(a);
-    // 手动拖过的节点用记住的坐标,否则用自动布局
-    const position =
-      a.canvasX != null && a.canvasY != null
-        ? { x: a.canvasX, y: a.canvasY }
-        : pos[a.id] ?? { x: 0, y: 0 };
+    const position = positions.get(a.id) ?? { x: 0, y: 0 };
     return {
       id: a.id,
       type: "art",
@@ -1615,7 +1537,7 @@ function layoutGraph(
   const edges: Edge[] = [];
   for (const a of sorted) {
     // primary 血缘边(canvas-add 独立节点不画)
-    if (a.parentId && byId.has(a.parentId) && a.source !== "canvas-add") {
+    if (a.parentId && byId.has(a.parentId) && explicitCanvasParent(a, a.parentId)) {
       edges.push({
         id: `e-${a.parentId}-${a.id}`,
         source: a.parentId as string,
@@ -1642,14 +1564,20 @@ function layoutGraph(
   return { nodes, edges };
 }
 
-export function CanvasClient() {
+export function CanvasClient({ initialProject, desktopAppearance = false }: { initialProject?: string; desktopAppearance?: boolean } = {}) {
+  const { can: canFeature } = useFeatureAccess();
   const billing=useBilling();
-  async function privateFetch(input:RequestInfo|URL,init:RequestInit={}){
+  async function privateFetch(input:RequestInfo|URL,init:RequestInit & { isCurrent?: () => boolean }={}){
     const path=String(input).split('?')[0];
     const features:Record<string,FeatureId>={"/api/generate-image":"canvas.image","/api/aplus":"image.aplus","/api/suite":"image.suite","/api/cutout":"tool.cutout","/api/canvas/image-tasks":"canvas.image","/api/canvas/expand":"canvas.expand","/api/canvas/text-edit":"canvas.text-edit","/api/canvas/annotate":"canvas.annotate","/api/canvas/text-generate":"canvas.text-generate","/api/canvas/assistant":"canvas.assistant","/api/canvas/ocr":"canvas.ocr","/api/video/generate":"video.generate"};
     if(init.method!=="POST"||!features[path])return privateFetchRaw(input,init);
     const form=init.body instanceof FormData?init.body:null;
     const body=form?Object.fromEntries(Array.from(form.entries()).filter((entry)=>typeof entry[1]==="string")):typeof init.body==="string"?JSON.parse(init.body):{};
+    if(path==="/api/generate-image"&&form&&user&&body.ratiogen!=="1"&&(!body.userPrompt||String(body.userPrompt).trim()===String(body.prompt).trim())){
+      const account=canvasAccountRef.current,project=activeProjectRef.current?.key||null,epoch=canvasContextEpochRef.current;
+      return submitCanvasImagegen(form,active?.members[0]?.id,message=>flashTip(message),{owner:user.email,project:active?.key||"workspace",chooseFrame:frameChoice.chooseFrame,
+        isCurrent:()=>account===canvasAccountRef.current&&project===(activeProjectRef.current?.key||null)&&epoch===canvasContextEpochRef.current&&(init.isCurrent?.()??true)});
+    }
     if (path === "/api/generate-image") {
       body.ratio = normalizeCanvasRatio(body.ratio);
       body.resolution = normalizeCanvasResolution(body.resolution);
@@ -1677,7 +1605,6 @@ export function CanvasClient() {
   const { t, locale } = useI18n();
   const router = useRouter();
   const { commerceVisible } = usePaymentConfig();
-  const accountIsAdmin = useAccountAdminStatus(user);
   const [works, setWorks] = useState<Artwork[] | null>(null);
   // works 的同步镜像:供 useCallback(如缩放撤销记录)读取最新值而不重挂回调
   const worksRef = useRef<Artwork[] | null>(null);
@@ -1685,10 +1612,12 @@ export function CanvasClient() {
     worksRef.current = works;
   }, [works]);
   const dimensionSyncRef = useRef(new Set<string>());
+  const artworkPlacementRef = useRef({ scope: "", positions: new Map<string, CanvasPoint>() });
   const [names, setNames] = useState<Record<string, string>>({});
   // 管理员看指定用户:?email=<用户> → 只读查看该用户画布;?node=<作品id> → 预选中那张
   const [targetEmail, setTargetEmail] = useState<string | null>(null);
   const [readOnly, setReadOnly] = useState(false);
+  const canvasAccountRef=useRef("");canvasAccountRef.current=JSON.stringify([user?.email?.toLowerCase(),targetEmail?.toLowerCase()]);
   const [nodeSettings, setNodeSettings] = useState<Record<string, CanvasNodeSettings>>({});
   const nodeSettingsRef = useRef(nodeSettings); nodeSettingsRef.current = nodeSettings;
   const [nodeSettingsReady, setNodeSettingsReady] = useState(false);
@@ -1731,30 +1660,38 @@ export function CanvasClient() {
     Record<string, { x: number; y: number }>
   >({});
   const generationOperationRef = useRef(new Set<string>());
+  const generationChecksRef = useRef(new Set<string>());
+  const generationTaskSizeRef = useRef<Record<string, { width: number; height: number }>>({});
   // 仅"后台深链 ?node="进入时才自动平移聚焦;日常新建/上传/生成节点都不动画布
   const deepFocusRef = useRef(false);
   // 是否已做过"刷新恢复上次项目"的初始化(避免初始挂载误清本地保存)
   const restoredRef = useRef(false);
-  // 「基于上一级重做」:切到父节点时把本节点提示词带过去(避免被选中-清空逻辑抹掉)
-  const carryPromptRef = useRef<string | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const frameChoice=useCanvasFrameChoice(imageDraftScope(user?.email,targetEmail,activeKey));
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedPendId, setSelectedPendId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [browserTab, setBrowserTab] = useState<"all" | "workflows">("all");
   const cancelEditRef = useRef(false); // Esc 取消时跳过失焦保存
-  const [editPrompt, setEditPrompt] = useState("");
+  const imageDraftNodeId = selectedPendId || selectedId;
+  const imageDraftArtwork = selectedPendId ? undefined : works?.find(art => art.id === selectedId);
+  const imageDraft = useImageNodeDraft(
+    imageDraftScope(user?.email, targetEmail, activeKey), imageDraftNodeId,
+    { prompt: imageDraftArtwork?.prompt || "", ratio: normalizeCanvasRatio(imageDraftArtwork?.ratio) }, readOnly
+  );
+  const { prompt: editPrompt, setPrompt: setEditPrompt, ratio: genRatio, setRatio: setGenRatio } = imageDraft;
   const [genModel, setGenModel] = useState("");
   const { quality: genQuality, imageCost, modelConfig } = useImageQuality("canvas.image", genModel);
   const expandQuality = useImageQuality("canvas.expand").quality;
   const textEditQuality = useImageQuality("canvas.text-edit").quality;
   const annotateQuality = useImageQuality("canvas.annotate").quality;
   const canvasToolQualities: Partial<Record<FeatureId,string>> = {"canvas.expand":expandQuality,"canvas.text-edit":textEditQuality,"canvas.annotate":annotateQuality};
+  const { catalog: cutoutCatalog, error: cutoutCatalogError } = useFeatureModels("tool.cutout");
   const { catalog: canvasImageCatalog, selected: canvasImageModel, setSelected: setCanvasImageModel, error: canvasImageCatalogError } = useFeatureModels("canvas.image");
   const [imageModels, setImageModels] = useState<ImageModelOption[]>([]);
-  const [genRatio, setGenRatio] = useState("auto"); // 默认自适应
   const [genResolution, setGenResolution] = useState("1K"); // 默认 1K
   const [ratioMenuOpen, setRatioMenuOpen] = useState(false); // 比例/分辨率弹出面板
   const ratioBtnRef = useRef<HTMLButtonElement>(null);
@@ -1765,9 +1702,9 @@ export function CanvasClient() {
   const [generationTasks, setGenerationTasks] = useState<
     CanvasGenerationTask[]
   >([]);
-  // 左下控件:小地图开关、网格吸附(原型默认吸附 on)
+  // 自由拖动是默认；用户主动开启磁铁时才吸附网格。全局整理仅由手动动作触发。
   const [showMinimap, setShowMinimap] = useState(false);
-  const [snapGrid, setSnapGrid] = useState(true);
+  const [snapGrid, setSnapGrid] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
   const [zipping, setZipping] = useState(false);
   const [stitching, setStitching] = useState(false);
@@ -1775,10 +1712,15 @@ export function CanvasClient() {
     null
   );
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [flowReady, setFlowReady] = useState(0);
   const rfRef = useRef<ReactFlowInstance | null>(null);
   const canvasAreaRef = useRef<HTMLDivElement | null>(null);
   // 视口变换(平移/缩放),用于把生成器面板停靠到选中节点正下方并跟随
   const [viewport, setViewport] = useState({ x: 0, y: 0, zoom: 1 });
+  const viewportRef = useRef(viewport);
+  const zoomLabelRef = useRef<HTMLSpanElement>(null);
+  const zoomButtonRef = useRef<HTMLButtonElement>(null);
+  const zoomInputRef = useRef<HTMLInputElement>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const previousCanvasSizeRef = useRef({ width: 0, height: 0 });
   const previousViewportAnchorRef = useRef<string | null>(null);
@@ -1801,6 +1743,7 @@ export function CanvasClient() {
   // 生成器面板停靠在选中节点正下方(不再可拖);panelRef 仍用于测量
   const panelRef = useRef<HTMLDivElement | null>(null);
   const nodeToolbarRef = useRef<HTMLDivElement | null>(null);
+  const nodeRenamePositionRef = useRef<HTMLDivElement | null>(null);
   const [dockMetrics, setDockMetrics] = useState({ dockHeight: 0, toolbarHeight: 50, toolbarWidth: 0 });
   // 底部 dock 提示词框:随内容自适应长高。显式写入最小高度，避免 macOS
   // Chromium/Safari 在 flex + max-height 组合下把 textarea 压缩成约两行。
@@ -1820,12 +1763,26 @@ export function CanvasClient() {
   const extraInputRef = useRef<HTMLInputElement>(null);
   // 节点剪贴板(复制/粘贴节点)+ 上传作根节点的文件 input
   const nodeClipRef = useRef<Artwork | null>(null);
+  const genericNodeClipRef=useRef<{marker:string;ids:string[];owner:string}|null>(null);
+  const copyAttemptsRef=useRef(new Map<string,string>());
+  const pendingNodeSelectionRef=useRef<{ids:string[];projectKey:string;owner:string}|null>(null);
   // window copy 只消费紧邻本次画布 Cmd/Ctrl+C 的一次事件，不能让陈旧节点
   // 覆盖后续普通网页文本复制。
   const canvasCopyIntentRef = useRef<string | null>(null);
   const canvasCopyHandlerRef = useRef<(event: ClipboardEvent) => void>(() => {});
   const canvasPasteHandlerRef = useRef<(event: ClipboardEvent) => void>(() => {});
   const [hasClip, setHasClip] = useState(false);
+  useEffect(() => {
+    // The portable clipboard already persists owned node identities. Restore its
+    // availability after a project navigation/reload, and never carry another
+    // account's in-memory clipboard into the next account.
+    nodeClipRef.current = null;
+    genericNodeClipRef.current = null;
+    canvasCopyIntentRef.current = null;
+    const clip = readGenericNodeClip();
+    if (clip) genericNodeClipRef.current = clip;
+    setHasClip(!!clip);
+  }, [user?.email]);
   const [copyTip, setCopyTip] = useState(false);
   const rootUploadRef = useRef<HTMLInputElement>(null);
   // 空白右键「上传图片/添加节点」时记下落点(画布坐标)与挂靠的当前项目根,供 uploadRoot 用
@@ -1836,12 +1793,12 @@ export function CanvasClient() {
   const importScopeRef = useRef<{
     rootId: string | null;
     queue: Promise<void>;
-    positions: { x: number; y: number }[];
     rects: { x: number; y: number; width: number; height: number; owner: number; index: number }[];
-  }>({ rootId: null, queue: Promise.resolve(), positions: [], rects: [] });
+  }>({ rootId: null, queue: Promise.resolve(), rects: [] });
   const importSeqRef = useRef(0);
   const dragDepthRef = useRef(0);
   const [fileDragOver, setFileDragOver] = useState(false);
+  const [nodeTypeMenu, setNodeTypeMenu] = useState<{ x: number; y: number; cx: number; cy: number } | null>(null);
   // paste 必须挂在 window：点击 React Flow 空白处后 activeElement 可能仍是 body，
   // 只给 canvas div 绑定 onPaste 会漏掉系统截图和内部节点粘贴。
   useEffect(() => {
@@ -1854,15 +1811,18 @@ export function CanvasClient() {
       window.removeEventListener("paste", onPaste);
     };
   }, []);
+  const importResyncRef = useRef(new Set<number>());
   const [imageImports, setImageImports] = useState<{
     id: number; total: number; done: number; success: number; finished: boolean;
     errors: { name: string; message: string }[];
-    phase: "optimizing" | "uploading" | "done";
+    phase: "optimizing" | "uploading" | "sync" | "done";
+    owner?: string;
     originalBytes: number; uploadBytes: number; uploadedBytes: number;
+    nodeIds?: string[];
   }[]>([]);
 
   function resetImportScope() {
-    importScopeRef.current = { rootId: null, queue: Promise.resolve(), positions: [], rects: [] };
+    importScopeRef.current = { rootId: null, queue: Promise.resolve(), rects: [] };
     uploadCtxRef.current = null;
     dragDepthRef.current = 0;
     setFileDragOver(false);
@@ -1903,7 +1863,7 @@ export function CanvasClient() {
     const parameters = canvasModelParameters(imageModels.find(m => m.id === genModel)?.generationParameters);
     setGenRatio(current => parameters.ratios.includes(normalizeCanvasRatio(current)) ? normalizeCanvasRatio(current) : "auto");
     setGenResolution(current => parameters.resolutions.includes(normalizeCanvasResolution(current)) ? normalizeCanvasResolution(current) : parameters.resolutions[0] || "1K");
-  }, [genModel, imageModels]);
+  }, [genModel, imageModels, imageDraft.key, genRatio]);
 
   function pickGenerationModel(model: string) {
     if (canvasImageCatalog?.managed) { setCanvasImageModel(model); return; }
@@ -1914,6 +1874,22 @@ export function CanvasClient() {
   const [historyPicker, setHistoryPicker] = useState<{ x: number; y: number } | null>(
     null
   );
+  const historyAddingRef = useRef(false);
+  const [historyAddingId, setHistoryAddingId] = useState<string | null>(null);
+  const [historyPickerError, setHistoryPickerError] = useState<string | null>(null);
+  const [historyVisibleCount, setHistoryVisibleCount] = useState(60);
+  const duplicateBusyRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!historyPicker) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !historyAddingRef.current) {
+        event.preventDefault();
+        setHistoryPicker(null);
+      }
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [historyPicker]);
   // 「全部项目」网格里每张卡片的「...」菜单(重命名/删除)当前展开的是哪个项目
   const [projMenuKey, setProjMenuKey] = useState<string | null>(null);
   // 回收站(软删除的作品):打开状态 + 列表 + 操作中
@@ -1921,19 +1897,14 @@ export function CanvasClient() {
   const [trashItems, setTrashItems] = useState<Artwork[] | null>(null);
   const [trashBusy, setTrashBusy] = useState(false);
   // 剪刀剪线:鼠标悬停的连线 + 光标在画布内的位置(屏幕坐标,相对 canvasArea)
-  const [edgeCut, setEdgeCut] = useState<{
-    id: string;
-    source: string;
-    target: string;
-    x: number;
-    y: number;
-  } | null>(null);
+  const edgeHoverHintRef = useRef<CanvasEdgeHoverHandle>(null);
   // 连线选中(RF 原生点击选中):Delete/Backspace 才剪断,不再点一下就删
   const [selectedEdge, setSelectedEdge] = useState<{
     id: string;
     source: string;
     target: string;
   } | null>(null);
+  const cuttingEdgesRef = useRef(new Set<string>());
   // 占位/空白节点(添加节点/拉线建节点 → 先出空白节点,里面上传带进度,完成后变真节点)
   type Pend = {
     id: string;
@@ -1946,11 +1917,14 @@ export function CanvasClient() {
     progress: number;
     fileInfo?: string;
     inputs: string[]; // 多输入:连进这个空白节点的源节点 id(生成时作参考图)
+    generationFailure?: GenerationFailure;
+    onGenerationCheck?: () => Promise<void>;
     generationStage?: GenerationStage;
     generationStartedAt?: number;
     generationSize?: { width: number; height: number };
     generationCount?: number;
     generating?: boolean; // 该空白节点正在文生图/合并生成中
+    operationKey?: string; // 编辑任务锁自己的源节点，普通空白节点仅锁自己
     taskId?: string; // 视频等后台任务 ID，刷新后可从任务表恢复占位节点
     taskKind?: "video" | "image-edit"; // 不同后台任务独立恢复，避免彼此清理占位节点
     needsAttention?: boolean;
@@ -1960,6 +1934,10 @@ export function CanvasClient() {
     attentionHref?: string;
   };
   const [pendNodes, setPendNodes] = useState<Pend[]>([]);
+  const pendNodesRef = useRef(pendNodes); pendNodesRef.current = pendNodes;
+  // Session-local task ownership survives project switches; unknown paid work is
+  // never discarded or restarted merely because its original view is hidden.
+  const editTaskStateRef = useRef(new Map<string, { account: string; project: string | null; node: Pend }>());
   const [canvasImageTaskRefreshKey, setCanvasImageTaskRefreshKey] = useState(0);
   const settledCanvasVideoTaskRef = useRef(new Set<string>());
   const failedCanvasVideoTaskRef = useRef(new Set<string>());
@@ -1975,6 +1953,7 @@ export function CanvasClient() {
   }>());
   const pendSeqRef = useRef(1);
   const [textNodes, setTextNodes] = useState<CanvasTextNode[]>([]);
+  const textNodesRef = useRef(textNodes); textNodesRef.current = textNodes;
   const [textNodesReady, setTextNodesReady] = useState(false);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [textPrompt, setTextPrompt] = useState("");
@@ -2001,60 +1980,52 @@ export function CanvasClient() {
   const [ocrProgress, setOcrProgress] = useState(0);
   const [ocrImageSize, setOcrImageSize] = useState<{ width: number; height: number } | null>(null);
   const [ocrFocusedId, setOcrFocusedId] = useState<string | null>(null);
-  // 扩图/标注编辑:共用占位落地管线 landEditResult;单飞守卫防连点重复扣积分
-  const editTaskBusyRef = useRef(false);
+  // 扩图/标注编辑复用占位落地管线 landEditResult，重复提交仅锁对应源节点。
+  // 生图、扩图和标注共用按源节点的同步守卫，不阻塞其他节点。
   const [expandOpen, setExpandOpen] = useState(false);
   // ComfyUI 工作流面板(BYOC:算力在用户端点,不扣积分)
   const [comfyOpen, setComfyOpen] = useState(false);
+  const [comfyMounted, setComfyMounted] = useState(false);
+  useEffect(() => { if (comfyOpen) setComfyMounted(true); }, [comfyOpen]);
   const [expandRatio, setExpandRatio] = useState<string | null>(null);
   const [expandAnchor, setExpandAnchor] = useState("center");
-  // 视频生成(OpenAI videos 协议,站内计费):面板状态 + 轮询句柄
-  const [videoOpen, setVideoOpen] = useState(false);
+  // 持久视频节点与公开能力目录；规范请求经独立节点设置面板提交。
+  const [videoDockAdvancedId,setVideoDockAdvancedId]=useState<string|null>(null);
+  const [videoHistoryId,setVideoHistoryId]=useState<string|null>(null);
+  const videoResultAttempts=useRef(new Map<string,{operationId:string;operations:Record<string,unknown>[];from:string|null;to:string|null}>());
+  const [videoMedia,setVideoMedia]=useState<{id:string;projectKey:string;initial:VideoPlayerAction}|null>(null);
+  const videoNodesStore=useVideoNodes({email:targetEmail||user?.email,readOnly,request:privateFetchRaw});
+  const videoAssetStore=useVideoAssets({email:targetEmail||user?.email,readOnly,request:privateFetchRaw});
   const imageMoreRef = useRef<HTMLButtonElement>(null);
   const expandButtonRef = useRef<HTMLButtonElement>(null);
-  const [videoPrompt, setVideoPrompt] = useState("");
-  const [videoSeconds, setVideoSeconds] = useState("4");
-  const [videoLandscape, setVideoLandscape] = useState(true);
-  const [videoCatalog, setVideoCatalog] = useState<CanvasVideoCapability[]>([]);
-  const [videoProviderId, setVideoProviderId] = useState("");
-  const [videoModelId, setVideoModelId] = useState("");
-  const videoCapability = videoCatalog.find((item) => item.providerId === videoProviderId && item.modelId === videoModelId);
-  const [videoBusy, setVideoBusy] = useState(false);
-  const videoTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void privateFetchRaw("/api/video/catalog")
-      .then((response) => response.json())
-      .then((data) => {
-        if (cancelled) return;
-        const models = (Array.isArray(data.models) ? data.models : []) as CanvasVideoCapability[];
-        setVideoCatalog(models);
-        const providerId = String(data.defaultProvider || models[0]?.providerId || "");
-        const model = models.find((item) => item.providerId === providerId && item.isDefault) || models.find((item) => item.providerId === providerId) || models[0];
-        setVideoProviderId(providerId);
-        setVideoModelId(model?.modelId || "");
-        if (model?.durations?.length) setVideoSeconds(String(model.durations[0]));
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+  const videoModelCatalog=useVideoCatalog({email:user?.email,ready,request:privateFetchRaw});
+  const videoCatalog=videoModelCatalog.models;
   const [annotateArtwork, setAnnotateArtwork] = useState<Artwork | null>(null);
   // 画布助手:围绕选中节点+上游链的多轮对话,[[GEN]] 提示词可一键生图回画布
   const [assistantArtworkId, setAssistantArtworkId] = useState<string | null>(null);
   const [assistantTurns, setAssistantTurns] = useState<AssistantTurn[]>([]);
   const [assistantInput, setAssistantInput] = useState("");
+  const [assistantAttachments, setAssistantAttachments] = useState<Artwork[]>([]);
+  const [assistantExcludedReferences, setAssistantExcludedReferences] = useState<string[]>([]);
+  const [assistantUploading, setAssistantUploading] = useState(false);
+  const [assistantUploadError, setAssistantUploadError] = useState<string | null>(null);
+  const assistantUploadToken = useRef<object | null>(null);
+  const [assistantSkill, setAssistantSkill] = useState<ImageSkill | null>(null);
   const [assistantBusy, setAssistantBusy] = useState(false);
+  const [assistantResponding, setAssistantResponding] = useState(false);
+  const [assistantActivity,setAssistantActivity]=useState<AssistantLiveActivity>({phase:"connecting"});
   const [assistantSteps, setAssistantSteps] = useState<AgentOrbStep[]>([]);
   const [assistantOutcome, setAssistantOutcome] = useState<AgentOrbOutcome>("idle");
+  const orbCompanion = useOrbCompanion(`${user?.email || ""}:${activeKey || "workspace"}`);
+  const orbCue = orbCompanion.emit;
   const assistantController = useRef<AbortController | null>(null);
   const assistantSessionId = useRef(browserRandomUUID());
   const assistantLiveSessionId = useRef("");
   const [assistantError, setAssistantError] = useState<string | null>(null);
-  const assistantRetry = useRef<{ input: string; anchorId: string; history: AssistantTurn[]; body: string } | null>(null);
+  const assistantRetry = useRef<{ input: string; anchorId: string; referencesKey: string; history: AssistantTurn[]; body: string } | null>(null);
   const assistantRequestEpoch = useRef(0);
   const { open: assistantOpen, focusInput: assistantFocusInput, disclose: discloseAssistant, suspend: suspendAssistant } = useCanvasAssistantDisclosure(user?.email);
-  const assistantVisible = assistantOpen && !propertiesOpen && !ocrArtworkId;
+  const assistantVisible = canFeature("agent") && assistantOpen && !propertiesOpen && !ocrArtworkId;
   const assistantProject = useRef({ key: activeKey, email: user?.email });
   useEffect(() => {
     if (assistantProject.current.key === activeKey && assistantProject.current.email === user?.email) return;
@@ -2066,11 +2037,13 @@ export function CanvasClient() {
     setAssistantArtworkId(null);
     setAssistantTurns([]);
     setAssistantInput("");
+    assistantUploadToken.current = null;
+    setAssistantAttachments([]); setAssistantExcludedReferences([]); setAssistantUploading(false); setAssistantUploadError(null);
     setAssistantError(null);
     setAssistantBusy(false);
     assistantRetry.current = null;
   }, [activeKey, user?.email]);
-  useEffect(() => () => { assistantRequestEpoch.current += 1; assistantController.current?.abort(); }, []);
+  useEffect(() => () => { assistantRequestEpoch.current += 1; assistantController.current?.abort(); assistantUploadToken.current=null; }, []);
   // 拉线「生成衍生图」:建好空白节点后,把光标自动落进提示词框,引导用户写"改什么"
   const pendPromptRef = useRef<HTMLTextAreaElement>(null);
   // 占位 dock 与已生成节点保持同一自适应视野。
@@ -2091,7 +2064,7 @@ export function CanvasClient() {
   const pendUploadRef = useRef<HTMLInputElement>(null);
   const pendUploadTargetRef = useRef<string | null>(null);
   // 选中的空白节点(显示文生图/合并 dock)
-  const [selectedPendId, setSelectedPendId] = useState<string | null>(null);
+  const selectedPendIdRef = useRef(selectedPendId); selectedPendIdRef.current = selectedPendId;
   // 新建项目:进入空白画布(无任何节点),右键添加节点/上传第一张图后即成新项目并切过去
   const [creatingNew, setCreatingNew] = useState(false);
   // 项目网格落地页(Figma 式):进画布先看项目卡片,点卡片才进入该项目的画布
@@ -2099,8 +2072,10 @@ export function CanvasClient() {
   // 浏览器后退支持:进做图页(browsing=false)时往历史压一条,使「后退」先回项目页而非离开 /canvas。
   const editorPushedRef = useRef(false);
   const browsingRef = useRef(true);
-  // 剩余积分(右上会员挂件展示)
-  const [credits, setCredits] = useState<number | null>(null);
+  // 余额独立于作品快照缓存；同一 hook 覆盖项目列表与编辑器右上角。
+  // 先从当前URL解析只读目标，不等待作品effect设置targetEmail，避免首帧串号和切号旧目标请求。
+  const creditsTargetEmail = ready && typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("email") : null;
+  const { credits, refreshCredits } = useCanvasCredits({ user, ready, targetEmail: creditsTargetEmail, request: privateFetchRaw });
   // 右上账户入口与站内其他页面共用同一 AccountDockMenu，不再打开整页账户弹窗。
   const [accountDockOpen, setAccountDockOpen] = useState(false);
   const [accountDockDark, setAccountDockDark] = useState(false);
@@ -2240,23 +2215,6 @@ export function CanvasClient() {
       flashTip(e instanceof Error ? e.message : t("canvas.genFail"));
     }
   }
-  async function refreshCredits() {
-    const em = targetEmail || user?.email;
-    if (!em) return;
-    try {
-      const r = await fetch(`/api/account?email=${encodeURIComponent(em)}`, {
-        headers: await authHeader(),
-      });
-      const d = await r.json();
-      const u = d?.user as
-        | { creditsTotal?: number; creditsUsed?: number }
-        | undefined;
-      if (u && typeof u.creditsTotal === "number")
-        setCredits(Math.max(0, u.creditsTotal - (u.creditsUsed ?? 0)));
-    } catch {
-      /* ignore */
-    }
-  }
   // 扫码支付二维码渲染 + 轮询到账 + 倒计时统一由共用 PayQrModal 处理(见下方 JSX)。
   // 预加载二维码库:进会员弹窗时就把 qrcode chunk 拉好,点开通后秒出码
   useEffect(() => {
@@ -2289,10 +2247,17 @@ export function CanvasClient() {
     width: node.width,
     height: node.height,
   });
+  type VideoPatchFields=Partial<Pick<CanvasVideoNode,"title"|"config"|"inputs"|"x"|"y"|"width"|"height">>;
   type UndoAct =
+    | {kind:"video-patch";id:string;from:VideoPatchFields;to:VideoPatchFields}
+    | {kind:"video-result";id:string;from:string|null;to:string|null}
+    | {kind:"video-add";records:CanvasVideoNode[]}
+
+    | { kind: "pending-link"; id: string; from: Pick<Pend, "inputs" | "parentId" | "linked">; to: Pick<Pend, "inputs" | "parentId" | "linked"> }
     | { kind: "workflow-add"; artworks: Artwork[]; textNodes: CanvasTextNode[] }
+    | {kind:"mixed-add";artworks:Artwork[];textNodes:CanvasTextNode[];videoNodes:CanvasVideoNode[];projectKey:string}
     | { kind: "workflow-fill"; id: string; assetOperationId: string; from: Artwork; to: Artwork }
-    | { kind: "node-settings"; id: string; text: boolean; from: CanvasNodeSettings; to: CanvasNodeSettings }
+    | { kind: "node-settings"; id: string; text: boolean; video?:boolean; from: CanvasNodeSettings; to: CanvasNodeSettings }
     | { kind: "move"; id: string; from: { x: number; y: number }; to: { x: number; y: number } }
     | {
         kind: "move-many";
@@ -2315,6 +2280,7 @@ export function CanvasClient() {
         kind: "mixed-delete";
         artworks: Artwork[];
         textNodes: CanvasTextNode[];
+        videoNodes?:CanvasVideoNode[];
       }
     | { kind: "add"; records: Artwork[] }
     | { kind: "text-delete"; records: CanvasTextNode[] }
@@ -2335,12 +2301,26 @@ export function CanvasClient() {
       }
     // 标记/取消标记(逐 id 记录原值,批量操作共用)
     | { kind: "mark"; changes: Array<{ id: string; from: boolean; to: boolean }> };
-  const [undoStack, setUndoStack] = useState<UndoAct[]>([]);
-  const [redoStack, setRedoStack] = useState<UndoAct[]>([]);
+  const historyAccount = canvasAccountRef.current;
+  const historyScope = JSON.stringify([historyAccount, activeKey || "workspace"]);
+  const historyScopeRef = useRef(historyScope); historyScopeRef.current = historyScope;
+  const historyScopesRef = useRef(new WeakMap<UndoAct, string>());
+  const [historyUndo, setUndoStack] = useState<UndoAct[]>([]);
+  const [historyRedo, setRedoStack] = useState<UndoAct[]>([]);
+  const undoStack = historyUndo.filter(action => historyScopesRef.current.get(action) === historyScope);
+  const redoStack = historyRedo.filter(action => historyScopesRef.current.get(action) === historyScope);
   const pushUndo = useCallback((action: UndoAct) => {
-    setUndoStack((stack) => [...stack.slice(-50), action]);
-    setRedoStack([]);
-  }, []);
+    // The callback keeps its originating scope across async generation/project switches.
+    // A first-created node belongs to the newly created project, not a global history.
+    const newProject = action.kind === "mixed-add" ? action.projectKey
+      : action.kind === "video-add" || action.kind === "text-add" ? action.records[0]?.projectKey
+      : action.kind === "workflow-add" ? action.textNodes[0]?.projectKey || (action.artworks[0] ? `tree:${action.artworks[0].groupId || action.artworks[0].id}` : null)
+      : action.kind === "add" && action.records[0] ? `tree:${action.records[0].groupId || action.records[0].parentId || action.records[0].id}` : null;
+    const scope = activeKey ? historyScope : JSON.stringify([historyAccount, newProject || "workspace"]);
+    historyScopesRef.current.set(action, scope);
+    setUndoStack(stack => [...stack.filter(item => historyScopesRef.current.get(item) !== scope).slice(-450), ...stack.filter(item => historyScopesRef.current.get(item) === scope).slice(-49), action]);
+    setRedoStack(stack => stack.filter(item => historyScopesRef.current.get(item) !== scope));
+  }, [historyScope, activeKey, historyAccount]);
   const [workflowManifests, setWorkflowManifests] = useState<ImportedManifest[]>([]);
   const workflowCallbacksRef = useRef({ replace: requestReplace, select: selectWorkflowGroup });
   workflowCallbacksRef.current = { replace: requestReplace, select: selectWorkflowGroup };
@@ -2385,15 +2365,13 @@ export function CanvasClient() {
   const [multiSel, setMultiSel] = useState<string[]>([]);
   const [canvasTool, setCanvasTool] = useState<CanvasPrimaryTool>("move");
   const boxSelectMode = canvasTool === "marquee";
-  // 画布底色:深色(默认) / 浅色白底,本地记忆
+  // 画布默认亮色；仅显式保存 dark 时使用暗色，保留用户本地选择。
   const [lightCanvas, setLightCanvas] = useState(() => {
+    if (desktopAppearance) return true;
     try {
-      return (
-        typeof window !== "undefined" &&
-        localStorage.getItem("nv:canvas:bg") === "light"
-      );
+      return typeof window === "undefined" || localStorage.getItem("nv:canvas:bg") !== "dark";
     } catch {
-      return false;
+      return true;
     }
   });
   // 拉线中:图片节点端口全部显形(canvas-linking),目标的前 + 不再隐形盲抓
@@ -2401,6 +2379,10 @@ export function CanvasClient() {
   // 竞品链路:反推中/帮写中标记、产品图选择器、生成图片模式菜单
   const [promptMining, setPromptMining] = useState(false);
   const [batchRunBusy, setBatchRunBusy] = useState(false);
+  const batchRunLockRef = useRef(false);
+  const batchRunMountedRef = useRef(true);
+  useEffect(() => { batchRunMountedRef.current = true; return () => { batchRunMountedRef.current = false; }; }, []);
+  const [batchRunProgress, setBatchRunProgress] = useState({ completed: 0, total: 0 });
   const [assistBusy, setAssistBusy] = useState(false);
   const [productPicker, setProductPicker] = useState<{ textNodeIds: string[] } | null>(null);
   const [genImageMenu, setGenImageMenu] = useState<{ textNodeIds: string[] } | null>(null);
@@ -2447,14 +2429,17 @@ export function CanvasClient() {
     if (ready && !user) openAuth("sign-in");
   }, [ready, user, openAuth]);
 
+  // 余额轮询会回写新的 user 对象；仅账号变化才重载画布，避免覆盖正在编辑的内容。
+  const authenticatedEmail = user?.email;
   useEffect(() => {
-    if (!ready || !user) return;
+    setWorks(null); setNames({}); setTextNodes([]); setTextNodesReady(false);
+    if (!ready || !authenticatedEmail) return;
     let cancelled = false;
     const sp = new URLSearchParams(window.location.search);
     const emailParam = sp.get("email");
-    const target = emailParam || user.email;
+    const target = emailParam || authenticatedEmail;
     const ro =
-      !!emailParam && emailParam.toLowerCase() !== user.email.toLowerCase();
+      !!emailParam && emailParam.toLowerCase() !== authenticatedEmail.toLowerCase();
     pendingNodeRef.current = sp.get("node");
     if (sp.get("node")) {
       setPinnedNode(sp.get("node")); // 让该节点所在项目即使单张也显示在列表/可直达
@@ -2475,13 +2460,20 @@ export function CanvasClient() {
     restoredRef.current = true;
     setTargetEmail(target);
     setReadOnly(ro);
+    async function loadCurrentAccount() {
+      // Cache activation or a completed mutation can supersede the initial read.
+      // Re-read the current revision without delivering stale data or another account.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { return await loadAccountSnapshot<Artwork>(target); }
+        catch (cause) {
+          if (cancelled || attempt === 2 || !(cause instanceof Error) || cause.message !== "Account snapshot superseded") throw cause;
+        }
+      }
+      throw new Error("Canvas account initialization unavailable");
+    }
     Promise.all([
-      (async () =>
-        (
-          await fetch(`/api/account?email=${encodeURIComponent(target)}`, {
-            headers: await authHeader(),
-          })
-        ).json())(),
+      // Cross-account requests bypass the browser cache; canvas never applies stale revalidation over edits.
+      loadCurrentAccount(),
       privateFetchRaw(`/api/projects?email=${encodeURIComponent(target)}`)
         .then((r) => r.json())
         .catch(() => ({ names: {} })),
@@ -2524,12 +2516,7 @@ export function CanvasClient() {
           }
         }
         setTextNodesReady(true);
-        const u = acc?.user as
-          | { creditsTotal?: number; creditsUsed?: number }
-          | undefined;
-        if (u && typeof u.creditsTotal === "number") {
-          setCredits(Math.max(0, u.creditsTotal - (u.creditsUsed ?? 0)));
-        }
+
       })
       .catch(() => {
         if (!cancelled) {
@@ -2540,7 +2527,7 @@ export function CanvasClient() {
     return () => {
       cancelled = true;
     };
-  }, [ready, user]);
+  }, [ready, authenticatedEmail]);
 
   useEffect(() => {
     const email = (targetEmail || user?.email || "").toLowerCase();
@@ -2612,12 +2599,13 @@ export function CanvasClient() {
 
   const { projects } = useMemo(() => {
     const arts = (works ?? []).filter(
-      (a) => a.status === "completed" && (hasRenderableImage(a.image) || Boolean(a.videoUrl))
+      (a) => a.status === "completed" && a.origin!=="workbench" && (hasRenderableImage(a.image) || Boolean(a.videoUrl))
     );
     const byId = new Map(arts.map((a) => [a.id, a]));
     const groups = new Map<string, Artwork[]>();
+    const resolveRoot = createProjectRootResolver(byId);
     for (const a of arts) {
-      const k = projectKey(a, byId);
+      const k = projectKey(a, byId, resolveRoot);
       const arr = groups.get(k) ?? [];
       arr.push(a);
       groups.set(k, arr);
@@ -2655,7 +2643,7 @@ export function CanvasClient() {
           // 管理员只读查看用户作品时不过滤:让单张一次性生图也能进画布(否则深链找不到→空白)
           readOnly ||
           p.isSuite ||
-          p.members.length > 1 ||
+          p.members.length > 1 && !p.members.every(member=>member.origin==="workbench") ||
           p.members.some((m) => m.source && CANVAS_SOURCES.has(m.source)) ||
           p.members.some((m) => m.origin === "canvas") ||
           p.members.some((m) => m.marked) ||
@@ -2683,10 +2671,15 @@ export function CanvasClient() {
         latestAt: textNode.updatedAt || textNode.createdAt,
       });
     }
+    for(const videoNode of videoNodesStore.nodes){
+      const existing=projectMap.get(videoNode.projectKey);
+      if(existing){existing.videoNodes=[...(existing.videoNodes||[]),videoNode];existing.count++;if(videoNode.updatedAt>existing.latestAt)existing.latestAt=videoNode.updatedAt;}
+      else projectMap.set(videoNode.projectKey,{key:videoNode.projectKey,members:[],textNodes:[],videoNodes:[videoNode],isSuite:false,cover:"",count:1,name:names[videoNode.projectKey]||videoNode.title,latestAt:videoNode.updatedAt});
+    }
     const projects = Array.from(projectMap.values());
     projects.sort((a, b) => (a.latestAt < b.latestAt ? 1 : -1));
     return { projects };
-  }, [works, names, t, readOnly, pinnedNode, textNodes]);
+  }, [works, names, t, readOnly, pinnedNode, textNodes,videoNodesStore.nodes]);
 
   const projectMonths = useMemo(() => {
     const language =
@@ -2735,10 +2728,11 @@ export function CanvasClient() {
   useEffect(() => {
     const node = pendingNodeRef.current;
     if (!node || projects.length === 0) return;
+    const proj = projects.find((p) => p.members.some((m) => m.id === node)||p.videoNodes?.some(item=>item.id===node)||p.textNodes?.some(item=>item.id===node));
+    if(!proj&&(!videoNodesStore.ready||!textNodesReady||works===null))return;
     pendingNodeRef.current = null;
     const openWithoutSelection = openPendingNodeWithoutSelectionRef.current;
     openPendingNodeWithoutSelectionRef.current = false;
-    const proj = projects.find((p) => p.members.some((m) => m.id === node));
     if (proj) {
       setActiveKey(proj.key);
       setSelectedId(openWithoutSelection ? null : node);
@@ -2749,7 +2743,17 @@ export function CanvasClient() {
       }
       setBrowsing(false); // 新建/上传/深链 → 直接进入该项目画布,不停在网格
     }
-  }, [projects]);
+  }, [projects,videoNodesStore.ready,textNodesReady,works]);
+
+  // Optional desktop deep link; the original /canvas defaults are unchanged.
+  const desktopProjectOpened = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialProject || desktopProjectOpened.current === initialProject) return;
+    const project = projects.find(p => p.key === initialProject);
+    if (!project) return;
+    desktopProjectOpened.current = initialProject;
+    setCreatingNew(false); setActiveKey(project.key); setBrowsing(false);
+  }, [initialProject, projects]);
 
   // 同步当前打开的项目到本地(供刷新恢复);只写不清,清除交给返回/删除路径,
   // 避免初始挂载时(browsing=true)误清掉上次保存的项目。
@@ -2813,19 +2817,13 @@ export function CanvasClient() {
           });
           return;
         }
-        addPendAtScreen(center.x, center.y, null, false);
+        const pend = addPendAtScreen(center.x, center.y, null, false);
         setGenerationMode(
           key === "detail" ? "detail" : key === "views" ? "triptych" : "standard"
         );
-        setEditPrompt(
-          t(
-            key === "detail"
-              ? "canvas.workflowDetailPrompt"
-              : key === "views"
-                ? "canvas.workflowViewsPrompt"
-                : "canvas.workflowHeroPrompt"
-          )
-        );
+        imageDraft.seed(pend.id, { prompt: t(
+          key === "detail" ? "canvas.workflowDetailPrompt" : key === "views" ? "canvas.workflowViewsPrompt" : "canvas.workflowHeroPrompt"
+        ) }, imageDraftScope(user?.email, targetEmail, null));
         wantFocusPendPrompt.current = true;
       }, 0);
     });
@@ -2833,6 +2831,16 @@ export function CanvasClient() {
   useEffect(() => {
     if (active) setCreatingNew(false);
   }, [active]);
+  function restoreEditTasks() {
+    const account = canvasAccountRef.current, project = activeProjectRef.current?.key || null;
+    const restored = Array.from(editTaskStateRef.current.values())
+      .filter(task => !readOnly && task.account === account && task.project === project).map(task => task.node);
+    setPendNodes(nodes => [...nodes.filter(node => !editTaskStateRef.current.has(node.id)), ...restored]);
+  }
+  useEffect(() => {
+    if (!browsing) restoreEditTasks();
+  }, [activeKey, active?.key, user?.email, targetEmail, browsing, readOnly]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // 打开某个画布项目(从网格落地页点卡片)
   function openProject(key: string) {
     ocrRequestEpochRef.current += 1;
@@ -3015,31 +3023,21 @@ export function CanvasClient() {
     setRenamingNodeId(id);
   }, [readOnly]);
 
-  const extractVideoToCanvas = useCallback(async (id: string, kind: "frame" | "audio", timestamp: number) => {
-    if (readOnly || !user) return;
-    const source = worksRef.current?.find((item) => item.id === id);
-    if (!source?.videoUrl) return;
-    try {
-      const response = await privateFetchRaw("/api/video/extract", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ videoUrl: source.videoUrl, kind, timestamp, parentArtworkId: id }),
-      });
-      const data = await readJsonSafe(response);
-      if (!response.ok) throw new Error(data?.error || "视频素材抽取失败");
-      if (data.artworkId) {
-        const fresh = await mergeWorks([data.artworkId]);
-        pushAddUndo(data.artworkId, fresh);
-        setSelectedId(data.artworkId);
-        flashTip(kind === "frame" ? "视频帧已加入画布" : "音轨已加入画布");
-      }
-    } catch (error) {
-      flashTip(error instanceof Error ? error.message : "视频素材抽取失败");
-    }
-  }, [readOnly, user]); // eslint-disable-line react-hooks/exhaustive-deps
+  const extractVideoToCanvas = useCallback((id:string,action:VideoPlayerAction)=>{
+    if(readOnly||!user||nodeSettingsRef.current[id]?.locked)return;
+    const source=worksRef.current?.find(item=>item.id===id),node=videoNodesStore.getNode(id),project=activeProjectRef.current?.key;
+    if(!project||!source?.videoUrl&&!node?.displayResultId&&!node?.lastResultId)return;
+    setVideoMedia({id,projectKey:project,initial:action});
+  },[readOnly,user,videoNodesStore.getNode]);
 
   const { nodes, edges } = useMemo<{ nodes: Node[]; edges: Edge[] }>(() => {
     if (!active) return { nodes: [], edges: [] };
+    const scope = `naumi:canvas-positions:${JSON.stringify([canvasAccountRef.current, active.key])}`;
+    if (artworkPlacementRef.current.scope !== scope) {
+      let positions = new Map<string, CanvasPoint>();
+      try { positions = readPlacementCache(sessionStorage.getItem(scope)); } catch { /* SSR/private storage */ }
+      artworkPlacementRef.current = { scope, positions };
+    }
     return layoutGraph(
       active.members,
       t("canvas.rootBadge"),
@@ -3047,19 +3045,81 @@ export function CanvasClient() {
       onArtworkCanvasResize,
       onArtworkCanvasRatioRepair,
       requestNodeRename,
-      extractVideoToCanvas
+      extractVideoToCanvas,
+      artworkPlacementRef.current.positions
     );
-  }, [active, t, onNodeDimensions, onArtworkCanvasResize, onArtworkCanvasRatioRepair, requestNodeRename, extractVideoToCanvas]);
+  }, [active, t, user?.email, targetEmail, onNodeDimensions, onArtworkCanvasResize, onArtworkCanvasRatioRepair, requestNodeRename, extractVideoToCanvas]);
+  useEffect(() => {
+    const {scope, positions} = artworkPlacementRef.current;
+    if (!scope) return;
+    try { sessionStorage.setItem(scope, JSON.stringify(Array.from(positions).slice(-4000))); } catch { /* best effort */ }
+  }, [nodes]);
 
   const nodeTypes = useMemo(
-    () => ({ art: ArtNode, pend: PendNode, text: TextCanvasNode, workflowDecoration: WorkflowDecorationNode, workflowGroup: WorkflowGroupNode }),
+    () => ({ art: ArtNode, pend: PendNode, text: TextCanvasNode, videoGeneration:VideoGenerationNode, workflowDecoration: WorkflowDecorationNode, workflowGroup: WorkflowGroupNode }),
     []
   );
   const edgeTypes = useMemo(() => ({ comet: CometEdge }), []);
+  const videoTaskStore=useVideoTasks({email:targetEmail||user?.email,projectKey:active?.key,readOnly,request:privateFetchRaw,onCompleted:async(task,project)=>{
+    const ids=task.resultAssets?.map(asset=>asset.artworkId)||[];if(task.artworkId&&!ids.includes(task.artworkId))ids.unshift(task.artworkId);
+    if(activeProjectRef.current?.key!==project)return;
+    await videoNodesStore.refresh();
+    if(task.sourceId&&videoNodesStore.getNode(task.sourceId)?.deletedAt)return;
+    if(ids.length)await mergeWorks(ids);
+    if(task.sourceId&&user){const receipt=readVideoReceipt(localStorage,user.email,task.sourceId);if(receipt?.taskId===task.id)clearVideoReceipt(localStorage,user.email,task.sourceId,receipt.idempotencyKey);}
+    await refreshCredits();
+  }});
+  const mediaJobStore=useMediaJobs({email:user?.email,projectKey:active?.key,readOnly,request:privateFetchRaw,onCompleted:async job=>{
+    const project=activeProjectRef.current?.key;
+    if(!project||job.projectKey!==project||job.source==="workbench")return;
+    const ids=job.outputs.map(output=>output.artworkId);if(ids.length)await mergeWorks(ids);
+    await refreshCredits();
+  }});
+  useEffect(()=>{if(videoMedia&&videoMedia.projectKey!==activeKey)setVideoMedia(null);},[activeKey,videoMedia]);
+  const videoInputChoices:VideoInputChoice[]=useMemo(()=>Array.from(new Map([
+    ...(active?.members||[]).filter(art=>art.category!=="media").map(art=>({id:art.id,nodeId:art.id,kind:art.category==="audio"?"audio" as const:art.videoUrl?"video" as const:"image" as const,title:art.title,value:art.videoUrl||art.image,thumbnail:!art.videoUrl?art.image:undefined,available:art.status==="completed"})),
+    ...textNodes.filter(node=>node.projectKey===activeKey).map(node=>({id:node.id,nodeId:node.id,kind:"text" as const,title:node.title,value:node.content||node.prompt||" ",available:node.status!=="generating"})),
+    ...videoNodesStore.nodes.filter(node=>node.projectKey===activeKey).map(node=>{const task=videoTaskStore.tasks.find(task=>task.id===node.lastTaskId),art=(works||[]).find(art=>art.id===(node.displayResultId||node.lastResultId));return {id:node.id,nodeId:node.id,kind:"video" as const,title:node.title,value:art?.videoUrl||(!node.displayResultId?task?.videoUrl:undefined)||"/media/pending",available:!!(node.displayResultId||node.lastResultId)&&(art?.status==="completed"||!node.displayResultId&&task?.status==="completed")};}),
+    ...videoAssetStore.choices,
+  ].map(choice=>[choice.nodeId,choice])).values()),[active,activeKey,textNodes,videoNodesStore.nodes,videoTaskStore.tasks,works,videoAssetStore.choices]);
+  const videoResultLoads=useRef(new Map<string,number>());
+  useEffect(()=>{
+    if(!user?.email||!activeKey||readOnly)return;
+    const account=canvasAccountRef.current,epoch=canvasContextEpochRef.current,known=new Set((works||[]).map(art=>art.id)),now=Date.now();
+    const ids=Array.from(new Set(videoNodesStore.nodes.filter(node=>node.projectKey===activeKey&&!node.deletedAt).map(node=>node.displayResultId||node.lastResultId).filter((id):id is string=>!!id&&!known.has(id)))).filter(id=>{const key=JSON.stringify([account,activeKey,id]),last=videoResultLoads.current.get(key)||0;if(now-last<15000)return false;videoResultLoads.current.set(key,now);return true;});
+    if(!ids.length)return;
+    void (async()=>{for(let offset=0;offset<ids.length;offset+=100){if(account!==canvasAccountRef.current||epoch!==canvasContextEpochRef.current)return;await mergeWorks(ids.slice(offset,offset+100));}})();
+  },[user?.email,targetEmail,activeKey,readOnly,works,videoNodesStore.nodes]);
+  const selectedVideo=videoNodesStore.nodes.find(node=>node.id===selectedId&&node.projectKey===activeKey&&!node.deletedAt)||null;
+  const mixedNativeSelection=multiSel.length>1&&(multiSel.some(id=>videoNodesStore.getNode(id))||multiSel.some(id=>id.startsWith("text-"))&&multiSel.some(id=>!id.startsWith("text-")));
   const selected = useMemo(
     () => active?.members.find((a) => a.id === selectedId) ?? null,
     [active, selectedId]
   );
+
+  // Restore only receipts present when this project opens; ordinary live submissions keep their existing placement flow.
+  useEffect(()=>{
+    if(!user||readOnly||works===null)return;
+    const owner=user.email,project=active?.key||"workspace",pending=canvasReceipts(sessionStorage,owner,project);
+    if(!pending.length)return;
+    let stopped=false,timer:ReturnType<typeof setTimeout>;
+    const sync=async()=>{for(const item of [...pending]){if(stopped)return;try{
+      if(generationOperationRef.current.has(item.receipt.nodeId))continue;
+      const result=await pollImagegen(item.receipt.id);if(stopped)return;
+      if(!["succeeded","failed","cancelled","needs_attention"].includes(result.status))continue;
+      if(result.status==="succeeded"&&!result.artifacts.length)throw new Error("结果暂未返回，请检查原任务");
+      let y=item.receipt.y;const fresh=result.artifacts.filter(a=>!worksRef.current?.some(w=>w.id===a.artworkId&&w.canvasX!=null&&w.canvasY!=null));
+      for(const a of fresh){const response=await privateFetchRaw("/api/artworks/position",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:a.artworkId,x:Math.round(item.receipt.x),y:Math.round(y)})});if(!response.ok)throw new Error("恢复结果位置保存失败");y+=a.height+NODE_LABEL_H+24;}
+      if(result.artifacts.length){const ids=result.artifacts.map(a=>a.artworkId),merged=await mergeWorks(ids);if(stopped)return;assertGenerationResultsPresent(ids,merged);if(fresh.length)pushAddUndoMany(fresh.map(a=>a.artworkId),merged);}
+      if(result.error)flashTip(result.error.message);
+      else {const warning=imageOutputWarningText(result.warnings);if(warning)flashTip(warning);}
+      if(result.status!=="needs_attention")clearCanvasReceipt(sessionStorage,item.key,item.receipt.id);
+      pending.splice(pending.indexOf(item),1);
+    }catch{/* Retain the ID across transient read failures; no POST is issued by recovery. */}}
+    if(!stopped&&pending.length)timer=setTimeout(sync,3000);};void sync();return()=>{stopped=true;clearTimeout(timer);};
+  },[user?.email,active?.key,readOnly,works===null]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function completeCanvasReceipt(jobId:string){if(!user||!jobId.startsWith("imagegen-"))return;for(const item of canvasReceipts(sessionStorage,user.email,active?.key||"workspace"))if(`imagegen-${item.receipt.id}`===jobId)clearCanvasReceipt(sessionStorage,item.key,item.receipt.id);}
 
   // 页面刷新/关闭后恢复画布视频任务：运行中恢复占位节点，后台完成后自动并回作品树。
   useEffect(() => {
@@ -3377,22 +3437,27 @@ export function CanvasClient() {
           !!node && (!activeKey || node.projectKey === activeKey)
       );
   }, [multiSel, textNodes, activeKey]);
-  useEffect(() => {
-    selectedIdRef.current = selectedId;
-  }, [selectedId]);
+  selectedIdRef.current = selectedId;
 
   const selectedGenerating = !!selectedId &&
     generationTasks.some(
-      (task) =>
+      (task) => (!task.failure || generationFailureBlocks(task.failure)) && (
         task.sourceId === selectedId ||
         task.operationKey === `node:${selectedId}` ||
-        task.operationKey === `retry:${selectedId}`
-    );
+        task.operationKey === `retry:${selectedId}`)
+    ) || (!!selectedId && pendNodes.some(node => (node.generating || generationFailureBlocks(node.generationFailure)) && node.operationKey === `node:${selectedId}`));
+  const selectedGenerationReview = generationTasks.find(task => generationFailureBlocks(task.failure) &&
+    (task.sourceId === selectedId || task.operationKey === `node:${selectedId}` || task.operationKey === `retry:${selectedId}`));
+  const selectedGenerationPendReview = pendNodes.find(node => generationFailureBlocks(node.generationFailure) && node.operationKey === `node:${selectedId}`);
+  const selectedGenerationFailure = selectedGenerationReview?.failure || selectedGenerationPendReview?.generationFailure;
+  const selectedGenerationCheck = selectedGenerationReview?.onCheck || selectedGenerationPendReview?.onGenerationCheck;
   // dock 的默认引用图就是当前节点本身：节点链表达真实执行顺序，下一节点应基于当前结果继续。
   // 若要否定当前结果并从原输入重做，使用显式“重做此图”动作生成同级新版本。
-  const dockRefs = useMemo<Artwork[]>(() => {
-    return selected ? [selected] : [];
-  }, [selected]);
+  const dockReferenceState = useMemo(() => {
+    try { return { references: canvasGenerationReferences(selected, active?.members ?? []), error: "" }; }
+    catch(error) { return { references: selected ? [selected] : [], error: error instanceof Error ? error.message : "参考图尚未同步" }; }
+  }, [selected, active?.members]);
+  const dockRefs = dockReferenceState.references;
   // 用户可在 dock 里"×"掉自动引用图(改用自己上传的);hiddenRefIds 随选中切换清空
   const [hiddenRefIds, setHiddenRefIds] = useState<string[]>([]);
   const visibleDockRefs = useMemo(
@@ -3497,9 +3562,9 @@ export function CanvasClient() {
           type: "art",
           position: pos,
           style: previewSize,
-          data: { id: task.id, pending: true, label: task.label, lightCanvas, ...previewSize,
+          data: { id: task.id, pending: true, label: task.failure ? generationFailureTitle(task.failure, locale === "en") : task.label, lightCanvas, ...previewSize,
             generationStage: task.stage, generationStartedAt: task.startedAt,
-            generationCount: task.count, generationCompleted: task.completed },
+            generationCount: task.count, generationCompleted: task.completed, generationFailure: task.failure, onGenerationCheck: task.onCheck },
           selectable: false,
           draggable: true,
         },
@@ -3513,7 +3578,8 @@ export function CanvasClient() {
           target: task.id,
           targetHandle: "in",
           type: "default",
-          animated: true,
+          animated: !task.failure,
+          selectable: false,
         },
       ];
     }
@@ -3526,6 +3592,7 @@ export function CanvasClient() {
         data: {
           ...(n.data as Record<string, unknown>),
           inChain: hasSel && chain.has(n.id),
+          inspectOriginal: n.id === selectedId && multiSel.length <= 1,
           lightCanvas,
       },
       className:
@@ -3566,6 +3633,8 @@ export function CanvasClient() {
           progress: p.progress,
           fileInfo: p.fileInfo,
           generating: p.generating,
+          generationFailure: p.generationFailure,
+          onGenerationCheck: p.onGenerationCheck,
           generationStage: p.generationStage,
           generationStartedAt: p.generationStartedAt,
           generationSize: p.generationSize,
@@ -3584,6 +3653,7 @@ export function CanvasClient() {
         if (!src) continue;
         displayEdges.push({
           id: `e-pend-${src}-${p.id}`,
+          selectable: !p.generating && !p.uploading,
           source: src,
           sourceHandle: "out",
           target: p.id,
@@ -3592,6 +3662,16 @@ export function CanvasClient() {
           data: { lit: false, dim: false },
         } as Edge);
       }
+    }
+    for(const videoNode of videoNodesStore.nodes.filter(node=>node.projectKey===activeKey)){
+      const task=videoTaskStore.tasks.find(task=>task.id===videoNode.lastTaskId),result=(works||[]).find(art=>art.id===(videoNode.displayResultId||videoNode.lastResultId)),locked=isNodeLocked(videoNode.id);
+      displayNodes.push({id:videoNode.id,type:"videoGeneration",position:{x:videoNode.x,y:videoNode.y},selected:videoNode.id===selectedId,draggable:!readOnly&&!locked,
+        style:{width:videoNode.width,height:videoNode.height},data:{node:videoNode,title:videoNode.title,prompt:videoNode.config.prompt,content:String(videoNode.revision),width:videoNode.width,height:videoNode.height,status:task?.status,progress:task?.progress,videoUrl:result?.videoUrl||(!videoNode.displayResultId?task?.videoUrl:undefined),
+          task,settings:settingsFor(videoNode.id),selected:videoNode.id===selectedId,lightCanvas,locked,readOnly,externalDock:true,resultUrl:result?.videoUrl||(!videoNode.displayResultId?task?.videoUrl:undefined),onEdit:openVideoEditor,onHistory:(id:string)=>setVideoHistoryId(id),onGenerate:openVideoEditor,onCancel:(id:string)=>{const current=videoNodesStore.nodes.find(node=>node.id===id);if(current?.lastTaskId)void videoTaskStore.cancel(current.lastTaskId).catch(error=>flashTip(error.message));},
+          onProcess:extractVideoToCanvas,onPrompt:async(id:string,prompt:string)=>{const current=videoNodesStore.nodes.find(node=>node.id===id);if(current)await patchVideoNode(id,{config:{...current.config,prompt}});},
+          onResize:(id:string,size:{x:number;y:number;width:number;height:number})=>{void patchVideoNode(id,size).catch(error=>flashTip(error.message));}}} as Node);
+      for(const input of videoNode.inputs){const source=input.nodeId.replace(/^(?:text|image|video|audio):/,"");if(!displayNodes.some(node=>node.id===source)&&!textNodes.some(node=>node.id===source)&&!videoNodesStore.nodes.some(node=>node.id===source))continue;
+        displayEdges.push({id:`e-video-${input.id}-${videoNode.id}`,source,sourceHandle:"out",target:videoNode.id,targetHandle:"in",type:"comet",data:{lit:false,dim:false}} as Edge);}
     }
     for (const textNode of textNodes.filter((node) => node.projectKey === activeKey)) {
       const expanded = expandedTextIds.has(textNode.id);
@@ -3658,6 +3738,27 @@ export function CanvasClient() {
         } as Edge);
       }
     }
+    // Restored automatic outputs keep their identity and links, while unset positions
+    // avoid the generator and existing mixed nodes even after task history is hidden.
+    const unpositionedResults = new Map<string, { x: number; y: number; width: number }>();
+    for (const videoNode of videoNodesStore.nodes.filter(node => node.projectKey === activeKey)) {
+      const task = videoTaskStore.tasks.find(task => task.id === videoNode.lastTaskId);
+      for (const id of new Set([videoNode.lastResultId, ...(task?.resultAssets.map(asset => asset.artworkId) || [])])) {
+        const art = works?.find(item => item.id === id);
+        if (id && art && art.canvasX == null && art.canvasY == null) unpositionedResults.set(id, videoNode);
+      }
+    }
+    if (unpositionedResults.size) {
+      const sizeOf = (node: Node) => ({ width: Number(node.style?.width) || Number(node.data.width) || 420, height: Number(node.style?.height) || Number(node.data.height) || 320 });
+      const occupied = displayNodes.filter(node => !unpositionedResults.has(node.id)).map(node => ({ ...node.position, ...sizeOf(node) }));
+      for (let index = 0; index < displayNodes.length; index++) {
+        const node = displayNodes[index], source = unpositionedResults.get(node.id);
+        if (!source) continue;
+        const size = sizeOf(node), position = placeGenerationPreview({ x: source.x + source.width + 96, y: source.y }, size, occupied);
+        displayNodes[index] = { ...node, position };
+        occupied.push({ ...position, ...size });
+      }
+    }
     // 防御:节点/边按 id 去重,并丢弃指向不存在节点的悬空边
     for (let index=0;index<displayNodes.length;index++) {
       const node=displayNodes[index];
@@ -3673,7 +3774,7 @@ export function CanvasClient() {
         const node = displayNodes[i], origin = origins.get(node.id), decoration = decorations.get(node.id);
         const artwork = active?.members.find(m => m.id === node.id);
         if (decoration) displayNodes[i] = { ...node, type: "workflowDecoration", zIndex: -50000 + i, connectable: false,
-          data: { ...node.data, image: artwork?.image || decoration.image, rotation: decoration.rotation, flipX: decoration.flipX, opacity: decoration.opacity,
+          data: { ...node.data, image: artwork?.image || decoration.image, intrinsicWidth: artwork?.width, intrinsicHeight: artwork?.height, rotation: decoration.rotation, flipX: decoration.flipX, opacity: decoration.opacity,
             missingAsset: artwork?.source === "workflow-placeholder", onFill: () => artwork && workflowCallbacksRef.current.replace(artwork) } };
         else if (origin) displayNodes[i] = { ...node, data: { ...node.data, workflowPresentation: origin,
           missingAsset: artwork?.source === "workflow-placeholder", onFill: () => artwork && workflowCallbacksRef.current.replace(artwork) } };
@@ -3690,7 +3791,11 @@ export function CanvasClient() {
     }
     // (React Flow 遇到重复 key 或悬空边会抛出 client-side exception → 白屏)
     const nSeen = new Set<string>();
-    const finalNodes = displayNodes.filter((n) =>
+    const finalNodes = displayNodes.map(node => node.type === "art" && !node.data.videoUrl && !node.data.pending ? {
+      ...node, data: { ...node.data, onCutout: (id: string) => { const art = worksRef.current?.find(item => item.id === id); if(art)void runCutout(art); },
+        cutoutBusy: pendNodes.some(pend => pend.operationKey === `node:${node.id}` && pend.generating && !pend.generationFailure) || generationTasks.some(task => task.sourceId === node.id && !task.failure),
+        cutoutBlocked: !cutoutCatalog || !!cutoutCatalogError || cutoutCatalog.available === false || generationOperationRef.current.has(`node:${node.id}`) || pendNodes.some(pend => pend.operationKey === `node:${node.id}` && generationFailureBlocks(pend.generationFailure)) || generationTasks.some(task => task.sourceId === node.id && generationFailureBlocks(task.failure)) }
+    } : node).filter((n) =>
       nSeen.has(n.id) ? false : (nSeen.add(n.id), true)
     );
     const nIds = nSeen;
@@ -3710,6 +3815,8 @@ export function CanvasClient() {
     nodes,
     edges,
     generationTasks,
+    locale,
+    multiSel,
     selectedId,
     selectedPendId,
     selectedTextId,
@@ -3722,33 +3829,31 @@ export function CanvasClient() {
     nodeSettings,
     nodeSettingsReady,
     readOnly,
+    cutoutCatalog, cutoutCatalogError,
     workflowManifests,
+    videoNodesStore.nodes,videoTaskStore.tasks,works,extractVideoToCanvas,
   ]);
 
   // 受控节点状态(支持拖拽);仅当底层数据/位置真正变化时重新灌入,拖拽过程中不重置。
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  useEffect(()=>{
+    const pending=pendingNodeSelectionRef.current;if(!pending)return;
+    if(pending.owner!==user?.email.toLowerCase()){pendingNodeSelectionRef.current=null;return;}
+    if(pending.projectKey!==activeKey||!pending.ids.every(id=>rfNodes.some(node=>node.id===id)))return;
+    pendingNodeSelectionRef.current=null;const ids=new Set(pending.ids);setRfNodes(current=>current.map(node=>({...node,selected:ids.has(node.id)})));
+  },[rfNodes,activeKey,user?.email,setRfNodes]);
+
   function selectWorkflowGroup(ids: string[]) {
     setSelectedId(null); setSelectedTextId(null); setSelectedPendId(null);
     setRfNodes(current => current.map(node => ({ ...node, selected: ids.includes(node.id) })));
     setMultiSel(ids);
   }
-  const previewRevealedRef = useRef(new Set<string>());
-  useEffect(() => {
-    const previews = rfNodes.filter(node => node.data.pending || node.data.generating);
-    const keys = previews.map(node => `${node.id}:${node.data.generationStartedAt ?? "restored"}`);
-    const unseen = previews.filter((_, index) => !previewRevealedRef.current.has(keys[index]));
-    previewRevealedRef.current = new Set(keys);
-    if (!unseen.length || !rfRef.current) return;
-    // Reveal once per submission. Polling and dragging must not keep moving the camera.
-    const sourceIds = generationTasks.filter(task => unseen.some(node => node.id === task.id)).map(task => task.sourceId);
-    void rfRef.current.fitView({ nodes: [...sourceIds, ...unseen.map(node => node.id)].map(id => ({ id })),
-      padding: 0.24, maxZoom: rfRef.current.getViewport().zoom, duration: 240 });
-  }, [rfNodes, generationTasks]);
-  const nodesSig = displayNodes
+  // 后台占位出现不移动镜头；用户正在其他节点工作时仍保留当前视野。
+  const nodesSig = useMemo(() => displayNodes
     .map(
       (n) =>
-        `${JSON.stringify([n.data.image,n.data.videoUrl,n.data.missingAsset,n.data.workflowPresentation,n.data.title,n.data.prompt,n.data.content])}:${JSON.stringify([n.data.generationStage, n.data.generationStartedAt, n.data.generationCount, n.data.generationCompleted, n.data.generationSize, n.data.generationKind])}:${JSON.stringify((n.data as {settings?:CanvasNodeSettings}).settings)}:${n.draggable}:${n.zIndex}:${n.id}:${Math.round(n.position.x)}:${Math.round(n.position.y)}:${
+        `${JSON.stringify([n.data.inspectOriginal,n.data.image,n.data.videoUrl,n.data.missingAsset,n.data.workflowPresentation,n.data.title,n.data.prompt,n.data.content,n.data.cutoutBusy,n.data.cutoutBlocked])}:${JSON.stringify([n.data.generationFailure,n.data.generationStage, n.data.generationStartedAt, n.data.generationCount, n.data.generationCompleted, n.data.generationSize, n.data.generationKind])}:${JSON.stringify((n.data as {settings?:CanvasNodeSettings}).settings)}:${n.draggable}:${n.zIndex}:${n.id}:${Math.round(n.position.x)}:${Math.round(n.position.y)}:${
           (n.data as { pending?: boolean }).pending ? 1 : 0
         }:${(n.data as { inChain?: boolean }).inChain ? 1 : 0}:${n.className ?? ""}:${
           Math.round((n.data as { progress?: number }).progress ?? -1)
@@ -3766,42 +3871,58 @@ export function CanvasClient() {
           .map((reference) => reference.id)
           .join(",")}`
     )
-    .join("|");
-  const edgesSig = displayEdges
+    .join("|"), [displayNodes]);
+  const edgesSig = useMemo(() => displayEdges
     .map(
       (e) =>
         `${e.id}:${(e.data as { lit?: boolean })?.lit ? 1 : 0}:${
           (e.data as { dim?: boolean })?.dim ? 1 : 0
         }`
     )
-    .join("|");
+    .join("|"), [displayEdges]);
   useEffect(() => {
     // 数据刷新（如批量标记）时继承 React Flow 当前选择，不从 multiSel 反向灌入，
     // 避免 selected 与 onSelectionChange 互相触发造成 React #185 无限更新。
     setRfNodes((current) => {
-      const selectedById = new Map(
-        current.map((node) => [node.id, Boolean(node.selected)])
-      );
+      const currentById = new Map(current.map(node => [node.id, node]));
       return displayNodes.map((node) => ({
         ...node,
-        selected: selectedById.get(node.id) ?? false,
+        ...canvasNodePosition(node, currentById.get(node.id)),
+        selected: currentById.get(node.id)?.selected ?? false,
+        // 同尺寸数据更新不会触发 ResizeObserver。保留已有测量，避免任务阶段刷新后
+        // React Flow 将其余节点永久设为 visibility:hidden，导致整张画布无法交互。
+        // Offscreen fixed-size nodes must participate in the initial fit, or
+        // virtualization can strand them outside the only measured viewport.
+        measured: currentById.get(node.id)?.measured ?? knownCanvasNodeMeasurement(node.style),
       }));
     });
-    setRfEdges(displayEdges);
+    setRfEdges((current) => {
+      const selected = new Set(current.filter(edge => edge.selected).map(edge => edge.id));
+      return displayEdges.map(edge => ({ ...edge, selected: edge.selectable !== false && selected.has(edge.id) }));
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodesSig, edgesSig]);
 
   function clearCanvasSelection(exitBoxMode = false) {
     setMultiSel([]);
+    setSelectedEdge(null);
+    setRfEdges(current => current.map(edge => edge.selected ? { ...edge, selected: false } : edge));
     setRfNodes((current) =>
       current.map((node) => (node.selected ? { ...node, selected: false } : node))
     );
     if (exitBoxMode) setCanvasTool("move");
   }
 
+  useEffect(() => {
+    setSelectedEdge(null);
+    setRfEdges(current => current.map(edge => edge.selected ? { ...edge, selected: false } : edge));
+  }, [activeKey, user?.email, setRfEdges]);
+
   function applyArtworkSelection(ids: string[]) {
+    setSelectedEdge(null);
+    setRfEdges(current => current.map(edge => edge.selected ? { ...edge, selected: false } : edge));
     const valid = new Set(
-      ids.filter((id) => active?.members.some((item) => item.id === id))
+      ids.filter((id) => active?.members.some((item) => item.id === id)||videoNodesStore.nodes.some(node=>node.id===id&&node.projectKey===activeKey)||textNodesRef.current.some(node=>node.id===id&&node.projectKey===activeKey))
     );
     const next = Array.from(valid);
     setMultiSel(next);
@@ -3809,8 +3930,9 @@ export function CanvasClient() {
       current.map((node) => ({ ...node, selected: valid.has(node.id) }))
     );
     setSelectedPendId(null);
-    setSelectedTextId(null);
-    setSelectedId(next.length === 1 ? next[0] : null);
+    const onlyText=next.length===1&&textNodesRef.current.some(node=>node.id===next[0]);
+    setSelectedTextId(onlyText?next[0]:null);
+    setSelectedId(next.length===1&&!onlyText?next[0]:null);
   }
 
   function toggleArtworkBatchSelection(nodeId: string, base = multiSel) {
@@ -3820,149 +3942,17 @@ export function CanvasClient() {
     applyArtworkSelection(Array.from(next));
   }
 
-  // 选中节点在画布坐标系里的屏幕位置；真实图片按原像素尺寸参与停靠计算。
-  const nodeScreen = useMemo<
-    { left: number; top: number; bottom: number; cx: number } | undefined
-  >(() => {
-    // 当前用于停靠上下面板的节点:真实选中节点优先,否则选中的空白节点
-    const anchorId = selectedId ?? selectedPendId ?? selectedTextId;
-    if (!anchorId) return undefined;
-    const selNode = rfNodes.find((n) => n.id === anchorId);
-    if (!selNode) return undefined;
-    const z = viewport.zoom || 1;
-    const left = selNode.position.x * z + viewport.x;
-    const top = selNode.position.y * z + viewport.y;
-    const size = flowNodeSize(selNode);
-    return { left, top, bottom: top + size.height * z, cx: left + (size.width * z) / 2 };
-  }, [selectedId, selectedPendId, selectedTextId, rfNodes, viewport]);
-
-  // 画布悬浮层需要避开左上项目 chrome、窄屏第二行右上操作区和左下视图工具条。
-  // 这里统一定义安全区，避免 Dock 在低高度窗口退化成 top:8 后盖住导航/账户操作。
-  const overlaySafeArea = useMemo(
-    () => ({
-      left: 8,
-      right: 8,
-      top: canvasSize.width > 0 && canvasSize.width < 768 ? 108 : 64,
-      // 窄屏主工具栏位于视图控制条上方，需要同时避开两层底部控件。
-      bottom: canvasSize.width > 0 && canvasSize.width < 1000 ? 128 : 84,
-    }),
-    [canvasSize.width]
-  );
-
-  // dock 宽度随可用画布收缩；高分屏、Windows 缩放和窄窗口都以真实 CSS 像素重新布局。
-  const preferredDockWidth = 820;
-  const dockWidth = canvasSize.width
-    ? Math.max(
-        1,
-        Math.min(
-          preferredDockWidth,
-          canvasSize.width - overlaySafeArea.left - overlaySafeArea.right
-        )
-      )
-    : preferredDockWidth;
-  // 节点中心 x(夹取到画布内,使最宽的 dock 不出界);工具条也用这个中心 → 上下对齐。
-  const anchorCenterX = useMemo<number | undefined>(() => {
-    if (!nodeScreen) return undefined;
-    const cw = canvasSize.width;
-    const HALF = dockWidth / 2;
-    let cx = nodeScreen.cx;
-    if (cw) {
-      cx = Math.max(
-        HALF + overlaySafeArea.left,
-        Math.min(cx, cw - HALF - overlaySafeArea.right)
-      );
-      // 低高度宽窗口中，尽量把 Dock 推到左下视图工具条右侧。这样可以安全使用
-      // 更低的 bottom inset，为 Dock + 节点工具条 + 节点主体腾出完整纵向空间。
-      const viewToolbarClearance = 232;
-      const maxDockLeft = cw - dockWidth - overlaySafeArea.right;
-      if (
-        canvasSize.height > 0 &&
-        canvasSize.height < 680 &&
-        maxDockLeft >= viewToolbarClearance
-      ) {
-        cx = Math.max(cx, viewToolbarClearance + HALF);
-      }
-    }
-    return cx;
-  }, [nodeScreen, canvasSize.width, canvasSize.height, dockWidth, overlaySafeArea]);
-
-  // 底部生成器:节点正下方,中心对齐 anchorCenterX
-  const preferredDockStyle = useMemo<
-    { left: number; top: number; width: number; maxHeight?: number } | undefined
-  >(() => {
-    if (!nodeScreen || anchorCenterX == null) return undefined;
-    const ch = canvasSize.height;
-    const left = anchorCenterX - dockWidth / 2;
-    if (!ch) return { left, top: nodeScreen.bottom + 14, width: dockWidth };
-    const safeTop = overlaySafeArea.top;
-    // 左下视图工具条只占约 216px 宽；Dock 与它横向不相交时保留普通 8px
-    // 即可，避免在宽屏无谓压缩用户手动扩展的提示词编辑区。
-    // 主工具栏常驻底部；所有生成 Dock 都要预留其高度，不能再依赖“选中时隐藏工具栏”。
-    const bottomInset = overlaySafeArea.bottom;
-    const safeBottom = Math.max(safeTop + 120, ch - bottomInset);
-    // The image action bar is 49.5px in Chromium. When it is clamped to the
-    // top safe area (notably 390px wide screens), the node itself can sit
-    // underneath it, so positioning the Dock from the node bottom alone lets
-    // the two overlays overlap. Reserve the rendered toolbar plus an 8px gap.
-    const topbarHeight = 50;
-    const topbarTop = Math.max(safeTop, nodeScreen.top - topbarHeight - 12);
-    const belowTop = Math.max(
-      nodeScreen.bottom + 14,
-      topbarTop + topbarHeight + 8
-    );
-    const belowSpace = Math.max(0, safeBottom - belowTop);
-    const nodeToolbarReserve = 70;
-    const aboveBottom = nodeScreen.top - nodeToolbarReserve;
-    const aboveSpace = Math.max(0, aboveBottom - safeTop);
-    const preferredHeight = selectedTextId ? 360 : 310;
-    const minimumComfort = selectedTextId
-      ? canvasSize.width < 480
-        ? 240
-        : 218
-      : 220;
-    // 优先选择能容纳完整自适应输入区的一侧；两侧都不足时选择空间更大的一侧。
-    const useBelow =
-      belowSpace >= preferredHeight ||
-      (belowSpace >= minimumComfort && belowSpace >= aboveSpace);
-    if (useBelow) {
-      return {
-        left,
-        top: Math.max(safeTop, belowTop),
-        width: dockWidth,
-        maxHeight: Math.max(120, belowSpace),
-      };
-    }
-    if (aboveSpace >= minimumComfort) {
-      // The top is computed from this height. Allowing the panel to grow beyond
-      // it puts a long prompt/footer inside the action bar above the node.
-      const maxHeight = Math.min(preferredHeight, aboveSpace);
-      return {
-        left,
-        top: Math.max(safeTop, aboveBottom - Math.min(preferredHeight, maxHeight)),
-        width: dockWidth,
-        maxHeight,
-      };
-    }
-
-    // 两侧都放不下时退化为画布内底部 sheet。它始终位于安全区内，
-    // 不再覆盖顶部项目 chrome，也不会压住左下视图工具条。
-    const availableHeight = Math.max(120, safeBottom - safeTop);
-    const sheetHeight = Math.min(preferredHeight, availableHeight);
-    return {
-      left,
-      top: Math.max(safeTop, safeBottom - sheetHeight),
-      width: dockWidth,
-      maxHeight: sheetHeight,
-    };
-  }, [
-    nodeScreen,
-    anchorCenterX,
-    canvasSize.width,
-    canvasSize.height,
-    dockWidth,
-    selectedTextId,
-    overlaySafeArea,
-  ]);
+  // Geometry is shared by render and live gestures; docks follow every transform without rerendering the editor.
+  function selectedNodeScreen(vp: {x:number;y:number;zoom:number}):NodeScreen|undefined {
+    const anchorId=selectedId??selectedPendId??selectedTextId;
+    const node=anchorId?rfNodes.find(n=>n.id===anchorId):undefined;
+    if(!node)return undefined;
+    const z=vp.zoom||1,size=flowNodeSize(node),left=node.position.x*z+vp.x,top=node.position.y*z+vp.y;
+    return {left,top,bottom:top+size.height*z,cx:left+size.width*z/2};
+  }
+  const nodeScreen=selectedNodeScreen(viewportRef.current);
+  const overlaySafeArea=useMemo(()=>canvasOverlaySafeArea(canvasSize),[canvasSize.width]);
+  const {dock:dockStyle,toolbar:topbarStyle}=canvasDockLayout({nodeScreen,canvasSize,dockMetrics,selectedTextId,textComposerExpanded,readOnly,nodeTitleHeight:selectedVideo||selected?.videoUrl?38:0});
 
   // 窗口缩放、分屏、旋转或切换选中节点时，React Flow 会保留旧 viewport，可能让
   // 新锚点留在安全区外。尺寸或锚点变化时做最小平移；拖动同一节点不会触发，
@@ -4010,7 +4000,7 @@ export function CanvasClient() {
         ? 240
         : 218
       : 220;
-    const stackedSafeTop = overlaySafeArea.top + estimatedDockHeight + 70;
+    const stackedSafeTop = overlaySafeArea.top + estimatedDockHeight + 70 + (selectedVideo ? 38 : 0);
 
     let dx = 0;
     let dy = 0;
@@ -4049,35 +4039,8 @@ export function CanvasClient() {
     ctxMenu,
   ]);
 
-  // 顶部图像工具条:尽量锚定节点中心，但按自身宽度独立夹取。
-  // Dock 在低高度宽屏会为左下视图工具条向右平移；若工具条复用 Dock 中心，
-  // 1093×614 下 1077px 宽的操作条会被推到 x=103.5..1180.5 而越出视口。
-  const preferredTopbarStyle = useMemo<{ left: number; top: number } | undefined>(() => {
-    if (!nodeScreen) return undefined;
-    const TBAR_H = 46;
-    const cw = canvasSize.width;
-    const availableWidth = Math.max(
-      1,
-      cw - overlaySafeArea.left - overlaySafeArea.right
-    );
-    const renderedWidth = Math.min(dockMetrics.toolbarWidth || 1088, availableWidth);
-    const half = renderedWidth / 2;
-    const left = cw
-      ? Math.max(
-          overlaySafeArea.left + half,
-          Math.min(
-            nodeScreen.cx,
-            cw - overlaySafeArea.right - half
-          )
-        )
-      : nodeScreen.cx;
-    const top = Math.max(overlaySafeArea.top, nodeScreen.top - TBAR_H - 12);
-    return { left, top };
-  }, [nodeScreen, canvasSize.width, overlaySafeArea, dockMetrics.toolbarWidth]);
-
-  // Measure border boxes, not animated transforms. Prompt growth, wrapped chips,
   // scrollbars, zoom and selection changes all share the same collision resolver.
-  const docksReady = !!preferredDockStyle && !!preferredTopbarStyle;
+  const docksReady = !!dockStyle && !!topbarStyle;
   useLayoutEffect(() => {
     if (!docksReady) return;
     const dock = selectedTextId ? textComposerDockRef.current : panelRef.current;
@@ -4094,23 +4057,24 @@ export function CanvasClient() {
     return () => observer.disconnect();
   }, [docksReady, canvasSize.width, canvasSize.height, selectedId, selectedPendId, selectedTextId, selectedBatchArts.length, selectedTextBatchNodes.length, readOnly, browsing, textComposerExpanded]);
 
-  const { dock: dockStyle, toolbar: topbarStyle } = useMemo(() => {
-    if (!preferredDockStyle || !preferredTopbarStyle || !canvasSize.height || readOnly) {
-      return { dock: preferredDockStyle, toolbar: preferredTopbarStyle };
+  function updateLiveViewport(vp:{x:number;y:number;zoom:number}) {
+    const label=zoomPercentLabel(vp.zoom);
+    if(zoomLabelRef.current)zoomLabelRef.current.textContent=label;
+    zoomButtonRef.current?.setAttribute("aria-label",`${t("canvas.toolbar.zoom")} ${label}`);
+    if(zoomInputRef.current&&document.activeElement!==zoomInputRef.current)zoomInputRef.current.value=zoomPercentInput(vp.zoom);
+    const screen=selectedNodeScreen(vp);
+    if(!screen)return;
+    const layout=canvasDockLayout({nodeScreen:screen,canvasSize,dockMetrics,selectedTextId,textComposerExpanded,readOnly,nodeTitleHeight:selectedVideo||selected?.videoUrl?38:0});
+    const dock=selectedTextId?textComposerDockRef.current:panelRef.current;
+    if(dock&&layout.dock){
+      if(!(textComposerExpanded&&selectedTextId))dock.style.left=layout.dock.left+'px';
+      dock.style.top=layout.dock.top+'px';
+      dock.style.maxHeight=layout.dock.maxHeight==null?'':layout.dock.maxHeight+'px';
+      if(selectedTextId)dock.style.minHeight=Math.min(218,layout.dock.maxHeight??218)+'px';
     }
-    return separateCanvasDocks({
-      dock: textComposerExpanded && selectedTextId
-        ? { ...preferredDockStyle, top: overlaySafeArea.top, maxHeight: canvasSize.height - overlaySafeArea.bottom - overlaySafeArea.top }
-        : preferredDockStyle,
-      toolbar: preferredTopbarStyle,
-      dockHeight: textComposerExpanded && selectedTextId
-        ? canvasSize.height - overlaySafeArea.bottom - overlaySafeArea.top
-        : dockMetrics.dockHeight || (selectedTextId ? 360 : 310),
-      toolbarHeight: dockMetrics.toolbarHeight,
-      safeTop: overlaySafeArea.top,
-      safeBottom: canvasSize.height - overlaySafeArea.bottom,
-    });
-  }, [preferredDockStyle, preferredTopbarStyle, canvasSize.height, readOnly, dockMetrics, selectedTextId, textComposerExpanded, overlaySafeArea]);
+    if(nodeToolbarRef.current&&layout.toolbar){nodeToolbarRef.current.style.left=layout.toolbar.left+'px';nodeToolbarRef.current.style.top=layout.toolbar.top+'px';}
+    if(nodeRenamePositionRef.current){nodeRenamePositionRef.current.style.left=screen.cx+'px';nodeRenamePositionRef.current.style.top=Math.max(8,screen.top-40)+'px';}
+  }
 
   // 重命名节点:本地改标题 + 落库(节点标签 = 作品 title)
   async function saveNodeRename() {
@@ -4118,6 +4082,8 @@ export function CanvasClient() {
     const name = nodeRenameValue.trim();
     setRenamingNodeId(null);
     if (!id || !user || readOnly || !name || isNodeLocked(id)) return;
+    const videoNode=videoNodesStore.getNode(id);
+    if(videoNode){if(videoNode.title!==name)try{await patchVideoNode(id,{title:name});}catch(error){flashTip(error instanceof Error?error.message:t("canvas.genFail"));}return;}
     const textNode = textNodes.find((node) => node.id === id);
     if (textNode) {
       if (textNode.title === name) return;
@@ -4234,25 +4200,21 @@ export function CanvasClient() {
     }
   }
 
-  // 选中节点变化时:Fuser 式——新提示词框留空(只读管理员视图才显示该图原提示词供查看);
-  // 比例/风格沿用该节点作默认。「基于上一级重做」会用 carryPromptRef 把上一版提示词带过来。
+  // Prompt/ratio are synchronously node-scoped drafts. Only ephemeral dock UI
+  // resets on selection; never overwrite unsent text with artwork metadata.
   useEffect(() => {
-    const carried = carryPromptRef.current;
-    carryPromptRef.current = null;
-    // 预填该节点自己的提示词(可编辑),便于"看着配方改一改再生成";有 carry 的优先用 carry
-    setEditPrompt(carried ?? selected?.prompt ?? "");
-    const nextRatio = normalizeCanvasRatio(selected?.ratio);
-    setGenRatio(nextRatio); // 默认自适应
-
     setGenStyle(selected?.style || GENERATION_STYLES[0]);
-    setGenerationMode("standard");
+    // Blank-node creation/workflows set their mode explicitly in the event.
+    if (selected?.id) setGenerationMode("standard");
     setRatioMenuOpen(false);
     setGenError(null);
     setExtraFiles([]);
     setExtraPreviews([]);
-    setHiddenRefIds([]); // 切换节点:恢复显示自动引用图
+    setHiddenRefIds([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected?.id]);
+  }, [imageDraft.key, selected?.id, selectedPendId, activeKey, readOnly]);
+
+  useEffect(() => { setGenError(null); }, [selectedPendId]);
 
   // 拉线「生成衍生图」建好空白节点后:把光标落进提示词框,引导用户写改动
   useEffect(() => {
@@ -4268,13 +4230,15 @@ export function CanvasClient() {
 
   // 整表重拉(仅初次加载 / 兜底用)。日常增删改用下面的局部更新,省 egress。
   async function refetchWorks(): Promise<Artwork[]> {
+    const account=canvasAccountRef.current;
     const em = targetEmail || user?.email;
     if (!em) return works ?? [];
     try {
       const r = await fetch(`/api/account?email=${encodeURIComponent(em)}`, {
-        headers: await authHeader(),
+        headers: await authHeader(), cache: "no-store",
       });
-      const d = await r.json();
+      const d = await expectJsonOk(r, t("canvas.importSyncFailed"));
+      if(account!==canvasAccountRef.current)return [];
       const arr = (d?.artworks ?? []) as Artwork[];
       setWorks(arr);
       return arr;
@@ -4286,9 +4250,11 @@ export function CanvasClient() {
   // 只补指定 id 的几行(创建/连线后):取代整表重拉。返回更新后的 works(供调用方用)。
   // 失败时兜底走整表重拉,保证数据最终一致。
   async function mergeWorks(ids: string[]): Promise<Artwork[]> {
+    const account=canvasAccountRef.current;
     const em = targetEmail || user?.email;
     const valid = ids.filter(Boolean);
     if (!em || valid.length === 0) return works ?? [];
+    invalidateBrowserData(em);
     try {
       const r = await privateFetchRaw(
         `/api/artworks/get?email=${encodeURIComponent(em)}&ids=${valid
@@ -4297,20 +4263,23 @@ export function CanvasClient() {
         { cache: "no-store" }
       );
       const d = await expectJsonOk(r, t("canvas.genFail"));
+      if(account!==canvasAccountRef.current)return [];
       const fetched = (d?.artworks ?? []) as Artwork[];
-      if (fetched.length === 0) return works ?? [];
-      let merged = fetched;
+      if (fetched.length === 0) return refetchWorks();
+      const snapshot = new Map((worksRef.current ?? []).map(art => [art.id, art]));
+      for (const art of fetched) snapshot.set(art.id, art);
+      const merged = Array.from(snapshot.values()).sort((a,b)=>(b.createdAt||"").localeCompare(a.createdAt||""));
       setWorks((current) => {
         const map = new Map((current ?? []).map((w) => [w.id, w]));
         for (const a of fetched) map.set(a.id, a);
-        merged = Array.from(map.values()).sort((a, b) =>
+        return Array.from(map.values()).sort((a, b) =>
           (b.createdAt || "").localeCompare(a.createdAt || "")
         );
-        return merged;
       });
       return merged;
     } catch {
       // 单行补取失败 → 兜底整表重拉,确保不漏数据
+      if(account!==canvasAccountRef.current)return [];
       return refetchWorks();
     }
   }
@@ -4378,6 +4347,102 @@ export function CanvasClient() {
   }
 
   // 生成核心:以某节点为底图(图生图)+ 提示词 → 新图作为其子节点。
+  function reserveGenerationPosition(taskId: string, preferred: CanvasPoint, size: {width:number;height:number}, existing?: CanvasPoint) {
+    const occupied = (rfRef.current?.getNodes() ?? rfNodes).map(node => ({ ...node.position, ...flowNodeSize(node) }));
+    for (const [id, position] of Object.entries(generationTaskPosRef.current)) {
+      occupied.push({ ...position, ...(generationTaskSizeRef.current[id] ?? generationPlaceholderSize("auto")) });
+    }
+    const position = generationPositionForTask(existing, preferred, size, occupied);
+    generationTaskSizeRef.current[taskId] = size;
+    generationTaskPosRef.current[taskId] = position;
+    return position;
+  }
+
+  function livePendingPosition(id: string, fallback: CanvasPoint): CanvasPoint {
+    const pending = pendNodesRef.current.find(node => node.id === id);
+    return rfRef.current?.getNode(id)?.position ?? (pending ? {x:pending.x,y:pending.y} : fallback);
+  }
+
+  function rememberGenerationDrag(id: string, position: CanvasPoint, saveReceipt = false, operationKey?: string) {
+    const task = generationTasks.find(task => task.id === id);
+    if (id.startsWith("task-")) generationTaskPosRef.current[id] = { ...position };
+    else if (id.startsWith("pend-")) pendNodesRef.current = pendNodesRef.current.map(node => node.id === id ? { ...node, ...position } : node);
+    const retained = editTaskStateRef.current.get(id);
+    if (retained) editTaskStateRef.current.set(id, { ...retained, node: { ...retained.node, ...position } });
+    if (!saveReceipt || !user) return;
+    try { moveCanvasReceipt(sessionStorage, user.email, active?.key || "workspace", operationKey || task?.operationKey || `pend:${id}`, position); } catch { /* best effort, no resubmission */ }
+  }
+
+  async function checkGenerationReceipt(context: {
+    jobId: string; taskId?: string; pendId?: string; sourceId?: string; operationKey: string;
+    position: { x: number; y: number }; account: string; project: string | null; endpoint?: "aplus";
+  }) {
+    const current = () => context.account === canvasAccountRef.current && context.project === (activeProjectRef.current?.key || null);
+    if (!current() || generationChecksRef.current.has(context.jobId)) return;
+    generationChecksRef.current.add(context.jobId);
+    const show = (failure: GenerationFailure) => {
+      if (!current()) return;
+      if (context.pendId ? selectedPendIdRef.current === context.pendId : selectedIdRef.current === context.sourceId) setGenError(generationFailureMessage(failure));
+      setGenerationTasks(tasks => tasks.map(task => task.id === context.taskId ? { ...task, failure } : task));
+      setPendNodes(nodes => nodes.map(node => node.id === context.pendId ? { ...node, generationFailure: failure, generating: false } : node));
+      if (!generationFailureBlocks(failure)) generationOperationRef.current.delete(context.operationKey);
+    };
+    try {
+      const response = await fetch(`/api/${context.endpoint || "generate-image"}?job=${encodeURIComponent(context.jobId)}`, { cache: "no-store", headers: await authHeader(), signal: AbortSignal.timeout(20_000) });
+      let result = await readJsonSafe(response);
+      if (context.endpoint === "aplus") result.images = (result.shots || []).filter((shot: {status?: string;id?: string;url?: string}) => shot.status === "done" && shot.id && shot.url);
+      if (!current()) return;
+      if (!response.ok) throw new Error(result.error || "任务状态暂未读取到，请稍后检查");
+      if(result.recoveryAvailable&&context.jobId.startsWith("imagegen-")&&current()){
+        const restored=await privateFetchRaw("/api/imagegen/recover-delivery",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({operationId:context.jobId.slice(9)}),signal:AbortSignal.timeout(30_000)});
+        await expectJsonOk(restored,"原结果恢复未完成，请稍后检查");
+        if(!current())return;
+        const refreshed=await fetch(`/api/generate-image?job=${encodeURIComponent(context.jobId)}`,{cache:"no-store",headers:await authHeader(),signal:AbortSignal.timeout(20_000)});
+        result=await readJsonSafe(refreshed);if(!refreshed.ok)throw new Error("原任务状态暂未读取到，请稍后检查");
+        if(!current())return;
+      }
+      if (result.user) applyServerUser(result.user);
+      if (result.status === "done" || result.status === "error" && result.images?.some((image: {id?: string;url?: string}) => image.id && image.url)) {
+        const images = (result.images || []).filter((image: {id?: string;url?: string}) => image.id && image.url) as GeneratedResult[];
+        const live = context.pendId ? rfRef.current?.getNode(context.pendId)?.position : context.taskId ? generationTaskPosRef.current[context.taskId] : undefined;
+        const position = live || context.position;
+        let y = position.y;
+        for (const image of images) {
+          if (!current()) return;
+          const save = await privateFetchRaw("/api/artworks/position", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: image.id, x: Math.round(position.x), y: Math.round(y) }) });
+          await expectJsonOk(save, t("canvas.saveFailed")); y += (image.height || 110) + NODE_LABEL_H + 24;
+        }
+        if (!current()) return;
+        const ids = images.map(image => image.id), fresh = await mergeWorks(ids);
+        if (!current()) return;
+        assertGenerationResultsPresent(ids, fresh);
+        if (context.pendId && !context.project && selectedPendIdRef.current === context.pendId) pendingNodeRef.current = ids[0];
+        const newlyLoaded = ids.filter(id => !worksRef.current?.some(art => art.id === id));
+        if (newlyLoaded.length) pushAddUndoMany(newlyLoaded, fresh);
+        if (result.status === "error") {
+          const uncertain = result.reviewRequired || result.operationStatus === "needs_attention";
+          show({ kind: uncertain ? "uncertain" : "failed", message: result.error || "部分结果已保留，请检查本次任务", jobId: context.jobId });
+          if (!uncertain) completeCanvasReceipt(context.jobId);
+          return;
+        }
+        completeCanvasReceipt(context.jobId);
+        const warning=imageOutputWarningText(result.warnings);if(warning)flashTip(warning);
+        if (context.pendId ? selectedPendIdRef.current === context.pendId : selectedIdRef.current === context.sourceId) setGenError(null);
+        setGenerationTasks(tasks => tasks.filter(task => task.id !== context.taskId));
+        setPendNodes(nodes => nodes.filter(node => node.id !== context.pendId));
+        setSelectedPendId(id => id === context.pendId ? null : id);
+        generationOperationRef.current.delete(context.operationKey);
+        if (context.taskId) { delete generationTaskPosRef.current[context.taskId]; delete generationTaskSizeRef.current[context.taskId]; }
+      } else if (result.status === "error" && !result.reviewRequired && result.operationStatus !== "needs_attention") {
+        show({ kind: "failed", message: result.error || "本次生成未完成，提示词已保留", jobId: context.jobId });
+        completeCanvasReceipt(context.jobId);
+      } else show({ kind: "uncertain", message: result.error || "原任务仍在处理中，请稍后再次检查", jobId: context.jobId });
+    } catch (error) {
+      show({ kind: "uncertain", message: error instanceof Error && ["TimeoutError","AbortError"].includes(error.name)
+        ? "检查超时，原任务已保留，可稍后再次检查" : error instanceof Error ? error.message : "任务状态暂未读取到，请稍后检查", jobId: context.jobId });
+    } finally { generationChecksRef.current.delete(context.jobId); }
+  }
+
   async function runGen(
     source: Artwork,
     prompt: string,
@@ -4398,8 +4463,8 @@ export function CanvasClient() {
       operationKey?: string;
       taskLabel?: string;
       taskOffset?: number;
-      selectOnComplete?: boolean;
       userPrompt?: string;
+      isCurrent?: () => boolean;
     }
   ): Promise<GeneratedResult[]> {
     if (readOnly || !user) return [];
@@ -4410,7 +4475,7 @@ export function CanvasClient() {
     if (generationOperationRef.current.has(operationKey)) return [];
     generationOperationRef.current.add(operationKey);
     const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const sourceNode = rfNodes.find((node) => node.id === source.id);
+    const sourceNode = rfRef.current?.getNode(source.id) ?? rfNodes.find((node) => node.id === source.id);
     const siblingTaskCount = generationTasks.filter(
       (task) => task.sourceId === source.id
     ).length;
@@ -4424,10 +4489,13 @@ export function CanvasClient() {
             (opts?.taskOffset ?? siblingTaskCount) * (previewSize.height + NODE_LABEL_H + 24),
         }
       : { x: 0, y: 0 };
-    const taskPosition = placeGenerationPreview(preferredPosition, previewSize, rfNodes.map(node => ({ ...node.position, ...flowNodeSize(node) })));
-    generationTaskPosRef.current[taskId] = taskPosition;
+    const replacedFailures = generationTasks.filter(task => task.operationKey === operationKey && task.failure && !generationFailureBlocks(task.failure));
+    const lastFailure = replacedFailures[replacedFailures.length - 1];
+    const retryPosition = lastFailure ? generationTaskPosRef.current[lastFailure.id] || lastFailure.position : undefined;
+    for (const failed of replacedFailures) { delete generationTaskPosRef.current[failed.id]; delete generationTaskSizeRef.current[failed.id]; }
+    const taskPosition = reserveGenerationPosition(taskId, preferredPosition, previewSize, retryPosition);
     setGenerationTasks((current) => [
-      ...current,
+      ...current.filter(task => !(task.operationKey === operationKey && task.failure && !generationFailureBlocks(task.failure))),
       {
         id: taskId,
         operationKey,
@@ -4438,14 +4506,13 @@ export function CanvasClient() {
       },
     ]);
     setGenError(null);
+    let attempted = false, terminal = false, jobId: string | undefined, resultIds: string[] = [];
+    let failure: GenerationFailure | undefined;
+    const requestAccount = canvasAccountRef.current, requestProject = activeProjectRef.current?.key || null;
     try {
       // 下载一张图为 File(底图/参考图统一走 /api/download 代理)
       const dlFile = async (url: string, name: string): Promise<File> => {
-        const dl = await fetch(
-          `/api/download?u=${encodeURIComponent(url)}&n=${name}`
-        );
-        if (!dl.ok) throw new Error(t("canvas.genFail"));
-        const blob = await dl.blob();
+        const blob = await readBrowserImage(url);
         return new File([blob], name, { type: blob.type || "image/png" });
       };
       // 参考图集合(第一张=主底图,其余=附加参考图一起送给模型):
@@ -4464,6 +4531,7 @@ export function CanvasClient() {
       }
       const fd = new FormData();
       fd.append("prompt", text);
+      fd.set("imagegenNodeId",operationKey);fd.set("imagegenNodeX",String(taskPosition.x));fd.set("imagegenNodeY",String(taskPosition.y));
       if (opts?.userPrompt?.trim()) fd.append("userPrompt", opts.userPrompt.trim());
       fd.append("category", source.category || "main");
       const requestedRatio = normalizeCanvasRatio(opts?.ratio || source.ratio);
@@ -4488,17 +4556,21 @@ export function CanvasClient() {
       // 第一张=主底图,其后是其余引用图 + 用户追加的参考图
       refFiles.forEach((f) => fd.append("image", f));
       (opts?.extra ?? []).forEach((f) => fd.append("image", f));
+      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      attempted = true;
       const startRes = await privateFetch("/api/generate-image", {
         method: "POST",
         headers: await authHeader(),
-        body: fd,
+        body: fd, isCurrent: opts?.isCurrent,
       });
       const start = await readJsonSafe(startRes);
-      if (!startRes.ok) throw new Error(start.error || t("canvas.genFail"));
-      const jobId: string | undefined = start.jobId;
+      if (!startRes.ok) throw new ImagegenHttpError(start.error || t("canvas.genFail"), startRes.status, start.accepted === false || [400,401,403,409,413,422,429].includes(startRes.status) ? false : undefined);
+      jobId = start.jobId;
       if (!jobId) throw new Error(t("canvas.genFail"));
+      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      rememberGenerationDrag(taskId, generationTaskPosRef.current[taskId] ?? taskPosition, true, operationKey);
       setGenerationTasks(current => current.map(task => task.id === taskId ? { ...task, stage: "generating" } : task));
-      const deadline = Date.now() + 6 * 60 * 1000;
+      let deadline = Date.now() + 6 * 60 * 1000;
       let newIds: string[] = [];
       let generated: GeneratedResult[] = [];
       for (;;) {
@@ -4509,9 +4581,12 @@ export function CanvasClient() {
           { cache: "no-store", headers: await authHeader() }
         );
         const pj = await readJsonSafe(pr);
+        if (opts?.isCurrent && !opts.isCurrent()) return [];
         if (pr.ok && pj.user) applyServerUser(pj.user);
         if (!pr.ok) throw new Error(pj.error || t("canvas.genFail"));
+        if(pj.status==="pending"){const queued=pj.operationStatus==="queued";if(queued)deadline=Date.now()+6*60*1000;setGenerationTasks(current=>current.map(task=>task.id===taskId?{...task,stage:queued?"queued":"generating"}:task));}
         if (pj.status === "done") {
+          const warning=imageOutputWarningText(pj.warnings);if(warning)flashTip(warning);
           setGenerationTasks(current => current.map(task => task.id === taskId ? { ...task, stage: "saving" } : task));
           generated = ((pj.images ?? []) as { id?: string; url?: string; width?: number; height?: number }[])
             .filter(
@@ -4520,20 +4595,22 @@ export function CanvasClient() {
             )
             .map((image) => ({ id: image.id, url: image.url, width: image.width, height: image.height }));
           newIds = generated.map((image) => image.id);
+          resultIds = newIds;
           if (!newIds.length) throw new Error(t("canvas.genFail"));
           if (pj.user) applyServerUser(pj.user); // 即时回写余额积分
           break;
         }
         if (pj.status === "error") {
+          terminal = !pj.reviewRequired && pj.operationStatus !== "needs_attention";
+          resultIds = (pj.images || []).filter((image: { id?: string; url?: string }) => image.id && image.url).map((image: { id: string }) => image.id);
+          if((pj.operationStatus==="failed"||pj.operationStatus==="cancelled")&&!resultIds.length)completeCanvasReceipt(jobId);
           throw new Error(pj.error || t("canvas.genFail"));
         }
       }
-      if (selectedIdRef.current === source.id) {
-        setExtraFiles([]);
-        setExtraPreviews([]);
-      }
+      // 引用和提示词属于当前草稿，后台任务完成不清理它们。
       // 把新节点落到"生成中占位"所在的位置(源节点右侧,或用户拖动后的位置),
       // 这样生成完成后不会跳到自动布局的位置 —— 与图1的占位位置一致。
+      if (opts?.isCurrent && !opts.isCurrent()) return [];
       const basePos = generationTaskPosRef.current[taskId] ?? taskPosition;
       if (basePos && newIds.length) {
         let resultY = basePos.y;
@@ -4550,120 +4627,70 @@ export function CanvasClient() {
                 x: Math.round(basePos.x),
                 y: Math.round(y),
               }),
-            }).catch(() => {});
+            }).then(response => expectJsonOk(response, t("canvas.saveFailed")));
           })
         );
       }
+      if (opts?.isCurrent && !opts.isCurrent()) return [];
       const fresh = await mergeWorks(newIds); // 补这次新生成的几张(已带上面保存的坐标),不整表重拉
+      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      assertGenerationResultsPresent(newIds, fresh);
       pushAddUndoMany(newIds, fresh); // 面板生成/三视图/改比例/重做/快捷动作可撤销
+      completeCanvasReceipt(jobId);
       if (newIds.length > 0 && newIds.length < requestedCount) {
         flashTip(`请求 ${requestedCount} 张，成功 ${newIds.length} 张；未成功部分已退回积分`);
       }
-      const newId = newIds[0] ?? null;
-      if (
-        newId &&
-        opts?.selectOnComplete !== false &&
-        selectedIdRef.current === source.id
-      ) {
-        setSelectedId(newId); // 用户仍停在源节点时才选中新图，不打断其在别处继续工作
-      }
+      // 新结果保留在任务占位位置，用户主动点击才切换选中节点。
       return generated;
     } catch (e) {
-      const message =
-        e instanceof Error && e.message ? e.message : t("canvas.genFail");
+      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      if (requestAccount !== canvasAccountRef.current || requestProject !== (activeProjectRef.current?.key || null)) return [];
+      if (e instanceof ImagegenPreparationCancelled) return [];
+      failure = classifyGenerationFailure(e, { attempted, jobId, terminal, hasResults: resultIds.length > 0 });
+      const message = generationFailureMessage(failure);
       if (selectedIdRef.current === source.id) setGenError(message);
       else flashTip(`${source.title}：${message}`);
+      const retainedFailure = failure;
+      setGenerationTasks(tasks => tasks.map(task => task.id === taskId ? { ...task, failure: retainedFailure,
+        onCheck: jobId ? () => checkGenerationReceipt({ jobId: jobId!, taskId, sourceId: source.id, operationKey, position: taskPosition, account: requestAccount, project: requestProject }) : undefined } : task));
       return [];
     } finally {
-      generationOperationRef.current.delete(operationKey);
-      delete generationTaskPosRef.current[taskId];
-      setGenerationTasks((current) =>
-        current.filter((task) => task.id !== taskId)
-      );
+      if (!generationFailureBlocks(failure)) generationOperationRef.current.delete(operationKey);
+      // A failure is a visible outcome, not permission to erase the node.
+      if (!failure) {
+        delete generationTaskPosRef.current[taskId];
+        delete generationTaskSizeRef.current[taskId];
+        setGenerationTasks((current) => current.filter((task) => task.id !== taskId));
+      }
     }
   }
 
   // 抠图:不走生成(不重绘主体),调自托管 rembg 服务把主体原样抠出、背景置透明。
   // 同步返回,新节点落在生成占位处,挂在源节点下。
   async function runCutout(source: Artwork, quality: "fast" | "fine" = "fine") {
-    if (readOnly || !user) return;
-    const operationKey = `node:${source.id}`;
-    if (generationOperationRef.current.has(operationKey)) return;
-    generationOperationRef.current.add(operationKey);
-    const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const sourceNode = rfNodes.find((node) => node.id === source.id);
-    const sourceSize = flowNodeSize(sourceNode);
-    const taskPosition = sourceNode
-      ? { x: sourceNode.position.x + sourceSize.width + X_GAP, y: sourceNode.position.y }
-      : { x: 0, y: 0 };
-    generationTaskPosRef.current[taskId] = taskPosition;
-    setGenerationTasks((current) => [
-      ...current,
-      {
-        id: taskId,
-        operationKey,
-        sourceId: source.id,
-        label: "主体提取中…",
-        stage: "generating", startedAt: Date.now(), previewSize: generationPlaceholderSize(source.ratio),
-        position: taskPosition,
-      },
-    ]);
-    setGenError(null);
-    try {
+    if (readOnly || !user || !canFeature("cutout") || isNodeLocked(source.id)) return;
+    if (!cutoutCatalog || cutoutCatalogError || cutoutCatalog.available === false || cutoutCatalog.supported === false) { setGenError(cutoutCatalogError || "抠图执行配置尚未就绪，请稍后再试"); return; }
+    const response = await landEditResult(source, async () => {
+      let blob: Blob;
+      try { blob = await readBrowserImage(source.image); }
+      catch { throw new ImagegenHttpError("原图读取失败，本次未提交抠图", 400, false); }
       const fd = new FormData();
-      fd.append("sourceUrl", source.image);
-      fd.append("email", user.email);
-      fd.append("parentId", source.id);
+      fd.append("image", new File([blob], "cutout-original.png", { type: blob.type || "image/png" }));
+      fd.append("email", user.email); fd.append("parentId", source.id);
       fd.append("title", `${source.title || "作品"} · 抠图`);
       fd.append("category", source.category || "main");
-      fd.append("ratio", source.ratio || "1:1");
-      fd.append("resolution", source.resolution || "1K");
-      // 抠图统一发丝级(Replicate),扣 1 积分/张,与抠图页一致
-      fd.append("quality", quality);
-      const res = await privateFetch("/api/cutout", {
-        method: "POST",
-        headers: await authHeader(),
-        body: fd,
-      });
-      const j = await readJsonSafe(res);
-      if (!res.ok || !j.ok) throw new Error(j.error || t("canvas.genFail"));
-      const newId: string | undefined = j.id;
-      if (!newId) throw new Error(t("canvas.genFail"));
-      if (j.user) applyServerUser(j.user); // 即时回写余额积分(扣 1 分)
-      // 落到生成占位处(源节点右侧或用户拖动后的位置),与生成流一致
-      const basePos = generationTaskPosRef.current[taskId] ?? taskPosition;
-      if (basePos) {
-        await privateFetchRaw("/api/artworks/position", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            email: user.email,
-            id: newId,
-            x: Math.round(basePos.x),
-            y: Math.round(basePos.y),
-          }),
-        }).catch(() => {});
-      }
-      const freshCut = await mergeWorks([newId]);
-      pushAddUndo(newId, freshCut); // 抠图结果可撤销
-      if (selectedIdRef.current === source.id) setSelectedId(newId);
-    } catch (e) {
-      const message =
-        e instanceof Error && e.message ? e.message : t("canvas.genFail");
-      if (selectedIdRef.current === source.id) setGenError(message);
-      else flashTip(`${source.title}：${message}`);
-    } finally {
-      generationOperationRef.current.delete(operationKey);
-      delete generationTaskPosRef.current[taskId];
-      setGenerationTasks((current) =>
-        current.filter((task) => task.id !== taskId)
-      );
-    }
+      fd.append("ratio", source.ratio || "auto");
+      fd.append("resolution", source.resolution || "1K"); fd.append("quality", quality);
+      return privateFetch("/api/cutout", { method: "POST", headers: await authHeader(), body: fd });
+    }, "抠图");
+    return response;
   }
 
   // 面板「生成」:用编辑框提示词 + 参数 + 追加参考图(留空=按这张图再生成一张)
   async function generateChild() {
     if (!selected) return;
+    if (dockReferenceState.error) { setGenError(dockReferenceState.error); return; }
+    if (visibleDockRefs.length + extraFiles.length > MAX_TOTAL_IMAGES) { setGenError(`一次最多使用 ${MAX_TOTAL_IMAGES} 张图片，请移除多余引用`); return; }
     if (generationMode === "detail") {
       const references = visibleDockRefs.length ? visibleDockRefs : [selected];
       await generateDetailSequence(selected, references, editPrompt.trim(), extraFiles);
@@ -4706,6 +4733,7 @@ export function CanvasClient() {
       count: genCount,
       resolution: genResolution,
       parentId: selected.id,
+      parentIds: visibleDockRefs.filter(ref => ref.id !== selected.id).map(ref => ref.id),
       baseFile: useUploadAsBase ? extraFiles[0] : undefined,
       extra: useUploadAsBase ? extraFiles.slice(1) : extraFiles,
       refUrls: useUploadAsBase ? [] : visibleDockRefs.map((r) => r.image),
@@ -4871,270 +4899,165 @@ export function CanvasClient() {
     source: Artwork,
     run: () => Promise<Response>,
     label: string
-  ): Promise<void> {
-    if (readOnly || !user) return;
-    const contextEpoch = canvasContextEpochRef.current;
+  ): Promise<boolean> {
+    if (readOnly || !user) return false;
     const contextProjectKey = activeProjectRef.current?.key || null;
-    if (editTaskBusyRef.current) {
-      flashTip("上一个编辑任务还在进行，请稍候");
-      return;
-    }
+    const operationKey = `node:${source.id}`;
+    if (generationOperationRef.current.has(operationKey)) return false;
+    generationOperationRef.current.add(operationKey);
+    const account = canvasAccountRef.current;
+    const current = () => account === canvasAccountRef.current && contextProjectKey === (activeProjectRef.current?.key || null);
     const sourceNode = rfRef.current?.getNode(source.id);
     const sourceSize = sourceNode ? flowNodeSize(sourceNode) : artworkNodeSize(source);
-    const x = (sourceNode?.position.x ?? source.canvasX ?? 0) + sourceSize.width + X_GAP;
-    const y = sourceNode?.position.y ?? source.canvasY ?? 0;
-    const pendingId = `pend-edit-${Date.now()}`;
-    setPendNodes((current) => [
-      ...current,
-      {
-        id: pendingId,
-        x,
-        y,
-        parentId: source.id,
-        linked: true,
-        label: `${label}结果`,
-        uploading: false,
-        progress: 8,
-        inputs: [source.id],
-        generating: true,
-      },
-    ]);
-    editTaskBusyRef.current = true;
+    const preferred = { x: (sourceNode?.position.x ?? source.canvasX ?? 0) + sourceSize.width + X_GAP, y: sourceNode?.position.y ?? source.canvasY ?? 0 };
+    const previewSize = generationPlaceholderSize(source.ratio);
+    const pendingId = `pend-edit-${browserRandomUUID()}`;
+    for (const [id, task] of editTaskStateRef.current) {
+      if (task.account === account && task.project === contextProjectKey && task.node.operationKey === operationKey && task.node.generationFailure && !generationFailureBlocks(task.node.generationFailure)) editTaskStateRef.current.delete(id);
+    }
+    const occupied = (rfRef.current?.getNodes() ?? rfNodes).map(node => ({ ...node.position, ...flowNodeSize(node) }));
+    for (const saved of editTaskStateRef.current.values()) if (saved.account === account && saved.project === contextProjectKey) {
+      occupied.push({ x: saved.node.x, y: saved.node.y, ...(saved.node.generationSize ?? generationPlaceholderSize(source.ratio)) });
+    }
+    const { x, y } = placeGenerationPreview(preferred, previewSize, occupied);
+    const node: Pend = { id: pendingId, operationKey, x, y, parentId: source.id, linked: true,
+      label: `${label}结果`, uploading: false, progress: 8, inputs: [source.id], generating: true,
+      generationSize: previewSize, generationStage: "generating", generationStartedAt: Date.now() };
+    editTaskStateRef.current.set(pendingId, { account, project: contextProjectKey, node });
+    setPendNodes(nodes => [...nodes.filter(item => !(item.operationKey === operationKey && item.generationFailure && !generationFailureBlocks(item.generationFailure))), node]);
+    const updateTask = (patch: Partial<Pend>) => {
+      const stored = editTaskStateRef.current.get(pendingId);
+      if (!stored) return;
+      const next = { ...stored.node, ...patch };
+      editTaskStateRef.current.set(pendingId, { ...stored, node: next });
+      if (current()) setPendNodes(nodes => nodes.some(item => item.id === pendingId)
+        ? nodes.map(item => item.id === pendingId ? next : item) : [...nodes, next]);
+    };
     const timer = window.setInterval(() => {
-      setPendNodes((items) =>
-        items.map((item) =>
-          item.id === pendingId
-            ? { ...item, progress: Math.min(92, item.progress + Math.max(1, Math.round((96 - item.progress) / 9))) }
-            : item
-        )
-      );
+      const progress = editTaskStateRef.current.get(pendingId)?.node.progress || 8;
+      updateTask({ progress: Math.min(92, progress + Math.max(1, Math.round((96 - progress) / 9))) });
     }, 900);
+    let resultId: string | undefined, operationId: string | undefined;
+    let failure: GenerationFailure | undefined;
+    const showFailure = (value: GenerationFailure) => {
+      failure = value;
+      if (!generationFailureBlocks(value)) generationOperationRef.current.delete(operationKey);
+      updateTask({ generating: false, generationFailure: value, onGenerationCheck: resultId ? checkResult : undefined });
+      if (current()) flashTip(generationFailureMessage(value));
+    };
+    const loadResult = async () => {
+      if (!resultId || !current()) return false;
+      const stored = editTaskStateRef.current.get(pendingId)?.node;
+      const livePosition = livePendingPosition(pendingId, stored ? {x:stored.x,y:stored.y} : {x,y});
+      await privateFetchRaw("/api/artworks/position", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: resultId, x: Math.round(livePosition.x), y: Math.round(livePosition.y) }),
+      }).then(response => { if (!response.ok) throw new Error(`${label}结果定位失败`); });
+      if (!current()) return false;
+      const fresh = await mergeWorks([resultId]);
+      if (!current()) return false;
+      assertGenerationResultsPresent([resultId], fresh);
+      pushAddUndo(resultId, fresh);
+      editTaskStateRef.current.delete(pendingId);
+      setPendNodes(nodes => nodes.filter(node => node.id !== pendingId));
+      generationOperationRef.current.delete(operationKey);
+      flashTip(`${label}完成，结果已载入画布`);
+      return true;
+    };
+    const checkResult = async () => {
+      if (!current() || !resultId || generationChecksRef.current.has(pendingId)) return;
+      generationChecksRef.current.add(pendingId);
+      try { await loadResult(); }
+      catch (error) { showFailure(classifyGenerationFailure(error, {attempted:true,hasResults:true,jobId:`result:${resultId}`})); }
+      finally { generationChecksRef.current.delete(pendingId); }
+    };
     try {
       const response = await run();
       const data = await readJsonSafe(response);
-      if (!response.ok || !data?.id) throw new Error(data?.error || `${label}失败`);
-      await privateFetchRaw("/api/artworks/position", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: data.id, x: Math.round(x), y: Math.round(y) }),
-      }).then((response) => {
-        if (!response.ok) throw new Error(`${label}结果定位失败`);
-      });
-      const fresh = await mergeWorks([String(data.id)]);
-      if (!fresh.some((item) => item.id === String(data.id))) throw new Error(`${label}结果加载失败`);
-      if (
-        contextEpoch !== canvasContextEpochRef.current ||
-        activeProjectRef.current?.key !== contextProjectKey
-      ) return;
-      pushAddUndo(String(data.id), fresh);
-      if (data.user) applyServerUser(data.user);
-      setSelectedId(String(data.id));
-      flashTip(`${label}完成，结果已生成在原图右侧`);
-    } catch (error) {
-      if (
-        contextEpoch === canvasContextEpochRef.current &&
-        activeProjectRef.current?.key === contextProjectKey
-      ) {
-        flashTip(error instanceof Error ? error.message : `${label}失败`);
+      operationId = typeof data.operationId === "string" ? data.operationId : undefined;
+      resultId = typeof data.id === "string" ? data.id : undefined;
+      if (!response.ok || !resultId) {
+        const unknown = ["OPERATION_PENDING", "OPERATION_CONFLICT"].includes(data.code);
+        const notAccepted = !unknown && (data.accepted === false || [400,401,402,403,404,413,415,422,429].includes(response.status));
+        throw new ImagegenHttpError(data?.error || `${label}未完成，请检查原操作`, response.status, notAccepted ? false : undefined);
       }
+      if (current() && data.user) applyServerUser(data.user);
+      const loaded = await loadResult();
+      if (!loaded) showFailure({ kind: "sync", jobId: `result:${resultId}`, message: "结果已生成，回到原项目后检查已有结果，请勿重复生成" });
+      return loaded;
+    } catch (error) {
+      showFailure(classifyGenerationFailure(error, {attempted:true,hasResults:!!resultId,jobId:resultId ? `result:${resultId}` : operationId}));
+      return false;
     } finally {
       window.clearInterval(timer);
-      setPendNodes((items) => items.filter((item) => item.id !== pendingId));
-      editTaskBusyRef.current = false;
+      // Unknown acceptance keeps its lock and visible outcome; never auto-resubmit.
+      if (!failure) {
+        editTaskStateRef.current.delete(pendingId);
+        setPendNodes(nodes => nodes.filter(node => node.id !== pendingId));
+        generationOperationRef.current.delete(operationKey);
+      }
     }
   }
 
-  /**
-   * 视频生成(OpenAI videos 协议):创建任务 → 轮询 /api/video/tasks →
-   * 服务端完成后转存并落画布视频节点(category="video",videoUrl 指向 mp4),
-   * 前端 mergeWorks 挂树。失败自动退积分(服务端处理)。
-   */
-  async function onGenerateVideo() {
-    const source = selected;
-    if (!source || videoBusy) return;
-    const prompt = videoPrompt.trim();
-    const contextEpoch = canvasContextEpochRef.current;
-    const contextProjectKey = activeProjectRef.current?.key || null;
-    if (!prompt) {
-      flashTip("请先填写视频描述");
-      return;
+  async function openVideoNodeFromSelection(blank=false, at?: { x: number; y: number }){
+    if(!user||readOnly||!canFeature("video"))return;
+    try{
+      const id=`vnode-${browserRandomUUID()}`,project=active?.key||`tree:${id}`,center=at??centerScreen();
+      const box=canvasAreaRef.current?.getBoundingClientRect();
+      const point=rfRef.current?.screenToFlowPosition({x:center.x+(box?.left??0),y:center.y+(box?.top??0)})||{x:0,y:0};
+      const model=videoCatalog.find(item=>item.isDefault)||videoCatalog[0];
+      const selectedIds=blank?new Set<string>():new Set([...multiSel,...(selectedId?[selectedId]:[]),...(selectedTextId?[selectedTextId]:[])]);
+      const choices=videoInputChoices.filter(choice=>selectedIds.has(choice.nodeId));
+      const raw={modelId:model?.modelId,providerId:model?.providerId,prompt:blank?"":selected?.prompt||""};
+      const config=reconcileVideoSettings(raw,catalogCapability(model)).config;
+      const images=choices.filter(choice=>choice.kind==="image").length;
+      const proposed=choices.length===0?"text":choices.length===1&&images===1?"single_image":"reference";
+      if(catalogCapability(model).modes?.includes(proposed))config.mode=proposed;
+      const inputs=videoModeRoles(choices.map(choice=>({id:`ref-${browserRandomUUID()}`,nodeId:choice.nodeId,kind:choice.kind,role:choice.kind==="text"?"context" as const:choice.kind==="video"?"source_video" as const:choice.kind==="audio"?"source_audio" as const:"reference" as const,value:choice.value})),config.mode);
+      const ratio=config.aspectRatio?.match(/^([1-9]\d*):([1-9]\d*)$/),aspect=ratio?Number(ratio[1])/Number(ratio[2]):16/9;
+      const created=await videoNodesStore.save(id,{projectKey:project,title:"视频",x:point.x,y:point.y,width:384,height:Math.max(160,Math.min(680,Math.round(384/aspect))),config,inputs});pushUndo({kind:"video-add",records:[created]});
+      setCreatingNew(false);setActiveKey(project);setBrowsing(false);setSelectedId(id);setSelectedTextId(null);setSelectedPendId(null);setMultiSel([]);setVideoDockAdvancedId(null);
+    }catch(error){flashTip(error instanceof Error?error.message:"新增视频节点失败");}
+  }
+  function openVideoEditor(id:string){
+    setSelectedId(id);setSelectedPendId(null);setSelectedTextId(null);setMultiSel([]);setPropertiesOpen(false);setVideoDockAdvancedId(null);
+  }
+  async function patchVideoNode(id:string,patch:VideoPatchFields&{expectedRevision?:number}){
+    await videoNodesStore.flush();const before=videoNodesStore.getNode(id);if(!before)throw new Error("视频节点不存在");
+    const {expectedRevision,...fields}=patch,from:VideoPatchFields={};for(const key of Object.keys(fields) as Array<keyof VideoPatchFields>)Object.assign(from,{[key]:structuredClone(before[key])});
+    const result=await videoNodesStore.save(id,{...fields,expectedRevision:expectedRevision??before.revision});
+    if(JSON.stringify(from)!==JSON.stringify(fields))pushUndo({kind:"video-patch",id,from,to:fields});return result;
+  }
+  async function saveVideoDraft(id:string,draft:VideoNodeDraft){return patchVideoNode(id,{title:draft.title,config:draft.config,inputs:draft.inputs,expectedRevision:draft.expectedRevision});}
+  async function generateVideoDraft(id:string,draft:VideoNodeDraft,quote:PublicQuote|null,onPersisted?:(revision:number)=>void){
+    if(!user||readOnly)throw new Error("无法修改此画布");
+    let previous=readVideoReceipt(localStorage,user.email,id);
+    if(previous){const response=await privateFetchRaw(previous.taskId?`/api/video/tasks?id=${encodeURIComponent(previous.taskId)}`:`/api/video/tasks?idempotencyKey=${encodeURIComponent(previous.idempotencyKey)}`),data=await response.json();
+      if(response.ok&&data.task){if(!["completed","failed","cancelled"].includes(data.task.status)){await videoNodesStore.refresh();await videoTaskStore.refresh();throw new Error("上次视频任务仍在执行，设置尚未提交");}clearVideoReceipt(localStorage,user.email,id,previous.idempotencyKey);previous=null;}
+      else if(response.status!==404)throw new Error(data.error||"上次视频提交尚未核实");
+      else if(previous.expectedRevision!==draft.expectedRevision)throw new Error("上次提交尚未核实，节点已更新，请先查看任务历史");
+      else {const current=videoNodesStore.nodes.find(node=>node.id===id);if(!current||JSON.stringify({title:current.title,config:current.config,inputs:current.inputs})!==JSON.stringify({title:draft.title,config:draft.config,inputs:draft.inputs}))throw new Error("上次提交尚未核实，请先恢复原设置或查看任务历史");}
     }
-    const selectedInputs = selectedBatchArts.length > 1 && selectedBatchArts.some((item) => item.id === source.id)
-      ? [source, ...selectedBatchArts.filter((item) => item.id !== source.id)]
-      : [source];
-    const imageInputs = selectedInputs.filter((item) => !item.videoUrl && item.category !== "audio");
-    const videoInputs = selectedInputs.filter((item) => Boolean(item.videoUrl) && item.category !== "audio");
-    const audioInputs = selectedInputs.filter((item) => item.category === "audio");
-    const maxImages = Math.max(0, videoCapability?.maxReferenceImages ?? 1);
-    const maxVideos = Math.max(0, videoCapability?.maxReferenceVideos ?? 0);
-    const maxAudios = Math.max(0, videoCapability?.maxReferenceAudios ?? 0);
-    if (videoInputs.length && maxVideos === 0) {
-      flashTip("当前模型不支持视频参考，请切换支持视频编辑的模型");
-      return;
-    }
-    if (audioInputs.length && maxAudios === 0) {
-      flashTip("当前模型不支持音频参考，请切换支持音频参考的模型");
-      return;
-    }
-    const references = [
-      ...imageInputs.slice(0, maxImages).map((item, index) => ({
-        id: item.id,
-        kind: "image" as const,
-        role: (index === 0 && videoCapability?.supportsFirstFrame !== false ? "first_frame" : "reference") as "first_frame" | "reference",
-        artworkId: item.id,
-        url: item.image,
-      })),
-      ...videoInputs.slice(0, maxVideos).map((item) => ({
-        id: item.id,
-        kind: "video" as const,
-        role: "source_video" as const,
-        artworkId: item.id,
-        url: item.videoUrl || item.image,
-      })),
-      ...audioInputs.slice(0, maxAudios).map((item) => ({
-        id: item.id,
-        kind: "audio" as const,
-        role: "source_audio" as const,
-        artworkId: item.id,
-        url: item.videoUrl || item.image,
-      })),
-    ];
-    const requestedAspectRatio = videoLandscape ? "16:9" : "9:16";
-    const aspectRatio = videoCapability?.aspectRatios?.includes(requestedAspectRatio)
-      ? requestedAspectRatio
-      : videoCapability?.aspectRatios?.[0] || requestedAspectRatio;
-    const requestedResolution = videoLandscape ? "1280x720" : "720x1280";
-    const resolution = videoCapability?.resolutions.includes(requestedResolution)
-      ? requestedResolution
-      : videoCapability?.resolutions[0] || requestedResolution;
-    setVideoOpen(false);
-    setVideoBusy(true);
-    const sourceNode = rfRef.current?.getNode(source.id);
-    const sourceSize = sourceNode ? flowNodeSize(sourceNode) : artworkNodeSize(source);
-    const x = (sourceNode?.position.x ?? source.canvasX ?? 0) + sourceSize.width + X_GAP;
-    const y = (sourceNode?.position.y ?? source.canvasY ?? 0) + sourceSize.height + Y_GAP;
-    const pendingId = `pend-video-${Date.now()}`;
-    const videoOperationId = browserRandomUUID();
-    setPendNodes((current) => [
-      ...current,
-      {
-        id: pendingId,
-        taskKind: "video",
-        x,
-        y,
-        parentId: source.id,
-        linked: true,
-        label: "视频生成中",
-        uploading: false,
-        progress: 5,
-        inputs: [source.id],
-        generating: true,
-      },
-    ]);
-    const progressTimer = window.setInterval(() => {
-      setPendNodes((items) =>
-        items.map((item) =>
-          item.id === pendingId
-            ? { ...item, progress: Math.min(90, item.progress + 2) }
-            : item
-        )
-      );
-    }, 3000);
-    let taskId = "";
-    let needsAttention = false;
-    try {
-      const res = await privateFetch("/api/video/generate", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          source: "canvas",
-          sourceId: source.id,
-          idempotencyKey: videoOperationId,
-          prompt,
-          providerId: videoProviderId || undefined,
-          modelId: videoModelId || undefined,
-          seconds: videoSeconds,
-          durationSeconds: Number(videoSeconds),
-          aspectRatio,
-          resolution,
-          size: resolution,
-          references,
-        }),
-      });
-      const data = await readJsonSafe(res);
-      if (!res.ok) throw new Error(data?.error || "视频任务创建失败");
-      if (data?.user) applyServerUser(data.user);
-      taskId = String(data.taskId || "");
-      if (!taskId) throw new Error("视频任务创建失败：缺少任务 ID");
-      setPendNodes((items) => items.map((item) => item.id === pendingId ? { ...item, taskId, taskKind: "video" } : item));
-      if (contextEpoch !== canvasContextEpochRef.current || activeProjectRef.current?.key !== contextProjectKey) return;
-      // 惰性轮询:服务端每次 GET 查一次上游
-      const startedAt = Date.now();
-      for (;;) {
-        await new Promise((r) => setTimeout(r, 5000));
-        if (contextEpoch !== canvasContextEpochRef.current || activeProjectRef.current?.key !== contextProjectKey) return;
-        const poll = await privateFetchRaw(`/api/video/tasks?id=${encodeURIComponent(taskId)}`);
-        const pollData = await readJsonSafe(poll);
-        if (!poll.ok) throw new Error(pollData?.error || "视频任务查询失败");
-        const task = pollData?.task as
-          | { status: string; error?: string; artworkId?: string }
-          | undefined;
-        if (task?.status === "failed") throw new Error(task.error || "视频生成失败");
-        if (task?.status === "needs_attention") {
-          needsAttention = true;
-          window.clearInterval(progressTimer);
-          setPendNodes((items) => items.map((item) => item.id === pendingId
-            ? {
-                ...item,
-                label: t("canvas.videoNeedsAttention"),
-                generating: false,
-                progress: 0,
-                needsAttention: true,
-                attentionTitle: t("canvas.videoNeedsAttention"),
-                attentionHint: t("canvas.videoNeedsAttentionHint"),
-                attentionAction: t("canvas.videoOpenTasks"),
-                attentionHref: "/video",
-              }
-            : item));
-          flashTip(t("canvas.videoAttentionTip"));
-          break;
-        }
-        if (task?.status === "completed" && task.artworkId) {
-          const positionResponse = await privateFetchRaw("/api/artworks/position", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ id: task.artworkId, x: Math.round(x), y: Math.round(y) }),
-          });
-          if (!positionResponse.ok) throw new Error("视频结果定位失败");
-          if (contextEpoch !== canvasContextEpochRef.current || activeProjectRef.current?.key !== contextProjectKey) return;
-          const fresh = await mergeWorks([task.artworkId]);
-          if (contextEpoch !== canvasContextEpochRef.current || activeProjectRef.current?.key !== contextProjectKey) return;
-          if (!fresh.some((item) => item.id === task.artworkId)) throw new Error("视频结果加载失败");
-          settledCanvasVideoTaskRef.current.add(taskId);
-          await refreshCredits();
-          if (contextEpoch !== canvasContextEpochRef.current || activeProjectRef.current?.key !== contextProjectKey) return;
-          pushAddUndo(task.artworkId, fresh);
-          setSelectedId(task.artworkId);
-          flashTip("视频已生成,点击节点上的播放按钮预览");
-          break;
-        }
-        if (Date.now() - startedAt > 10 * 60 * 1000) {
-          throw new Error("视频生成超时(10 分钟),请稍后刷新查看");
-        }
-      }
-    } catch (e) {
-      if (taskId) await refreshCredits().catch(() => {});
-      if (contextEpoch === canvasContextEpochRef.current && activeProjectRef.current?.key === contextProjectKey) {
-        flashTip(e instanceof Error ? e.message : "视频生成失败");
-      }
-    } finally {
-      if (progressTimer) window.clearInterval(progressTimer);
-      if (!needsAttention) {
-        setPendNodes((items) => items.filter((item) => item.id !== pendingId));
-      }
-      setVideoBusy(false);
-      if (contextEpoch === canvasContextEpochRef.current && activeProjectRef.current?.key === contextProjectKey) setVideoPrompt("");
-    }
+    const saved=previous&&previous.expectedRevision===draft.expectedRevision?videoNodesStore.nodes.find(node=>node.id===id):await saveVideoDraft(id,draft);
+    if(!saved)throw new Error("视频节点不存在");
+    if(!previous)onPersisted?.(saved.revision);
+    let receipt=prepareVideoReceipt(localStorage,user.email,saved);
+    const generationInit={method:"POST",headers:{"content-type":"application/json","x-naumi-canvas":"1","x-naumi-billing-operation-id":receipt.idempotencyKey},body:JSON.stringify({expectedRevision:receipt.expectedRevision,idempotencyKey:receipt.idempotencyKey})};
+    const generationUrl=`/api/canvas/video-nodes/${encodeURIComponent(id)}/generate`;
+    const response=saved.config.comfyWorkflowId?await privateFetchRaw(generationUrl,generationInit):await billing.submit(generationUrl,generationInit,quote,actualId=>{receipt={...receipt,idempotencyKey:actualId};saveVideoReceipt(localStorage,user.email,receipt);});
+    const data=await readJsonSafe(response);if(!response.ok){if(response.status<500&&!["OPERATION_PENDING","OPERATION_CONFLICT"].includes(data?.code))clearVideoReceipt(localStorage,user.email,id,receipt.idempotencyKey);throw new Error(data?.error||"视频提交失败，请核查任务后重试");}
+    saveVideoReceipt(localStorage,user.email,{...receipt,taskId:String(data.taskId)});
+    await videoNodesStore.refresh();await videoTaskStore.refresh();await refreshCredits();
+  }
+
+  async function selectVideoResult(id:string,artworkId:string|null,expectedRevision:number){
+    if(!user||readOnly||isNodeLocked(id))throw new Error("无法替换视频结果");const account=canvasAccountRef.current,project=activeProjectRef.current?.key,key=JSON.stringify([account,id,artworkId]);await videoNodesStore.flush();if(account!==canvasAccountRef.current)throw new Error("账号已切换");
+    const current=videoNodesStore.getNode(id);if(!current||current.deletedAt||current.projectKey!==project)throw new Error("视频节点不存在或项目已切换");let attempt=videoResultAttempts.current.get(key);
+    if(!attempt){if(current.revision!==expectedRevision)throw new Error("视频节点已更新，请重新选择结果");attempt={operationId:browserRandomUUID(),from:current.displayResultId||null,to:artworkId,operations:[{type:"video-result",id,expectedRevision,expectedArtworkId:current.displayResultId||null,artworkId}]};videoResultAttempts.current.set(key,attempt);}
+    const response=await privateFetchRaw("/api/canvas/history",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({operationId:attempt.operationId,operations:attempt.operations})});const data=await readJsonSafe(response);
+    if(!response.ok){if(response.status<500)videoResultAttempts.current.delete(key);await videoNodesStore.refresh();throw new Error(data.error||"结果选择尚未核实，请重试");}videoResultAttempts.current.delete(key);
+    if(account!==canvasAccountRef.current||activeProjectRef.current?.key!==project)return;await videoNodesStore.refresh();if(account!==canvasAccountRef.current||activeProjectRef.current?.key!==project)return;
+    if(artworkId)await mergeWorks([artworkId]);if(account!==canvasAccountRef.current||activeProjectRef.current?.key!==project)return;pushUndo({kind:"video-result",id,from:attempt.from,to:attempt.to});
   }
 
   async function onExpand(ratio: string) {
@@ -5163,16 +5086,19 @@ export function CanvasClient() {
     payload: ComfyRunPayload
   ): Promise<ComfyRunResult> {
     if (readOnly || !user) throw new Error("只读画布不能执行工作流");
-    if (editTaskBusyRef.current) throw new Error("上一个编辑任务还在进行，请稍候");
+    const operationKey = `node:${source.id}`;
+    if (generationOperationRef.current.has(operationKey)) throw new Error("当前节点已有任务在进行");
+    generationOperationRef.current.add(operationKey);
     const sourceNode = rfRef.current?.getNode(source.id);
     const sourceSize = sourceNode ? flowNodeSize(sourceNode) : artworkNodeSize(source);
     const baseX = (sourceNode?.position.x ?? source.canvasX ?? 0) + sourceSize.width + X_GAP;
     const baseY = sourceNode?.position.y ?? source.canvasY ?? 0;
-    const pendingId = `pend-comfy-${Date.now()}`;
+    const pendingId = `pend-comfy-${browserRandomUUID()}`;
     setPendNodes((current) => [
       ...current,
       {
         id: pendingId,
+        operationKey,
         x: baseX,
         y: baseY,
         parentId: source.id,
@@ -5184,7 +5110,7 @@ export function CanvasClient() {
         generating: true,
       },
     ]);
-    editTaskBusyRef.current = true;
+
     const timer = window.setInterval(() => {
       setPendNodes((items) =>
         items.map((item) =>
@@ -5203,9 +5129,10 @@ export function CanvasClient() {
       const data = await readJsonSafe(response);
       if (!response.ok) throw new Error(data?.error || "工作流执行失败");
       const images = (data.images ?? []) as { id: string }[];
+      const livePosition = livePendingPosition(pendingId, {x:baseX,y:baseY});
       for (let i = 0; i < images.length; i++) {
-        const x = Math.round(baseX + i * 40);
-        const y = Math.round(baseY + i * 40);
+        const x = Math.round(livePosition.x + i * 40);
+        const y = Math.round(livePosition.y + i * 40);
         await privateFetchRaw("/api/artworks/position", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -5213,7 +5140,7 @@ export function CanvasClient() {
         });
         const fresh = await mergeWorks([images[i].id]);
         pushAddUndo(images[i].id, fresh);
-        if (i === 0) setSelectedId(images[i].id);
+        // 多张结果独立落地，不自动切换选中节点。
       }
       // 视频产物已落成画布节点,同样 merge 挂树(与图片并列)
       const videoArtworkId = String(data.videoArtworkId || "");
@@ -5223,8 +5150,8 @@ export function CanvasClient() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             id: videoArtworkId,
-            x: Math.round(baseX + images.length * 40),
-            y: Math.round(baseY + images.length * 40),
+            x: Math.round(livePosition.x + images.length * 40),
+            y: Math.round(livePosition.y + images.length * 40),
           }),
         });
         const freshVideo = await mergeWorks([videoArtworkId]);
@@ -5243,19 +5170,20 @@ export function CanvasClient() {
     } finally {
       window.clearInterval(timer);
       setPendNodes((items) => items.filter((item) => item.id !== pendingId));
-      editTaskBusyRef.current = false;
+      generationOperationRef.current.delete(operationKey);
     }
   }
 
   async function submitAnnotations(formData: FormData) {
     const source = annotateArtwork;
     if (!source) return;
+    // The child closes this submission's editor immediately. Completion must not
+    // close any editor the user has opened since, including the same artwork.
     await landEditResult(
       source,
       () => privateFetch("/api/canvas/annotate", { method: "POST", body: formData }),
       "标注编辑"
     );
-    setAnnotateArtwork(null);
   }
 
   function openAssistant(artwork: Artwork) {
@@ -5269,31 +5197,45 @@ export function CanvasClient() {
   }
 
   async function stopAssistantTask() {
+    orbCue({ type: "stop" });
     assistantController.current?.abort();
     const sessionId=assistantLiveSessionId.current||assistantSessionId.current;
-    if(sessionId.startsWith("cv-"))await privateFetchRaw(`/api/agent?sessionId=${encodeURIComponent(sessionId)}`,{method:"DELETE"}).catch(()=>null);
+    if(sessionId.startsWith("cv-"))await privateFetchRaw("/api/canvas/assistant/control",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:"stop",sessionId,projectKey:activeKey||"workspace"})}).catch(()=>null);
   }
 
   async function restoreAssistantConversation(_anchorId:string,id:string) {
+    assistantUploadToken.current=null;setAssistantUploading(false);setAssistantUploadError(null);setAssistantAttachments([]);setAssistantExcludedReferences([]);
     const controller=new AbortController();assistantController.current?.abort();assistantController.current=controller;
     assistantLiveSessionId.current=id;
-    assistantSessionId.current=id;setAssistantSteps([]);setAssistantOutcome("running");setAssistantBusy(true);setAssistantInput("");setAssistantError(null);assistantRetry.current=null;
+    assistantSessionId.current=id;setAssistantSteps([]);setAssistantOutcome("running");setAssistantBusy(true);setAssistantResponding(false);setAssistantActivity({phase:"connecting"});setAssistantInput("");setAssistantError(null);assistantRetry.current=null;
+    let recalled = false;
     try{
       for(;;){
         const response=await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey||"workspace")}&id=${encodeURIComponent(id)}`,{signal:controller.signal});
         const data=await expectJsonOk(response,"历史对话读取失败");
         if(controller.signal.aborted||assistantController.current!==controller)return;
+        setAssistantActivity({phase:"processing",lastEventAt:Date.now()});
         setAssistantArtworkId(data.session.anchorId||null);setSelectedId(data.session.anchorId||null);setSelectedTextId(null);
+        if(Array.isArray(data.session.referenceIds)){
+          const restored=await mergeWorks(data.session.referenceIds);
+          if(controller.signal.aborted||assistantController.current!==controller)return;
+          setAssistantAttachments(data.session.referenceIds.map((refId:string)=>restored.find(art=>art.id===refId)).filter((art:Artwork|undefined):art is Artwork=>!!art));
+          setAssistantExcludedReferences(assistantContext(restored,data.session.anchorId||"").filter(art=>!data.session.referenceIds.includes(art.id)).map(art=>art.id));
+        }
         setAssistantTurns(data.session.turns);
-        const steps=new Map<string,AgentOrbStep>();
+        let steps: AgentOrbStep[] = [];
         const historySteps=data.session.steps||[], currentTurn=historySteps.findLastIndex((step:{type:string})=>step.type==="canvas_turn");
-        for(const step of historySteps.slice(Math.max(0,currentTurn)))if(["tool_start","tool_end"].includes(step.type))steps.set(step.id,{id:step.id,tool:step.tool,label:step.summary||step.tool,status:step.type==="tool_start"?(data.session.running?"running":"error"):step.isError?"error":"done"});
-        setAssistantSteps([...steps.values()].slice(-10));
+        for (const step of historySteps.slice(Math.max(0,currentTurn))) steps = reduceAgentProgress(steps, step, locale === "en", !!data.session.running);
+        setAssistantSteps(steps);
         setAssistantOutcome(restoredOrbOutcome(data.session));
+        {
+          orbCue({ type: "restore", recall: !recalled, running: !!data.session.running, outcome: restoredOrbOutcome(data.session), attention: data.session.attention, phase: agentOrbState(!!data.session.running, restoredOrbOutcome(data.session), steps) });
+          recalled = true;
+        }
         if(!data.session.running){if(data.session.error)setAssistantError(data.session.error);const ids=data.session.turns.flatMap((turn:AssistantTurn)=>(turn.artifacts||[]).map(art=>art.id));if(ids.length)await mergeWorks(ids);break;}
         await new Promise(resolve=>window.setTimeout(resolve,1000));
       }
-    }catch(error){if(assistantController.current===controller){setAssistantOutcome(controller.signal.aborted?"stopped":"error");setAssistantError(controller.signal.aborted?"已停止跟随任务，请在历史中核对已有结果":error instanceof Error?error.message:"历史对话读取失败");}}
+    }catch(error){if(assistantController.current===controller){orbCue(controller.signal.aborted?{type:"stop"}:{type:"failure",code:classifyAgentFailure(error).code});setAssistantOutcome(controller.signal.aborted?"stopped":"error");setAssistantError(controller.signal.aborted?"已停止跟随任务，请在历史中核对已有结果":error instanceof Error?error.message:"历史对话读取失败");}}
     finally{if(assistantController.current===controller){assistantController.current=null;setAssistantBusy(false);}}
   }
 
@@ -5318,33 +5260,72 @@ export function CanvasClient() {
   }, [selectedId, assistantArtworkId, assistantOpen, assistantBusy]);
   // Project/unmount guards own cancellation; restoring history may change its anchor.
 
+  function currentAssistantReferences() {
+    const members=active?.members??[];
+    const inherited=assistantArtworkId?assistantContext(members,assistantArtworkId):[];
+    return assistantReferences(inherited,assistantAttachments,assistantExcludedReferences);
+  }
+
+  async function uploadAssistantImages(files:File[]) {
+    if(assistantBusy||assistantUploadToken.current||readOnly||!user||!files.length)return;
+    const token={},account=canvasAccountRef.current,project=activeKey,session=assistantSessionId.current;
+    const isCurrent=()=>assistantUploadToken.current===token&&account===canvasAccountRef.current&&project===(activeProjectRef.current?.key??null)&&session===assistantSessionId.current;
+    const capacity=assistantAttachmentCapacity(currentAssistantReferences().map(art=>art.id));
+    if(!capacity){setAssistantUploadError(locale==='en'?`Up to ${MAX_ASSISTANT_IMAGES} images. Remove one to add another.`:`最多添加 ${MAX_ASSISTANT_IMAGES} 张图片，请先移除一张再添加。`);return;}
+    assistantUploadToken.current=token;setAssistantUploading(true);setAssistantUploadError(null);assistantRetry.current=null;
+    try{
+      const ids=await uploadRoot(files.slice(0,capacity),{assistant:true,isCurrent});
+      if(!isCurrent())return;
+      const fresh=await mergeWorks(ids);
+      if(!isCurrent())return;
+      const added=ids.map(id=>fresh.find(art=>art.id===id)).filter((art):art is Artwork=>!!art);
+      setAssistantAttachments(current=>assistantReferences([], [...current,...added]));
+      const errors=[];
+      if(ids.length<Math.min(files.length,capacity))errors.push(locale==='en'?'Some images failed to upload. Your existing images are kept.':'部分图片添加失败，已有图片已保留，请查看上传结果后重试。');
+      if(added.length<ids.length)errors.push(locale==='en'?'Images saved; refresh the canvas to select them.':'图片已保存，列表读取未完成，请刷新画布后选择。');
+      if(files.length>capacity)errors.push(locale==='en'?`Up to ${MAX_ASSISTANT_IMAGES} images; extra files were not uploaded.`:`最多添加 ${MAX_ASSISTANT_IMAGES} 张图片，超出的文件未上传。`);
+      setAssistantUploadError(errors.join(' ')||null);
+    }catch(error){if(isCurrent())setAssistantUploadError(error instanceof Error?error.message:'图片添加失败，已有图片已保留');}
+    finally{if(assistantUploadToken.current===token){assistantUploadToken.current=null;setAssistantUploading(false);}}
+  }
 
   async function sendAssistantMessage() {
     const text = assistantInput.trim();
-    if (assistantBusy || !text) return;
-    const members = active?.members ?? [];
-    const source = members.find((artwork) => artwork.id === assistantArtworkId);
+    if (assistantBusy || assistantUploadToken.current || !text) return;
+    const references=currentAssistantReferences();
+    const source = references[0];
     const anchorId=source?.id||"";
+    const referencesKey=JSON.stringify(references.map(art=>art.id));
     const previousAttempt = assistantRetry.current;
-    const history = previousAttempt?.input === text && previousAttempt.anchorId === anchorId ? previousAttempt.history : [
+    const reuseAttempt=previousAttempt?.input===text&&previousAttempt.anchorId===anchorId&&previousAttempt.referencesKey===referencesKey;
+    const history = reuseAttempt ? previousAttempt.history : [
       ...assistantTurns,
       { id: `as-u-${Date.now()}`, role: "user" as const, content: text },
     ];
-    const attempt = previousAttempt?.input === text && previousAttempt.anchorId === anchorId ? previousAttempt : {
-      input: text, anchorId, history,
-      body: JSON.stringify({ mode: "agent", sessionId: assistantSessionId.current, turnId: browserRandomUUID(), anchorId, projectKey: activeKey||"workspace", contextIds: source?assistantContext(members, source.id).map((artwork) => artwork.id):[], messages: history.map(({ role, content }) => ({ role, content })), imageModelId: chosenFeatureModel("canvas.image") || genModel, ratio: genRatio === "auto" ? source?.ratio || "1:1" : genRatio, resolution: genResolution, quality: genQuality }),
+    const attempt = reuseAttempt ? previousAttempt : {
+      input: text, anchorId, referencesKey, history,
+      body: JSON.stringify({ mode: "agent", skill: assistantSkill ? { id: assistantSkill.id, revision: assistantSkill.revision } : null, sessionId: assistantSessionId.current, turnId: browserRandomUUID(), anchorId, videoNodeId:videoNodesStore.getNode(assistantArtworkId||selectedId||"")?.id,textNodeId:textNodes.find(node=>node.id===(assistantArtworkId||selectedId))?.id, projectKey: activeKey||"workspace", contextIds: references.map(artwork=>artwork.id), messages: history.map(({ role, content }) => ({ role, content })), imageModelId: chosenFeatureModel("canvas.image") || genModel, ratio: genRatio === "auto" ? source?.ratio || "1:1" : genRatio, resolution: genResolution, quality: genQuality }),
     };
     assistantRetry.current = attempt;
     const epoch = ++assistantRequestEpoch.current;
     setAssistantError(null);
     setAssistantBusy(true);
+    setAssistantResponding(false);
+    setAssistantActivity({phase:"connecting"});
     setAssistantSteps([]); setAssistantOutcome("running");
+    orbCue({ type: "submit" });
     const controller = new AbortController();
     const acceptedSession = assistantSessionId.current;
     assistantLiveSessionId.current=acceptedSession;
     let serverSessionId = acceptedSession;
     assistantController.current = controller;
     const artifactIds = new Set<string>();
+    let videoProjectResult:{key:string;nodeId:string}|undefined;
+    const acceptedVideoProject=activeKey;
+    let orbFailureCode: string | undefined;
+    // Show this turn immediately, including image/session preparation before SSE opens.
+    setAssistantTurns([...history,{id:`as-a-${Date.now()}`,role:"assistant",content:""}]);
+    setAssistantInput("");
     try {
       const response = await privateFetch("/api/canvas/assistant", {
         method: "POST",
@@ -5356,21 +5337,18 @@ export function CanvasClient() {
       if(acceptedSession!==assistantSessionId.current||controller.signal.aborted)throw new Error("任务上下文已切换");
       if (!response.ok || !response.body) {
         const data = await readJsonSafe(response);
+        orbFailureCode = response.status === 401 || response.status === 403 ? "AUTH" : response.status === 402 ? "CREDITS" : response.status === 400 ? "VALIDATION" : undefined;
         throw new Error(data?.error || "画布助手暂时不可用");
       }
-      setAssistantTurns(history);
-      setAssistantInput("");
-      // SSE 流式:追加一条空助手消息,随 delta 逐段填充
-      setAssistantTurns((current) => [
-        ...current,
-        { id: `as-a-${Date.now()}`, role: "assistant", content: "" },
-      ]);
+      orbCue({ type: "connected" });
+      setAssistantActivity({phase:"processing",lastEventAt:Date.now()});
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
       let text = "";
       let streamError: string | null = null;
       let completed = false;
+      let lastOrbDelta = 0;
       for (;;) {
         const { done, value } = await reader.read();
         if (epoch !== assistantRequestEpoch.current) { await reader.cancel(); return; }
@@ -5385,9 +5363,18 @@ export function CanvasClient() {
           if (!evLine || !dataLine) continue;
           const type = evLine.slice(7).trim();
           const data = JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
+          setAssistantActivity(current=>receiveAssistantActivity(current,type,data,Date.now()));
           if(type==="open"){serverSessionId=String(data.sessionId||acceptedSession);assistantLiveSessionId.current=serverSessionId;}
           if(type==="done" && data.ok===true)completed=true;
+          if (type === "attention") {
+            setAssistantSteps(current => reduceAgentProgress(current, { ...data, type }, locale === "en"));
+            const attention = data.kind === "waiting" || data.kind === "restricted" ? data.kind : undefined;
+            if (attention) orbCue({ type: "attention", kind: attention });
+            else if (data.kind === "resolved") orbCue({ type: "attention-resolved", tool: String(data.tool || "") });
+          }
           if (type === "delta") {
+            if (Date.now() - lastOrbDelta > 650) { lastOrbDelta = Date.now(); orbCue({ type: "delta" }); }
+            setAssistantResponding(true);
             text += (data.text as string) || "";
             setAssistantTurns((current) => {
               const copy = [...current];
@@ -5395,13 +5382,33 @@ export function CanvasClient() {
               return copy;
             });
           } else if (type === "error") {
+            if (typeof data.code === "string") orbFailureCode = data.code;
             streamError = (data.error as string) || (data.message as string) || "画布助手暂时不可用";
           } else if (type === "tool_start" || type === "tool_end") {
-            const id = String(data.id || data.tool), label = String(data.summary || ({generate_image:"生成图片",recolor_product:"替换颜色",retouch_product:"精修图片",replicate_hot:"复刻图片",verify_image_output:"检查生成结果",get_balance:"检查积分",search_templates:"查找模板"} as Record<string,string>)[String(data.tool)] || "执行工具");
-            setAssistantSteps(current => [...current.filter(step => step.id !== id), {id,label,tool:String(data.tool || ""),status:type === "tool_start" ? "running" : data.isError ? "error" : "done"}]);
+            orbCue(type === "tool_start" ? { type: "tool-start", tool: String(data.tool || "") } : { type: "tool-end", error: !!data.isError });
+            setAssistantResponding(false);
+            setAssistantSteps(current => reduceAgentProgress(current, { ...data, type }, locale === "en"));
+          } else if(type==="video_nodes"&&Array.isArray(data.nodes)){
+            const nodes=data.nodes as {id:string;projectKey:string}[];
+            if(acceptedVideoProject){if(nodes.some(node=>node.projectKey===acceptedVideoProject))await videoNodesStore.refresh();}
+            else if(nodes[0])videoProjectResult={key:nodes[0].projectKey,nodeId:nodes[0].id};
+          } else if(type==="text_nodes"&&Array.isArray(data.nodes)){
+            const ids=new Set((data.nodes as {id:string;projectKey:string}[]).filter(node=>node.projectKey===acceptedVideoProject).map(node=>node.id));
+            const account=canvasAccountRef.current,email=targetEmail||user?.email;
+            if(ids.size&&email){
+              const response=await privateFetchRaw(`/api/canvas/text-nodes?email=${encodeURIComponent(email)}`,{signal:controller.signal});
+              if(!response.ok)throw new Error("剧本资产已保存，画布文字读取暂不可用");
+              const snapshot=await response.json();
+              if(account===canvasAccountRef.current&&epoch===assistantRequestEpoch.current&&!controller.signal.aborted){
+                const added=((snapshot.nodes||[]) as CanvasTextNode[]).filter(node=>ids.has(node.id)&&node.projectKey===acceptedVideoProject).map(node=>({...node,width:node.width||TEXT_NODE_DEFAULT_W,height:node.height||TEXT_NODE_DEFAULT_H,sourceIds:node.sourceIds||[],targetIds:node.targetIds||[],productIds:node.productIds||[]}));
+                setTextNodes(current=>{const known=new Set(current.map(node=>node.id));return [...current,...added.filter(node=>!known.has(node.id))];});
+              }
+            }
           } else if (type === "artifacts" && Array.isArray(data.artifacts)) {
+            setAssistantSteps(current => reduceAgentProgress(current, { ...data, type }, locale === "en"));
             const artifacts = data.artifacts as {id:string;image:string;title:string}[];
             artifacts.forEach(art => artifactIds.add(art.id));
+            orbCue({ type: "artifacts", count: artifactIds.size });
             setAssistantTurns(current => { const copy = [...current], last = copy[copy.length-1]; if(last) copy[copy.length-1] = {...last, artifacts:Array.from(new Map([...(last.artifacts || []),...artifacts].map(art=>[art.id,art])).values())}; return copy; });
           } else if (type === "final") {
             text = String(data.reply || text);
@@ -5420,12 +5427,17 @@ export function CanvasClient() {
       if (assistantRetry.current === attempt) assistantRetry.current = null;
       assistantSessionId.current = serverSessionId;
       setAssistantOutcome("done");
+      orbCue({ type: "done" });
+      if(videoProjectResult&&!activeProjectRef.current?.key){await videoNodesStore.refresh();if(epoch===assistantRequestEpoch.current){setCreatingNew(false);setBrowsing(false);setActiveKey(videoProjectResult.key);setSelectedId(videoProjectResult.nodeId);}}
     } catch (error) {
       if (epoch !== assistantRequestEpoch.current) return;
       if(acceptedSession!==assistantSessionId.current)return;
       if (assistantRetry.current === attempt) setAssistantInput(text);
       assistantSessionId.current=serverSessionId;
-      setAssistantOutcome(controller.signal.aborted ? "stopped" : "error");
+      const failureCode = orbFailureCode || classifyAgentFailure(error).code;
+      const aborted = controller.signal.aborted || failureCode === "ABORTED";
+      setAssistantOutcome(aborted ? "stopped" : "error");
+      orbCue(aborted ? { type: "stop" } : { type: "failure", code: failureCode });
       setAssistantError(controller.signal.aborted ? "任务已停止，可从历史继续。已生成的结果会保留。" : error instanceof Error ? error.message : "画布助手暂时不可用");
     } finally {
       if (artifactIds.size) { const ids = [...artifactIds]; const fresh = await mergeWorks(ids); pushAddUndoMany(ids,fresh); }
@@ -5450,8 +5462,14 @@ export function CanvasClient() {
   }
 
   // 展示层保留原始 Markdown 和已有生图入口，不修改 Agent 执行或历史数据。
+  async function copyAssistantText(content: string) {
+    const session = assistantSessionId.current, epoch = assistantRequestEpoch.current;
+    const ok = await copyText(content);
+    if (ok && session === assistantSessionId.current && epoch === assistantRequestEpoch.current) orbCue({ type: "copied" });
+    return ok;
+  }
   function renderAssistantContent(content: string) {
-    return <AssistantRichText content={content} light={lightCanvas} english={locale === "en"} onCopy={copyText} onGenerate={genFromAssistant} />;
+    return <AssistantRichText content={content} light={lightCanvas} english={locale === "en"} onCopy={copyAssistantText} onGenerate={genFromAssistant} />;
   }
 
   async function generateSplitViews(source: Artwork, feedback: string) {
@@ -5467,7 +5485,6 @@ export function CanvasClient() {
       taskLabel: "生成正面锚点…",
       userPrompt: feedback ? `正面视图：${feedback}` : "生成正面视图",
       taskOffset: 0,
-      selectOnComplete: false,
     });
     const anchor = front[0];
     if (!anchor) return;
@@ -5486,7 +5503,6 @@ export function CanvasClient() {
         taskLabel: "生成侧面视图…",
         userPrompt: feedback ? `侧面视图：${feedback}` : "生成侧面视图",
         taskOffset: 1,
-        selectOnComplete: false,
       }),
       runGen(source, viewPrompt("背面", feedback, true), {
         ratio: genRatio,
@@ -5500,12 +5516,11 @@ export function CanvasClient() {
         taskLabel: "生成背面视图…",
         userPrompt: feedback ? `背面视图：${feedback}` : "生成背面视图",
         taskOffset: 2,
-        selectOnComplete: false,
       }),
     ]);
     if (side[0]) await renameGeneratedArtwork(side[0].id, "侧面视图");
     if (back[0]) await renameGeneratedArtwork(back[0].id, "背面视图");
-    setSelectedId(anchor.id);
+    // 三视图完成后保留用户当前选择。
   }
 
   // 复用 A+ 的视觉规划与逐张串行生成管线：所选 N 张图直接作为已准备好的
@@ -5518,7 +5533,7 @@ export function CanvasClient() {
     pend?: Pend
   ) {
     if (!user || readOnly) return;
-    const operationKey = `details:${pend?.id ?? source.id}`;
+    const operationKey = pend ? `pend:${pend.id}` : `node:${source.id}`;
     if (generationOperationRef.current.has(operationKey)) return;
     generationOperationRef.current.add(operationKey);
     const count = Math.max(1, Math.min(MAX_GENERATION_COUNT, genCount || 1));
@@ -5530,35 +5545,40 @@ export function CanvasClient() {
         ? { x: sourceNode.position.x + sourceSize.width + X_GAP, y: sourceNode.position.y }
         : { x: 0, y: 0 };
     const taskId = `task-detail-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    generationTaskPosRef.current[taskId] = basePosition;
+    const replacedFailures = generationTasks.filter(task => task.operationKey === operationKey && task.failure && !generationFailureBlocks(task.failure));
+    const previous = replacedFailures[replacedFailures.length - 1];
+    const retryPosition = previous ? generationTaskPosRef.current[previous.id] || previous.position : undefined;
+    for (const failed of replacedFailures) { delete generationTaskPosRef.current[failed.id]; delete generationTaskSizeRef.current[failed.id]; }
+    const reservedPosition = reserveGenerationPosition(taskId, basePosition, generationPlaceholderSize(genRatio), pend ? basePosition : retryPosition);
     setGenerationTasks((current) => [
-      ...current,
+      ...current.filter(task => !replacedFailures.some(failed => failed.id === task.id)),
       {
         id: taskId,
         operationKey,
         sourceId: source.id,
         label: fmt(t("canvas.detailProgress"), { done: 0, total: count }),
         stage: "preparing", startedAt: Date.now(), previewSize: generationPlaceholderSize(genRatio), count, completed: 0,
-        position: basePosition,
+        position: reservedPosition,
       },
     ]);
     if (pend) {
       setPendNodes((current) =>
-        current.map((node) => (node.id === pend.id ? { ...node, generating: true } : node))
+        current.map((node) => (node.id === pend.id ? { ...node, generating: true, generationFailure: undefined, onGenerationCheck: undefined } : node))
       );
     }
     setGenError(null);
+    let attempted = false, terminal = false, jobId: string | undefined;
+    let failure: GenerationFailure | undefined, resultIds: string[] = [], resultsLoaded = false;
+    let terminalMessage: string | undefined;
+    const requestAccount = canvasAccountRef.current, requestProject = activeProjectRef.current?.key || null;
+    const current = () => requestAccount === canvasAccountRef.current && requestProject === (activeProjectRef.current?.key || null);
     try {
       const form = new FormData();
       const maxArtworkRefs = Math.max(0, MAX_TOTAL_IMAGES - uploadedRefs.length);
       const arts = referenceArts.slice(0, maxArtworkRefs);
       for (let index = 0; index < arts.length; index++) {
         const artwork = arts[index];
-        const response = await fetch(
-          `/api/download?u=${encodeURIComponent(artwork.image)}&n=detail-ref-${index + 1}.png`
-        );
-        if (!response.ok) throw new Error(t("canvas.genFail"));
-        const blob = await response.blob();
+        const blob = await readBrowserImage(artwork.image);
         form.append(
           "image",
           new File([blob], `detail-ref-${index + 1}.png`, {
@@ -5579,9 +5599,7 @@ export function CanvasClient() {
       form.append("lang", "zh");
       form.append(
         "format",
-        ["1:1", "4:3", "16:9", "9:16"].includes(genRatio)
-          ? genRatio
-          : "aplus-web"
+        normalizeCanvasRatio(genRatio)
       );
       DETAIL_MODULE_ORDER.slice(0, count).forEach((module) => form.append("module", module));
       form.append("email", user.email);
@@ -5590,6 +5608,8 @@ export function CanvasClient() {
       form.append("parentId", lineage[0].id);
       form.append("parentIds", JSON.stringify(lineage.slice(1).map((artwork) => artwork.id)));
 
+      if (!current()) return;
+      attempted = true;
       const startedResponse = await privateFetch("/api/aplus", {
         method: "POST",
         headers: await authHeader(),
@@ -5597,8 +5617,9 @@ export function CanvasClient() {
       });
       const started = await readJsonSafe(startedResponse);
       if (!startedResponse.ok || !started.jobId) {
-        throw new Error(started.error || t("canvas.genFail"));
+        throw new ImagegenHttpError(started.error || t("canvas.genFail"), startedResponse.status, started.accepted === false || [400,401,403,409,413,422,429].includes(startedResponse.status) ? false : undefined);
       }
+      jobId = started.jobId;
       const deadline = Date.now() + 20 * 60 * 1000;
       let shots: Array<{ id: string; status: string; url?: string | null }> = [];
       for (;;) {
@@ -5622,8 +5643,9 @@ export function CanvasClient() {
               : task
           )
         );
-        if (poll.status === "error") { if (poll.user) applyServerUser(poll.user); throw new Error(poll.error || t("canvas.genFail")); }
-        if (poll.status === "done") {
+        if (poll.status === "error" || poll.status === "done") {
+          terminal = !poll.reviewRequired && poll.operationStatus !== "needs_attention";
+          terminalMessage = poll.status === "error" ? poll.error || t("canvas.genFail") : undefined;
           shots = (poll.shots ?? []) as typeof shots;
           if (poll.user) applyServerUser(poll.user);
           break;
@@ -5632,10 +5654,15 @@ export function CanvasClient() {
       const ids = shots
         .filter((shot) => shot.status === "done" && shot.id && shot.url)
         .map((shot) => shot.id);
-      if (!ids.length) throw new Error(t("canvas.genFail"));
-      const fresh = await mergeWorks(ids);
+      resultIds = ids;
+      if (!ids.length) throw new Error(terminalMessage || t("canvas.genFail"));
+      if (!current()) return;
+      const metadataResponse = await privateFetchRaw(`/api/artworks/get?ids=${ids.map(encodeURIComponent).join(",")}`, { cache: "no-store" });
+      const metadata = await expectJsonOk(metadataResponse, t("canvas.genFail"));
+      let fresh = (metadata.artworks ?? []) as Artwork[];
       const freshById = new Map(fresh.map((art) => [art.id, art]));
-      let detailY = basePosition.y;
+      const livePosition = pend ? livePendingPosition(pend.id, reservedPosition) : generationTaskPosRef.current[taskId] ?? reservedPosition;
+      let detailY = livePosition.y;
       await Promise.all(
         ids.map((id) => {
           const y = detailY;
@@ -5646,30 +5673,40 @@ export function CanvasClient() {
             body: JSON.stringify({
               email: user.email,
               id,
-              x: Math.round(basePosition.x),
+              x: Math.round(livePosition.x),
               y: Math.round(y),
             }),
-          }).catch(() => {});
+          }).then(response => expectJsonOk(response, t("canvas.saveFailed")));
         })
       );
+      fresh = await mergeWorks(ids); // Load the saved live placeholder coordinates, not the pre-save fallback.
+      if (!current()) return;
+      assertGenerationResultsPresent(ids, fresh);
+      resultsLoaded = true;
+      if (terminalMessage) { pushAddUndoMany(ids, fresh); throw new Error(terminalMessage); }
       if (pend) {
         setPendNodes((current) => current.filter((node) => node.id !== pend.id));
         setSelectedPendId((current) => (current === pend.id ? null : current));
       }
       pushAddUndoMany(ids, fresh);
-      setSelectedId(ids[0]);
+      // 详情序列完成后保留用户当前选择。
     } catch (error) {
-      const message = error instanceof Error ? error.message : t("canvas.genFail");
-      setGenError(message);
-      if (pend) {
-        setPendNodes((current) =>
-          current.map((node) => (node.id === pend.id ? { ...node, generating: false } : node))
-        );
-      }
+      failure = classifyGenerationFailure(error, { attempted, jobId, terminal, hasResults: resultIds.length > 0 && !resultsLoaded });
+      if (!current()) return;
+      const message = generationFailureMessage(failure);
+      if (pend ? selectedPendIdRef.current === pend.id : selectedIdRef.current === source.id) setGenError(message);
+      else flashTip(`${source.title}：${message}`);
+      const onCheck = jobId ? () => checkGenerationReceipt({ jobId: jobId!, taskId, pendId: pend?.id, sourceId: source.id, operationKey, position: reservedPosition, account: requestAccount, project: requestProject, endpoint: "aplus" }) : undefined;
+      const retainedFailure = failure;
+      setGenerationTasks(tasks => pend ? tasks.filter(task => task.id !== taskId) : tasks.map(task => task.id === taskId ? { ...task, failure: retainedFailure, onCheck } : task));
+      if (pend) setPendNodes(nodes => nodes.map(node => node.id === pend.id ? { ...node, generating: false, generationFailure: retainedFailure, onGenerationCheck: onCheck } : node));
     } finally {
-      generationOperationRef.current.delete(operationKey);
-      delete generationTaskPosRef.current[taskId];
-      setGenerationTasks((current) => current.filter((task) => task.id !== taskId));
+      if (!failure || !generationFailureBlocks(failure)) generationOperationRef.current.delete(operationKey);
+      if (!failure) {
+        delete generationTaskPosRef.current[taskId];
+        delete generationTaskSizeRef.current[taskId];
+        setGenerationTasks(tasks => tasks.filter(task => task.id !== taskId));
+      }
     }
   }
 
@@ -5696,11 +5733,10 @@ export function CanvasClient() {
       operationKey: `retry:${selected.id}`,
       taskLabel: "按要求重做中…",
       userPrompt: feedback || selected.prompt || "重做当前图片",
-      selectOnComplete: false,
     });
     if (retried[0]) {
       await renameGeneratedArtwork(retried[0].id, `${selected.title} · 重做`);
-      setSelectedId(retried[0].id);
+      // 重做完成不打断当前草稿。
     }
   }
 
@@ -5815,7 +5851,7 @@ export function CanvasClient() {
   // 真正执行删除(确认后)。文字节点与作品必须分流到各自 API，
   // 混合选择仍只记一条 undo，避免用户需要撤销两次才能恢复。
   async function runDelete(ids: string[]) {
-    if (!user || readOnly) return;
+    if (!user || readOnly) return;const account=canvasAccountRef.current;
     if (!nodeSettingsReady || ids.some(isNodeLocked)) { flashTip(L("请先解锁选中的节点","Unlock selected nodes first")); return; }
     const uniqueIds = Array.from(
       new Set(
@@ -5828,9 +5864,11 @@ export function CanvasClient() {
     const deleting = new Set(uniqueIds);
     const artworkRecords = (works ?? []).filter((work) => deleting.has(work.id));
     const textRecords = textNodes.filter((node) => deleting.has(node.id));
+    const videoRecords=videoNodesStore.nodes.filter(node=>deleting.has(node.id));
     const artworkIds = artworkRecords.map((record) => record.id);
     const textIds = textRecords.map((record) => record.id);
-    if (!artworkIds.length && !textIds.length) return;
+    const videoIds=videoRecords.map(node=>node.id);
+    if (!artworkIds.length && !textIds.length&&!videoIds.length) return;
     setSelectedId(null);
     setSelectedTextId(null);
     setSelectedPendId(null);
@@ -5838,11 +5876,12 @@ export function CanvasClient() {
       const response = await privateFetchRaw("/api/canvas/nodes/delete", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ artworkIds, textIds }),
+        body: JSON.stringify({ artworkIds, textIds,videoIds,operationId:browserRandomUUID() }),
       });
-      await expectJsonOk(response, t("canvas.genFail"));
+      await expectJsonOk(response, t("canvas.genFail"));if(account!==canvasAccountRef.current)return;
 
-      if (artworkRecords.length && textRecords.length) {
+      if(videoRecords.length){pushUndo({kind:"mixed-delete",artworks:artworkRecords,textNodes:textRecords,videoNodes:videoRecords});await videoNodesStore.refresh();}
+      else if (artworkRecords.length && textRecords.length) {
         pushUndo({
           kind: "mixed-delete",
           artworks: artworkRecords,
@@ -5872,7 +5911,8 @@ export function CanvasClient() {
               node.projectKey === activeProjectKey && !deleting.has(node.id)
           )
         : false;
-      if (activeProjectKey && !remainingArtwork && !remainingText) {
+      const remainingVideo=videoNodesStore.nodes.some(node=>node.projectKey===activeProjectKey&&!deleting.has(node.id));
+      if (activeProjectKey && !remainingArtwork && !remainingText&&!remainingVideo) {
         setActiveKey(null);
         setCreatingNew(false);
         setBrowsing(true);
@@ -5885,19 +5925,33 @@ export function CanvasClient() {
   // A history step is persisted atomically before any local state or stack changes.
   const historyBusyRef = useRef(false);
   const [historySaving,setHistorySaving] = useState(false);
-  const historyAttemptsRef = useRef(new WeakMap<UndoAct, string>());
+  const historyAttemptsRef = useRef(new WeakMap<UndoAct, {operationId:string;operations:Array<Record<string,unknown>>}>());
   async function applyHistory(act: UndoAct, undo: boolean) {
+    const account=canvasAccountRef.current;
+    const assertCurrentHistory = () => { if (historyScope !== historyScopeRef.current) throw new Error("项目已切换，请在当前项目重新操作"); };
+    assertCurrentHistory();
+    if (act.kind === "pending-link") {
+      const pending = pendNodesRef.current.find(node => node.id === act.id);
+      if (!pending || pending.generating || pending.uploading) throw new Error(L("节点已开始生成或已移除", "Node is generating or no longer exists"));
+      setPendNodes(current => current.map(node => node.id === act.id ? { ...node, ...act[undo ? "from" : "to"] } : node));
+      return;
+    }
     await Promise.all(Array.from(textSaveQueuesRef.current.values()));
+    await videoNodesStore.flush();
     const side = undo ? "from" : "to";
-    const operations: Array<Record<string, unknown>> = [];
-    const position = (id: string, point: { x: number; y: number }, text = id.startsWith("text-")) =>
-      operations.push({ type: "position", id, text, ...point });
+    let operations: Array<Record<string, unknown>> = [];
+    const videoPatch=(id:string,fields:VideoPatchFields)=>{const current=videoNodesStore.getNode(id);if(!current)throw new Error("视频节点不存在，请刷新画布");operations.push({type:"video-patch",id,expectedRevision:current.revision,fields});};
+    const position=(id:string,point:{x:number;y:number},text=id.startsWith("text-"))=>{if(videoNodesStore.getNode(id))videoPatch(id,point);else operations.push({type:"position",id,text,...point});};
     const visibility = (records: Artwork[], visible: boolean) => records.forEach(record => operations.push({type:"visibility",id:record.id,visible}));
     const texts = (records: CanvasTextNode[], visible: boolean) => records.forEach(node => operations.push(visible ? {type:"text-restore",node} : {type:"text-delete",id:node.id}));
-    if (act.kind === "move" || act.kind === "text-move") position(act.id,act[side],act.kind === "text-move");
+    const videos=(records:CanvasVideoNode[],visible:boolean)=>records.forEach(node=>operations.push({type:"video-visibility",id:node.id,visible}));
+    if(act.kind==="video-patch")videoPatch(act.id,act[side]);
+    else if(act.kind==="video-result"){const current=videoNodesStore.getNode(act.id);if(!current)throw new Error("视频节点不存在");operations.push({type:"video-result",id:act.id,expectedRevision:current.revision,expectedArtworkId:act[undo?"to":"from"],artworkId:act[side]});}
+    else if(act.kind==="video-add")videos(act.records,!undo);
+    else if (act.kind === "move" || act.kind === "text-move") position(act.id,act[side],act.kind === "text-move");
     else if (act.kind === "move-many") act.moves.forEach(move => position(move.id,move[side]));
     else if (act.kind === "canvas-group") act.changes.forEach(change => operations.push({type:"group",id:change.id,value:change[side]}));
-    else if (act.kind === "mixed-delete" || act.kind === "workflow-add") { const visible = act.kind === "mixed-delete" ? undo : !undo; visibility(act.artworks,visible); texts(act.textNodes,visible); }
+    else if (act.kind === "mixed-delete" || act.kind === "workflow-add" || act.kind === "mixed-add") { const visible = act.kind === "mixed-delete" ? undo : !undo; visibility(act.artworks,visible); texts(act.textNodes,visible); if(act.kind==="mixed-delete"||act.kind==="mixed-add")videos(act.videoNodes||[],visible); }
     else if (act.kind === "delete" || act.kind === "add") visibility(act.records,act.kind === "delete" ? undo : !undo);
     else if (act.kind === "text-delete" || act.kind === "text-add") texts(act.records,act.kind === "text-delete" ? undo : !undo);
     else if (act.kind === "parent") operations.push({type:"parent",id:act.targetId,parentId:act.parentId,add:undo ? !act.added : act.added});
@@ -5905,18 +5959,21 @@ export function CanvasClient() {
     else if (act.kind === "rename") operations.push({type:"rename",id:act.id,title:act[side]});
     else if (act.kind === "art-size") operations.push({type:"size",id:act.id,...act[side]});
     else if (act.kind === "mark") act.changes.forEach(change => operations.push({type:"mark",id:change.id,marked:change[side]}));
-    else if (act.kind === "node-settings") operations.push({type:"node-settings",id:act.id,text:act.text,settings:act[side]});
+    else if (act.kind === "node-settings") operations.push({type:"node-settings",id:act.id,text:act.text,video:act.video,settings:act[side]});
     else if (act.kind === "workflow-fill") operations.push({type:"workflow-asset",id:act.id,assetOperationId:act.assetOperationId,filled:!undo});
-    let operationId = historyAttemptsRef.current.get(act);
-    if (!operationId) { operationId=browserRandomUUID(); historyAttemptsRef.current.set(act,operationId); }
+    let attempt=historyAttemptsRef.current.get(act);
+    if(!attempt){attempt={operationId:browserRandomUUID(),operations:structuredClone(operations)};historyAttemptsRef.current.set(act,attempt);}
+    const operationId=attempt.operationId;operations=attempt.operations;
+    assertCurrentHistory();
     const response=await privateFetchRaw("/api/canvas/history",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({operationId,operations}),signal:AbortSignal.timeout(20_000)});
-    await expectJsonOk(response,t("canvas.genFail"));
+    await expectJsonOk(response,t("canvas.genFail"));if(account!==canvasAccountRef.current)throw new Error("画布账号已切换");
     // All operations below are local applications of an already committed transaction.
     for (const op of operations) {
       const id=op.id as string;
+      if(op.type==="video-patch"||op.type==="video-visibility")continue;
       if (op.type === "visibility") {
         if (op.visible) {
-          const records = act.kind === "mixed-delete" || act.kind === "workflow-add" ? act.artworks : (act as {records:Artwork[]}).records;
+          const records = act.kind === "mixed-delete" || act.kind === "workflow-add" || act.kind === "mixed-add" ? act.artworks : (act as {records:Artwork[]}).records;
           const record = records.find(record=>record.id===id);
           if (record) setWorks(current=>[...(current || []).filter(node=>node.id!==id),record]);
         } else setWorks(current=>current?.filter(node=>node.id!==id) ?? current);
@@ -5950,9 +6007,21 @@ export function CanvasClient() {
         return node;
       }) ?? current);
     }
+    if(operations.some(op=>op.type==="video-patch"||op.type==="video-visibility"||op.type==="video-result"))await videoNodesStore.refresh();
     for(const op of operations) {const id=(op.id || (op.node as CanvasTextNode|undefined)?.id) as string; unsavedTextRef.current.delete(id);}
     setUnsavedTextCount(unsavedTextRef.current.size);
     historyAttemptsRef.current.delete(act);
+    // Data belongs to the authenticated account and may finish in the background;
+    // only project-navigation/selection effects are suppressed after a switch.
+    if (historyScope !== historyScopeRef.current) return;
+    if(act.kind==="mixed-add"){
+      if(undo&&(active?.members.length||0)===act.artworks.length&&(active?.textNodes.length||0)===act.textNodes.length&&(active?.videoNodes?.length||0)===act.videoNodes.length)setCreatingNew(true);
+      if(!undo){setCreatingNew(false);setActiveKey(act.projectKey);setBrowsing(false);}
+    }
+    if(act.kind==="video-add"){
+      if(undo&&!active?.members.length&&!active?.textNodes.length&&(active?.videoNodes||[]).every(node=>act.records.some(record=>record.id===node.id)))setCreatingNew(true);
+      if(!undo){setCreatingNew(false);setActiveKey(act.records[0]?.projectKey||null);setBrowsing(false);}
+    }
     if (act.kind === "workflow-add") {
       // Undoing the first import leaves an editable empty project, so redo stays
       // reachable instead of the project-disappearance effect sending it to the grid.
@@ -5962,7 +6031,7 @@ export function CanvasClient() {
     }
   }
   async function doUndo() {
-    if (!undoStack.length || historyBusyRef.current || readOnly) return;
+    if (historyScope !== historyScopeRef.current || !undoStack.length || historyBusyRef.current || readOnly) return;
     historyBusyRef.current=true;
     setHistorySaving(true);
     const act=undoStack[undoStack.length-1];
@@ -5974,7 +6043,7 @@ export function CanvasClient() {
     finally { historyBusyRef.current=false; setHistorySaving(false); }
   }
   async function doRedo() {
-    if (!redoStack.length || historyBusyRef.current || readOnly) return;
+    if (historyScope !== historyScopeRef.current || !redoStack.length || historyBusyRef.current || readOnly) return;
     historyBusyRef.current=true;
     setHistorySaving(true);
     const act=redoStack[redoStack.length-1];
@@ -5997,11 +6066,11 @@ export function CanvasClient() {
     try {
       await Promise.all(Array.from(textSaveQueuesRef.current.values()));
       const response=await privateFetchRaw("/api/canvas/history",{method:"POST",headers:{"content-type":"application/json"},
-        body:JSON.stringify({operationId:browserRandomUUID(),operations:[{type:"node-settings",id,text:id.startsWith("text-"),settings:to}]}),signal:AbortSignal.timeout(20000)});
+        body:JSON.stringify({operationId:browserRandomUUID(),operations:[{type:"node-settings",id,text:id.startsWith("text-"),video:!!videoNodesStore.getNode(id),settings:to}]}),signal:AbortSignal.timeout(20000)});
       const data=await expectJsonOk(response,L("属性保存失败","Failed to save properties"));
       const next={...nodeSettingsRef.current,[id]:to};
       if(!data.persisted)localStorage.setItem(`naumi:node-settings:${user.email.toLowerCase()}`,JSON.stringify(next));
-      nodeSettingsRef.current=next;setNodeSettings(next);pushUndo({kind:"node-settings",id,text:id.startsWith("text-"),from,to});return true;
+      nodeSettingsRef.current=next;setNodeSettings(next);pushUndo({kind:"node-settings",id,text:id.startsWith("text-"),video:!!videoNodesStore.getNode(id),from,to});return true;
     } catch(error){flashTip(error instanceof Error?error.message:t("canvas.saveFailed"));return false;}
     finally {historyBusyRef.current=false;setHistorySaving(false);}
   }
@@ -6023,7 +6092,7 @@ export function CanvasClient() {
   }
   async function saveLocalImageEdit(artwork: Artwork, crop?: CanvasCrop, file?: File) {
     if(!user || readOnly || !nodeSettingsReady || isNodeLocked(artwork.id) || localEditBusyRef.current)return;
-    if(file && (file.size>MAX_UPLOAD || !["image/png","image/jpeg","image/webp"].includes(file.type))){flashTip(L("请选择12MB以内的PNG、JPEG或WebP","Choose a PNG, JPEG or WebP up to 12MB"));return;}
+    if(file && (file.size>12*1024*1024 || !["image/png","image/jpeg","image/webp"].includes(file.type))){flashTip(L("请选择12MB以内的PNG、JPEG或WebP","Choose a PNG, JPEG or WebP up to 12MB"));return;}
     localEditBusyRef.current=true;setLocalEditBusy(true);
     try{
       const fingerprint=JSON.stringify({id:artwork.id,crop,file:file?{name:file.name,size:file.size,lastModified:file.lastModified}:null});
@@ -6075,6 +6144,7 @@ export function CanvasClient() {
   }
   // 删除当前选中节点(供面板按钮 / Delete 键)
   async function deleteSelected() {
+    if(selectedId&&videoNodesStore.getNode(selectedId)){batchDelete([selectedId]);return;}
     if (selected) await deleteTree(selected.id);
   }
 
@@ -6084,37 +6154,17 @@ export function CanvasClient() {
     const ids = p.members.map((m) => m.id);
     setConfirmModal({
       title: t("canvas.deleteProjectTitle"),
-      message: fmt(t("canvas.deleteProject"), { n: ids.length + p.textNodes.length }),
+      message: fmt(t("canvas.deleteProject"), { n: ids.length + p.textNodes.length+(p.videoNodes?.length||0) }),
       confirmLabel: t("canvas.confirmDelete"),
       onConfirm: () => void runProjectDelete(p, ids),
     });
   }
   async function runProjectDelete(p: Project, ids: string[]) {
-    if (!user) return;
+    if (!user) return;const account=canvasAccountRef.current;
     setSidebarOpen(false);
     try {
-      if (ids.length) {
-        const res = await privateFetchRaw("/api/artworks/delete", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ email: user.email, ids }),
-        });
-        await expectJsonOk(res, t("canvas.genFail"));
-      }
-      if (p.textNodes.length) {
-        const textRes = await privateFetchRaw("/api/canvas/text-nodes", {
-          method: "DELETE",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ids: p.textNodes.map((node) => node.id) }),
-        });
-        if (!textRes.ok) await expectJsonOk(textRes, t("canvas.genFail"));
-      }
-      const nameRes = await privateFetchRaw("/api/projects", {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ key: p.key }),
-      });
-      await expectJsonOk(nameRes, t("canvas.genFail"));
+      const response=await privateFetchRaw("/api/canvas/nodes/delete",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({projectKey:p.key,operationId:browserRandomUUID()})});
+      await expectJsonOk(response,t("canvas.genFail"));if(account!==canvasAccountRef.current)return;await videoNodesStore.refresh();if(account!==canvasAccountRef.current)return;
       if (p.key === activeKey) {
         setActiveKey(null);
         setSelectedId(null);
@@ -6145,13 +6195,7 @@ export function CanvasClient() {
         .slice(0, 30)
         .map((m, i) => ({ url: m.image, name: m.title || `img-${i + 1}` }));
       if (!items.length) return;
-      const res = await fetch("/api/suite/download", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ items }),
-      });
-      if (!res.ok) throw new Error();
-      const blob = await res.blob();
+      const blob = await browserImageArchive(items);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -6161,7 +6205,7 @@ export function CanvasClient() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch {
-      /* ignore */
+      flashTip(locale === "en" ? "Download failed. Please try again." : "打包下载失败，请重试");
     } finally {
       setZipping(false);
     }
@@ -6367,8 +6411,16 @@ export function CanvasClient() {
     const target = conn.target;
     if (!source || !target || source === target) return;
     if (source.startsWith("task-") || target.startsWith("task-")) return;
+    const videoTarget=videoNodesStore.nodes.find(node=>node.id===target);
+    if(videoTarget){
+      if(readOnly||isNodeLocked(target))return;
+      const choice=videoInputChoices.find(item=>item.nodeId===source);if(!choice||videoTarget.inputs.some(input=>input.nodeId===source))return;
+      try{await patchVideoNode(target,{inputs:videoModeRoles([...videoTarget.inputs,{id:`ref-${browserRandomUUID()}`,nodeId:choice.nodeId,kind:choice.kind,role:choice.kind==="text"?"context":choice.kind==="video"?"source_video":choice.kind==="audio"?"source_audio":"reference",value:choice.value}],videoTarget.config.mode)});}catch(error){flashTip(error instanceof Error?error.message:"视频引用保存失败");}return;
+    }
+
     // 连到空白占位节点 → 加为它的输入(客户端)
     if (target.startsWith("pend-")) {
+      if (pendNodesRef.current.some(node => node.id === target && (node.generating || node.uploading))) return;
       setPendNodes((prev) =>
         prev.map((p) =>
           p.id === target
@@ -6423,17 +6475,20 @@ export function CanvasClient() {
       return;
     }
     // 连到已有真实节点 → 多输入,写库(带防环)
-    void addParentToNode(target, source);
+    await addParentToNode(target, source);
   }
   // 多输入:给目标节点追加父节点(防环:源不能是目标的后代)
   async function addParentToNode(targetId: string, sourceId: string) {
-    if (readOnly || !user || !active) return;
+    if (readOnly || !user || !active || isNodeLocked(targetId) || isNodeLocked(sourceId)) return;
+    const account = canvasAccountRef.current;
     const byId = new Map(active.members.map((m) => [m.id, m]));
+    const target = byId.get(targetId);
+    if (target && explicitCanvasParent(target, sourceId)) return; // Existing link: no duplicate undo entry.
     const parents = (id: string): string[] => {
       const m = byId.get(id);
-      if (!m || m.source === "canvas-add") return [];
+      if (!m) return [];
       const ps: string[] = [];
-      if (m.parentId && byId.has(m.parentId)) ps.push(m.parentId);
+      if (m.parentId && byId.has(m.parentId) && explicitCanvasParent(m, m.parentId)) ps.push(m.parentId);
       for (const pid of m.parentIds ?? [])
         if (pid && byId.has(pid)) ps.push(pid);
       return ps;
@@ -6469,63 +6524,74 @@ export function CanvasClient() {
         parentId: sourceId,
         added: true,
       }); // 连线可撤销(undo=剪断)
-      await mergeWorks([targetId]); // 只补受影响的目标节点这一行
+      await synchronizeCanvasArtworks([targetId], async () => {
+        const fresh = await mergeWorks([targetId]);
+        if (!fresh.find(art => art.id === targetId)?.parentIds?.includes(sourceId)) throw new Error("连线已保存，参考图尚未同步，请稍后刷新");
+        return fresh;
+      }, () => canvasAccountRef.current === account);
+      flashTip(locale === "en" ? "Reference connected" : "已连接参考图");
     } catch (e) {
       flashTip(e instanceof Error ? e.message : t("canvas.genFail"));
     }
   }
   // 剪断连线:把 source 从 target 的父节点(primary / parent_ids)里移除
   async function cutEdge(edge: { id: string; source: string; target: string }) {
-    if (readOnly || !user) return;
-    setEdgeCut(null);
-    // 乐观:本地先去掉这条线,点击即刻有反馈
-    setRfEdges((eds) => eds.filter((e) => e.id !== edge.id));
-    if (edge.source.startsWith("text-") && edge.target.startsWith("text-")) { await updateTextReference(edge.target, edge.source, false); return; }
-    if (edge.source.startsWith("text-")) {
-      const textNode = textNodes.find((node) => node.id === edge.source);
-      if (!textNode) return;
-      const updated: CanvasTextNode = {
-        ...textNode,
-        targetIds: (textNode.targetIds ?? []).filter((id) => id !== edge.target),
-        updatedAt: new Date().toISOString(),
-      };
-      pushUndo({
-        kind: "text-patch",
-        id: textNode.id,
-        from: textPatchOf(textNode),
-        to: textPatchOf(updated),
-      });
-      setTextNodes((current) =>
-        current.map((node) => (node.id === updated.id ? updated : node))
-      );
-      await persistTextNode(updated);
-      return;
-    }
-    if (edge.target.startsWith("text-")) {
-      await updateTextReference(edge.target, edge.source, false);
-      return;
-    }
+    if (readOnly || !user || historyBusyRef.current || cuttingEdgesRef.current.has(edge.id)) return;
+    const pending = pendNodesRef.current.find(node => node.id === edge.target);
+    if (edge.source.startsWith("task-") || edge.target.startsWith("task-") || pending?.generating || pending?.uploading) return;
+    if (!rfEdges.some(current => current.id === edge.id)) return;
+    cuttingEdgesRef.current.add(edge.id);
+    edgeHoverHintRef.current?.clear();
     try {
-      const res = await privateFetchRaw("/api/artworks/parents", {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          email: user.email,
-          id: edge.target,
-          parentId: edge.source,
-        }),
-      });
-      await expectJsonOk(res, t("canvas.genFail"));
-      pushUndo({
-        kind: "parent",
-        targetId: edge.target,
-        parentId: edge.source,
-        added: false,
-      }); // 剪线可撤销(undo=重新连回)
-      await mergeWorks([edge.target]); // 只补受影响的目标节点这一行
+      if (pending) {
+        const inputs = pending.inputs.filter(id => id !== edge.source);
+        const to = { inputs, parentId: pending.parentId === edge.source ? inputs[0] ?? null : pending.parentId, linked: inputs.length > 0 };
+        pushUndo({ kind: "pending-link", id: pending.id, from: { inputs: [...pending.inputs], parentId: pending.parentId, linked: pending.linked }, to });
+        setPendNodes(current => current.map(node => node.id === pending.id ? { ...node, ...to } : node));
+      } else if(videoNodesStore.getNode(edge.target)){
+        const node=videoNodesStore.getNode(edge.target)!;if(isNodeLocked(node.id))return;
+        const inputs=node.inputs.filter(input=>input.nodeId.replace(/^(?:text|image|video|audio):/,"")!==edge.source);
+        await patchVideoNode(node.id,{inputs:videoModeRoles(inputs,node.config.mode)});
+      } else if (edge.source.startsWith("text-") || edge.target.startsWith("text-")) {
+        // A product binding draws the same line as a reference: remove both fields.
+        // Complete queued text saves first so an older draft cannot recreate the edge.
+        await Promise.all(Array.from(textSaveQueuesRef.current.values()));
+        const inbound = edge.target.startsWith("text-");
+        const textNode = textNodesRef.current.find(node => node.id === (inbound ? edge.target : edge.source));
+        if (!textNode) return;
+        const from = textPatchOf(textNode);
+        const to = inbound ? { ...from, sourceIds: from.sourceIds?.filter(id => id !== edge.source), productIds: from.productIds?.filter(id => id !== edge.source) }
+          : { ...from, targetIds: from.targetIds?.filter(id => id !== edge.target) };
+        const response = await privateFetchRaw("/api/canvas/history", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ operationId: browserRandomUUID(), operations: [{ type: "text-patch", id: textNode.id, fields: to }] }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        await expectJsonOk(response, t("canvas.genFail"));
+        pushUndo({ kind: "text-patch", id: textNode.id, from, to });
+        setTextNodes(current => current.map(node => node.id === textNode.id ? { ...node, sourceIds: to.sourceIds, productIds: to.productIds, targetIds: to.targetIds } : node));
+        const draft = unsavedTextRef.current.get(textNode.id);
+        if (draft?.updatedAt === textNode.updatedAt) {
+          unsavedTextRef.current.delete(textNode.id);
+          setUnsavedTextCount(unsavedTextRef.current.size);
+        }
+      } else {
+        const res = await privateFetchRaw("/api/artworks/parents", {
+          method: "DELETE", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: user.email, id: edge.target, parentId: edge.source }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        await expectJsonOk(res, t("canvas.genFail"));
+        pushUndo({ kind: "parent", targetId: edge.target, parentId: edge.source, added: false });
+        await mergeWorks([edge.target]);
+      }
+      setRfEdges(current => current.filter(item => item.id !== edge.id));
+      setSelectedEdge(current => current?.id === edge.id ? null : current);
     } catch (e) {
-      await mergeWorks([edge.target]);
+      // Keep the persisted line and its selection on failure; retry remains available.
       flashTip(e instanceof Error ? e.message : t("canvas.genFail"));
+    } finally {
+      cuttingEdgesRef.current.delete(edge.id);
     }
   }
   function onConnectEnd(
@@ -6567,7 +6633,7 @@ export function CanvasClient() {
     } else {
       // 「图片」:落点建好节点后,把光标落进提示词框,写"改什么"→点生成出衍生(img2img)
       const textSource = textNodes.find((node) => node.id === sourceId);
-      setEditPrompt(textSource?.content || textSource?.prompt || "");
+      imageDraft.seed(pend.id, { prompt: textSource?.content || textSource?.prompt || "" });
       wantFocusPendPrompt.current = true;
     }
   }
@@ -6586,8 +6652,11 @@ export function CanvasClient() {
     e.preventDefault();
     e.stopPropagation();
     if (node.id.startsWith("task-")) return;
+    setSelectedEdge(null);
+    setRfEdges(current => current.map(edge => edge.selected ? { ...edge, selected: false } : edge));
     setSpawnMenu(null);
     const p = relPoint(e);
+    if(node.id.startsWith("text-")&&multiSel.length>1&&multiSel.includes(node.id)){setCtxMenu({x:p.x,y:p.y,cx:e.clientX,cy:e.clientY,nodeId:node.id});return;}
     if (node.id.startsWith("text-") || node.id.startsWith("pend-")) {
       setSelectedId(null); setMultiSel([]);
       setRfNodes(current => current.map(item => item.selected ? { ...item, selected: false } : item));
@@ -6625,7 +6694,7 @@ export function CanvasClient() {
       const currentEdges = rfRef.current?.getEdges() ?? rfEdges;
       const artworkIds = new Set(active.members.map(member => member.id));
       const textIds = new Set(active.textNodes.map(node => node.id));
-      const mobileIds = new Set([...artworkIds, ...textIds]);
+      const mobileIds = new Set([...artworkIds, ...textIds,...(active.videoNodes||[]).map(node=>node.id)]);
       const input = currentNodes.map(node => ({
         id: node.id, ...flowNodeSize(node), x: node.position.x, y: node.position.y,
         fixed: !mobileIds.has(node.id) || isNodeLocked(node.id),
@@ -6668,14 +6737,19 @@ export function CanvasClient() {
   }
 
   // 下载单张图
+  function downloadVideo(url:string){const link=document.createElement('a');link.href=mediaDownloadHref(url);link.download='video.mp4';document.body.appendChild(link);link.click();link.remove();}
   async function downloadOne(image: string) {
     try {
       const filename = createImageDownloadName();
-      const r = await fetch(
-        `/api/download?u=${encodeURIComponent(image)}&n=${encodeURIComponent(filename)}`
-      );
-      if (!r.ok) throw new Error();
-      const blob = await r.blob();
+      let blob: Blob;
+      try {
+        if(!imageCacheSource(image))throw new Error('native download');
+        blob=await cachedImageBlob(image);
+      } catch(error) {
+        if(error instanceof ImageCacheDenied)throw error;
+        const r=await fetch(`/api/download?u=${encodeURIComponent(image)}&n=${encodeURIComponent(filename)}`);
+        if(!r.ok)throw new Error();blob=await r.blob();
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -6685,7 +6759,7 @@ export function CanvasClient() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch {
-      /* ignore */
+      flashTip(locale === "en" ? "Download failed. Please try again." : "下载失败，请重试");
     }
   }
 
@@ -6701,7 +6775,10 @@ export function CanvasClient() {
   // ── 节点操作(真功能,对齐原型右键菜单)──
   // 创建副本 / 粘贴:复制成一个独立节点(无连线),落在源节点旁边
   async function duplicateArt(a: Artwork) {
-    if (readOnly || !user) return;
+    if (readOnly || !user || duplicateBusyRef.current.has(a.id)) return;
+    duplicateBusyRef.current.add(a.id);
+    const contextEpoch = canvasContextEpochRef.current;
+    const contextProjectKey = activeProjectRef.current?.key || null;
     // 落点:源节点当前位置右下偏移
     const sn = rfNodes.find((n) => n.id === a.id);
     const sx = sn?.position.x ?? a.canvasX ?? 0;
@@ -6734,11 +6811,24 @@ export function CanvasClient() {
       });
       const d = await readJsonSafe(r);
       if (!r.ok || !d?.id) throw new Error(d?.error || t("canvas.genFail"));
-      if (d?.id) pendingNodeRef.current = d.id; // 选中新节点
       const fresh = await mergeWorks(d?.id ? [d.id] : []);
-      pushAddUndo(d?.id ?? null, fresh);
+      if (!fresh.some(artwork => artwork.id === d.id)) {
+        if (pendingNodeRef.current === d.id) pendingNodeRef.current = null;
+        flashTip(locale === "en" ? "Node copied. Refresh the canvas to view it." : "节点已复制，请刷新画布查看");
+        return;
+      }
+      if (contextEpoch === canvasContextEpochRef.current && (activeProjectRef.current?.key || null) === contextProjectKey) {
+        if (active) setSelectedId(d.id);
+        else {
+          pendingNodeRef.current = d.id;
+          setWorks(current => current ? [...current] : fresh);
+        }
+        pushAddUndo(d.id, fresh);
+      }
     } catch {
-      /* ignore */
+      flashTip(locale === "en" ? "Could not duplicate this node. Please try again." : "复制节点失败，请重试");
+    } finally {
+      duplicateBusyRef.current.delete(a.id);
     }
   }
   /**
@@ -6746,7 +6836,7 @@ export function CanvasClient() {
    * 其余场景只有确认是本画布节点格式时才执行内部节点粘贴。
    */
   function handleCanvasPaste(event: ClipboardEvent) {
-    if (event.target instanceof Element && event.target.closest('[data-canvas-hotkeys-scope="assistant"]')) return;
+    if (event.target instanceof Element && event.target.closest('[data-canvas-hotkeys-blocked="true"], [data-canvas-hotkeys-scope="assistant"]')) return;
     if (
       !ready ||
       !user ||
@@ -6754,7 +6844,7 @@ export function CanvasClient() {
       browsing ||
       loading ||
       canvasShortcutLayerOpen ||
-      document.querySelector('[data-canvas-hotkeys-blocked="true"]:not(button), .fixed.inset-0')
+      document.querySelector(CANVAS_MODAL_SELECTOR)
     ) {
       return;
     }
@@ -6782,9 +6872,10 @@ export function CanvasClient() {
       return;
     }
     if (isEditableClipboardTarget(event.target)) return;
+    const nodeId = canvasNodeIdFromClipboard(data);
+    const generic=readGenericNodeClip(nodeId||undefined);if(nodeId&&generic){event.preventDefault();void duplicateCanvasNodes(generic.ids);return;}
     const copied = nodeClipRef.current;
     if (!copied) return;
-    const nodeId = canvasNodeIdFromClipboard(data);
     if (nodeId !== copied.id) return;
     const box = canvasAreaRef.current?.getBoundingClientRect();
     if (!box) return;
@@ -6794,23 +6885,24 @@ export function CanvasClient() {
   canvasPasteHandlerRef.current = handleCanvasPaste;
 
   // Multi-select and native file drops share one import path. Copy the live FileList first.
-  function uploadRoot(files: FileList | null) {
+  function uploadRoot(files: FileList | File[] | null, options?:{assistant:boolean;isCurrent:()=>boolean}):Promise<string[]> {
     const picked = Array.from(files ?? []);
     if (rootUploadRef.current) rootUploadRef.current.value = "";
-    if (readOnly || !user || browsing || !picked.length) return;
+    if (readOnly || !user || browsing || !picked.length) return Promise.resolve([]);
     const box = canvasAreaRef.current?.getBoundingClientRect();
     const center = rfRef.current?.screenToFlowPosition({
       x: (box?.left ?? 0) + (box?.width ?? 0) / 2,
       y: (box?.top ?? 0) + (box?.height ?? 0) / 2,
     }, { snapToGrid: false }) ?? { x: 0, y: 0 };
-    const ctx = uploadCtxRef.current ?? {
+    const ctx = (!options?.assistant ? uploadCtxRef.current : null) ?? {
       parentId: activeRootId(), x: center.x - NODE_W / 2, y: center.y - NODE_H / 2,
     };
-    uploadCtxRef.current = null;
+    if(!options?.assistant)uploadCtxRef.current = null;
     const scope = importScopeRef.current;
     if (ctx.parentId) scope.rootId = ctx.parentId;
     const id = ++importSeqRef.current;
     const email = user.email;
+    const uploadAccount = canvasAccountRef.current;
     const failures: { name: string; message: string }[] = [];
     const valid = picked.filter(file => {
       const supported = /^(image\/png|image\/jpeg|image\/webp)$/.test(file.type) ||
@@ -6824,27 +6916,19 @@ export function CanvasClient() {
     const canvasGroupId = valid.length > 1
       ? `canvas-import-${Date.now()}-${id}`
       : null;
-    const occupied = [...rfNodes.map(node => node.position), ...scope.positions];
     const columns = Math.min(4, Math.ceil(Math.sqrt(valid.length)));
-    const entries = valid.map((file, i) => {
-      const pos = {
-        x: Math.round(ctx.x + (i % columns) * (NODE_W + X_GAP)),
-        y: Math.round(ctx.y + Math.floor(i / columns) * (NODE_H + Y_GAP)),
-      };
-      while (occupied.some(p => Math.abs(p.x - pos.x) < NODE_W + 24 && Math.abs(p.y - pos.y) < NODE_H + 24)) {
-        pos.y += NODE_H + Y_GAP;
-      }
-      occupied.push(pos);
-      scope.positions.push(pos); // Reserve immediately, including batches still in the queue.
-      return { file, pos };
-    });
+    const entries = valid.map(file => ({ file, pos: { x: ctx.x, y: ctx.y } }));
     setImageImports(current => [...current.filter(batch => !batch.finished || batch.errors.length > 0), {
-      id, total: picked.length, done: failures.length, success: 0, errors: failures, finished: false,
+      id, owner: email.toLowerCase(), total: picked.length, done: failures.length, success: 0, errors: failures, finished: false,
       phase: "optimizing", originalBytes: valid.reduce((sum, file) => sum + file.size, 0),
       uploadBytes: valid.reduce((sum, file) => sum + file.size, 0), uploadedBytes: 0,
     }]);
     const run = async () => {
-      const prepared = await prepareImageUploads(entries.map(entry => entry.file), 3);
+      if(options&&!options.isCurrent()){
+        setImageImports(current=>current.map(batch=>batch.id===id?{...batch,finished:true,phase:"done"}:batch));
+        return [];
+      }
+      const prepared = await prepareImageUploads(entries.map(entry => entry.file), 1, {preserveOriginal:true});
       // 解码完成后按图片比例生成舒适的画布初始尺寸；原图像素仍单独保存。
       const preparedCanvasSizes = prepared.map((item) =>
         adaptiveCanvasImageSize(item.width, item.height)
@@ -6870,23 +6954,21 @@ export function CanvasClient() {
       batchHeight = Math.max(0, batchHeight - Y_GAP);
       const firstCanvasSize = preparedCanvasSizes[0] ?? { width: NODE_W, height: NODE_H - NODE_LABEL_H };
       const baseX = ctx.x + NODE_W / 2 - firstCanvasSize.width / 2;
-      let baseY = ctx.y + NODE_H / 2 - (firstCanvasSize.height + NODE_LABEL_H) / 2;
+      const baseY = ctx.y + NODE_H / 2 - (firstCanvasSize.height + NODE_LABEL_H) / 2;
       const existingRects = [
-        ...rfNodes.map((node) => {
+        ...(importScopeRef.current === scope ? rfRef.current?.getNodes() ?? rfNodes : rfNodes).map((node) => {
           const size = flowNodeSize(node);
           return { x: node.position.x, y: node.position.y, width: size.width, height: size.height };
         }),
         ...scope.rects,
       ];
-      while (existingRects.some((rect) =>
-        baseX < rect.x + rect.width + 24 && baseX + batchWidth + 24 > rect.x &&
-        baseY < rect.y + rect.height + 24 && baseY + batchHeight + 24 > rect.y
-      )) {
-        baseY = Math.max(...existingRects.map((rect) => rect.y + rect.height + Y_GAP));
-      }
+      // Allocate only the new batch near the requested point. A distant node must
+      // never push an upload to the bottom of the entire project.
+      const nearby = placeGenerationPreview({ x: baseX, y: baseY },
+        { width: batchWidth, height: batchHeight }, existingRects);
       entries.forEach((entry, index) => {
-        entry.pos.x = Math.round(baseX + relative[index].x);
-        entry.pos.y = Math.round(baseY + relative[index].y);
+        entry.pos.x = Math.round(nearby.x + relative[index].x);
+        entry.pos.y = Math.round(nearby.y + relative[index].y);
       });
       const batchRects = entries.map((entry, index) => ({
         x: entry.pos.x,
@@ -6911,6 +6993,8 @@ export function CanvasClient() {
         const selected = prepared[index];
         let error = "";
         try {
+          if(options&&!options.isCurrent())throw new Error(locale==='en'?'Conversation changed; upload cancelled.':'对话已切换，已取消尚未开始的上传。');
+          if(selected.error)throw new Error(selected.error);
           const fd = new FormData();
           fd.append("email", email);
           fd.append("image", selected.file);
@@ -6926,7 +7010,7 @@ export function CanvasClient() {
               setImageImports(current => current.map(batch => batch.id === id ? {
                 ...batch, uploadedBytes: Math.round(loaded.reduce((sum, value) => sum + value, 0)),
               } : batch));
-            }
+            }, 120_000, options ? () => {if(!options.isCurrent())throw new Error("对话已切换，已取消尚未开始的上传。");} : undefined
           );
           if (!d?.id) throw new Error(d?.error || t("canvas.importFailed"));
           ids[index] = d.id;
@@ -6944,37 +7028,56 @@ export function CanvasClient() {
       let next = 0;
       // The first successful image is the project root; a failed first image must not split the batch.
       while (!scope.rootId && next < entries.length) await upload(next++);
-      await Promise.all(Array.from({ length: Math.min(4, entries.length - next) }, async () => {
+      await Promise.all(Array.from({ length: Math.min(2, entries.length - next) }, async () => {
         while (next < entries.length) await upload(next++);
       }));
       const added = ids.filter((value): value is string => !!value);
       scope.rects = scope.rects.filter((rect) => rect.owner !== id || !!ids[rect.index]);
-      if (added.length) {
+      setImageImports(current => current.map(batch => batch.id === id ? { ...batch, nodeIds: added, phase: "sync" } : batch));
+      if (added.length && (!options || options.isCurrent())) {
         // Background uploads must not drag the user back after they switch projects.
-        if (importScopeRef.current === scope) {
+        if (importScopeRef.current === scope && !options?.assistant) {
           openPendingNodeWithoutSelectionRef.current = true;
           pendingNodeRef.current = added[0];
         }
-        const fresh = await mergeWorks(added);
+        const fresh = await synchronizeCanvasArtworks(added, () => mergeWorks(added), () => canvasAccountRef.current === uploadAccount);
         if (importScopeRef.current === scope) pushAddUndoMany(added, fresh);
       }
       setImageImports(current => current.map(batch => batch.id === id ? {
-        ...batch, finished: true, phase: "done", uploadedBytes: batch.uploadBytes,
+        ...batch, finished: true, phase: "done", uploadedBytes: batch.uploadBytes, nodeIds: added,
       } : batch));
+      return added;
     };
-    // Batches stay ordered; after root creation, each batch uses up to four uploads.
-    scope.queue = scope.queue.then(run, run).catch(() => {
+    // Batches stay ordered; after root creation, each batch uses up to two uploads.
+    const result = scope.queue.then(run, run).catch(() => {
       setImageImports(current => current.map(batch => batch.id === id ? {
         ...batch, finished: true,
-        errors: [...batch.errors, { name: t("canvas.importSync"), message: t("canvas.importSyncFailed") }],
+        phase: batch.nodeIds?.length ? "sync" : batch.phase,
+        errors: [...batch.errors, { name: t("canvas.importSync"), message: batch.nodeIds?.length ? "图片已保存，画布尚未同步；请点击同步图片，无需重新上传" : t("canvas.importSyncFailed") }],
       } : batch));
-    }).finally(() => {
-      const reserved = new Set(entries.map(entry => entry.pos));
-      scope.positions = scope.positions.filter(pos => !reserved.has(pos));
+      return [];
     });
+    scope.queue=result.then(()=>{});
+    return result;
   }
+  async function retryImportSynchronization(batchId: number) {
+    const batch = imageImports.find(item => item.id === batchId);
+    if (!batch?.nodeIds?.length || batch.owner !== user?.email.toLowerCase() || readOnly || importResyncRef.current.has(batchId)) return;
+    importResyncRef.current.add(batchId);
+    const account = canvasAccountRef.current;
+    setImageImports(current => current.map(item => item.id === batchId ? { ...item, finished: false } : item));
+    try {
+      const fresh = await synchronizeCanvasArtworks(batch.nodeIds, () => mergeWorks(batch.nodeIds!), () => canvasAccountRef.current === account);
+      pushAddUndoMany(batch.nodeIds, fresh);
+      setImageImports(current => current.map(item => item.id === batchId ? { ...item, finished: true, phase: "done", errors: item.errors.filter(error => error.name !== t("canvas.importSync")) } : item));
+    } catch {
+      setImageImports(current => current.map(item => item.id === batchId ? { ...item, finished: true, phase: "sync" } : item));
+    } finally { importResyncRef.current.delete(batchId); }
+  }
+
   // 在画布某屏幕点(相对画布区)上传图片:落在当前项目、该点的画布坐标
   function triggerUpload(screenX: number, screenY: number) {
+    const viewport = rfRef.current?.getViewport() ?? viewportRef.current;
     const z = viewport.zoom || 1;
     const wx = (screenX - viewport.x) / z - NODE_W / 2;
     const wy = (screenY - viewport.y) / z - NODE_H / 2;
@@ -6991,14 +7094,23 @@ export function CanvasClient() {
   }
   // 从生成历史选择:在画布某点打开作品选择器
   function openHistoryPicker(screenX: number, screenY: number) {
+    if (readOnly || historyAddingRef.current) return;
+    const viewport = rfRef.current?.getViewport() ?? viewportRef.current;
     const z = viewport.zoom || 1;
     const wx = (screenX - viewport.x) / z - NODE_W / 2;
     const wy = (screenY - viewport.y) / z - NODE_H / 2;
+    setHistoryPickerError(null);
+    setHistoryVisibleCount(60);
     setHistoryPicker({ x: wx, y: wy });
   }
   // 选中历史作品 → 作为节点加入当前项目(落在记下的点)
   async function addFromHistory(a: Artwork) {
-    if (readOnly || !user || !historyPicker) return;
+    if (readOnly || !user || !historyPicker || historyAddingRef.current) return;
+    historyAddingRef.current = true;
+    setHistoryAddingId(a.id);
+    setHistoryPickerError(null);
+    const contextEpoch = canvasContextEpochRef.current;
+    const contextProjectKey = activeProjectRef.current?.key || null;
     let parentId: string | null = null;
     if (active) {
       const ids = new Set(active.members.map((m) => m.id));
@@ -7008,7 +7120,6 @@ export function CanvasClient() {
       parentId = root?.id ?? active.members[0]?.id ?? null;
     }
     const pos = historyPicker;
-    setHistoryPicker(null);
     try {
       const r = await privateFetchRaw("/api/artworks/add", {
         method: "POST",
@@ -7037,11 +7148,27 @@ export function CanvasClient() {
       });
       const d = await readJsonSafe(r);
       if (!r.ok || !d?.id) throw new Error(d?.error || t("canvas.genFail"));
-      if (d?.id) pendingNodeRef.current = d.id;
       const fresh = await mergeWorks(d?.id ? [d.id] : []);
-      pushAddUndo(d?.id ?? null, fresh);
+      if (!fresh.some(artwork => artwork.id === d.id)) {
+        if (pendingNodeRef.current === d.id) pendingNodeRef.current = null;
+        setHistoryPicker(null);
+        flashTip(locale === "en" ? "Artwork added. Refresh the canvas to view it." : "作品已添加，请刷新画布查看");
+        return;
+      }
+      if (contextEpoch === canvasContextEpochRef.current && (activeProjectRef.current?.key || null) === contextProjectKey) {
+        if (active) setSelectedId(d.id);
+        else {
+          pendingNodeRef.current = d.id;
+          setWorks(current => current ? [...current] : fresh);
+        }
+        pushAddUndo(d.id, fresh);
+      }
+      setHistoryPicker(null);
     } catch {
-      /* ignore */
+      setHistoryPickerError(locale === "en" ? "Could not add this artwork. Please try again." : "添加失败，请重试");
+    } finally {
+      historyAddingRef.current = false;
+      setHistoryAddingId(null);
     }
   }
   // 在画布某屏幕点新建一个空白占位节点(linked=拉线建的,连源节点)
@@ -7051,6 +7178,7 @@ export function CanvasClient() {
     parentId: string | null,
     linked: boolean
   ): Pend {
+    const viewport = rfRef.current?.getViewport() ?? viewportRef.current;
     const z = viewport.zoom || 1;
     const wx = (screenX - viewport.x) / z - NODE_W / 2;
     const wy = (screenY - viewport.y) / z - NODE_H / 2;
@@ -7068,6 +7196,7 @@ export function CanvasClient() {
       inputs: linked && parentId ? [parentId] : [],
     };
     setPendNodes((prev) => [...prev, pend]);
+    setGenerationMode("standard");
     // 选中新空白节点 → 自动出生成 dock(图3:加节点即可直接写提示词生成)
     setSelectedId(null);
     setSelectedTextId(null);
@@ -7076,7 +7205,7 @@ export function CanvasClient() {
     return pend;
   }
   // 将框选图片作为同一个新节点的多输入。新节点沿用现有生成 Dock，用户可继续
-  // 写提示词、选比例/数量后生成；Images API 单次最多接收 6 张参考图。
+  // 写提示词、选比例/数量后生成；本站单次最多提交 16 张参考图；执行通道按已发布能力筛选。
   function createMergeNodeFromSelection() {
     if (readOnly || selectedBatchArts.length < 2) return;
     const inputs = selectedBatchIds.slice(0, MAX_TOTAL_IMAGES);
@@ -7107,7 +7236,7 @@ export function CanvasClient() {
     clearCanvasSelection(true);
     setSelectedId(null);
     setSelectedPendId(id);
-    setEditPrompt("");
+    imageDraft.seed(id, { prompt: "", ratio: "auto" });
     setGenerationMode("standard");
     setGenCount(1);
     wantFocusPendPrompt.current = true;
@@ -7159,6 +7288,13 @@ export function CanvasClient() {
         );
       }, 0);
     });
+  }
+  function createCanvasNode(kind: "text" | "image" | "video", point = centerScreen()) {
+    if (readOnly) return;
+    setNodeTypeMenu(null);
+    if (kind === "text") addTextNodeAtScreen(point.x, point.y);
+    else if (kind === "image") addPendAtScreen(point.x, point.y, null, false);
+    else if (canFeature("video")) void openVideoNodeFromSelection(true, point);
   }
   // 底部工具条:＋ 添加空白节点(画布中心)
   function toolAddNode() {
@@ -7283,6 +7419,7 @@ export function CanvasClient() {
     }
   ) {
     if (readOnly || !user) return;
+    const viewport = rfRef.current?.getViewport() ?? viewportRef.current;
     const z = viewport.zoom || 1;
     const id = `text-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const projectKey = options?.forceNewProject
@@ -7338,7 +7475,7 @@ export function CanvasClient() {
     );
   }
 
-  function commitTextNodeContent(id: string, content: string) {
+  function commitTextNodeContent(id: string, content: string, initialContent?: string) {
     if(readOnly || isNodeLocked(id))return;
     const node = textNodes.find((item) => item.id === id);
     if (node) {
@@ -7347,30 +7484,35 @@ export function CanvasClient() {
         content: content.slice(0, 12000),
         updatedAt: new Date().toISOString(),
       };
-      // 内容真的变了才记撤销(失焦不改动则不入栈)
-      if (node.content !== updated.content) {
+      // onChange already updates controlled state. Preserve the focus-time text
+      // instead of mistaking the latest draft for the undo baseline on blur.
+      const patch = canvasTextEditPatch(textPatchOf(node), updated.content, initialContent);
+      if (patch) {
         pushUndo({
           kind: "text-patch",
           id,
-          from: textPatchOf(node),
-          to: textPatchOf(updated),
+          from: patch.from,
+          to: patch.to,
         });
       }
       setTextNodes((current) => current.map((item) => (item.id === id ? updated : item)));
       void persistTextNode(updated);
     }
   }
-  async function generateTextNode() {
-    if (!selectedText || readOnly || !nodeSettingsReady || isNodeLocked(selectedText.id) || !textPrompt.trim() || selectedText.status === "generating") return;
-    const prompt = textPrompt.trim();
+  async function generateTextNode(options?: { node: CanvasTextNode; prompt: string; silent?: boolean }): Promise<boolean> {
+    const target = options?.node ?? selectedText, prompt = (options?.prompt ?? textPrompt).trim();
+    if (!target || readOnly || !nodeSettingsReady || isNodeLocked(target.id) || !prompt || target.status === "generating" || generationOperationRef.current.has(`text:${target.id}`)) return false;
+    generationOperationRef.current.add(`text:${target.id}`);
+    const epoch = canvasContextEpochRef.current, account = canvasAccountRef.current;
+    const isCurrent = () => batchRunMountedRef.current && epoch === canvasContextEpochRef.current && account === canvasAccountRef.current;
     const pending: CanvasTextNode = {
-      ...selectedText,
+      ...target,
       prompt,
       title: prompt.replace(/\s+/g, " ").slice(0, 22) || t("canvas.textGenerate"),
       status: "generating",
       updatedAt: new Date().toISOString(),
     };
-    setTextError(null);
+    if (!options?.silent) setTextError(null);
     setTextNodes((current) =>
       current.map((node) => (node.id === pending.id ? pending : node))
     );
@@ -7390,12 +7532,14 @@ export function CanvasClient() {
         status: "completed",
         updatedAt: new Date().toISOString(),
       };
+      if (!isCurrent()) return false;
       setTextModel(String(data.model || textModel));
       setTextNodes((current) =>
         current.map((node) => (node.id === completed.id ? completed : node))
       );
-      await persistTextNode(completed);
+      return !!await persistTextNode(completed);
     } catch (error) {
+      if (!isCurrent()) return false;
       const message = error instanceof Error ? error.message : t("canvas.textGenerateFail");
       const failed: CanvasTextNode = {
         ...pending,
@@ -7405,9 +7549,10 @@ export function CanvasClient() {
       setTextNodes((current) =>
         current.map((node) => (node.id === failed.id ? failed : node))
       );
-      setTextError(message);
+      if (!options?.silent) setTextError(message);
       await persistTextNode(failed);
-    }
+      return false;
+    } finally { generationOperationRef.current.delete(`text:${target.id}`); }
   }
 
   // ===== 竞品反推 → 智能帮写 → 成套生成 链路 =====
@@ -7533,40 +7678,76 @@ export function CanvasClient() {
     }
   }
 
-  async function batchRunImages(arts: Artwork[]) {
-    if (readOnly || !arts.length || batchRunBusy) return;
-    setBatchRunBusy(true);
-    setCtxMenu(null);
-    const queue = [...arts];
-    let done = 0;
-    const sharedPrompt = editPrompt.trim();
-    const worker = async () => {
-      while (queue.length) {
-        const art = queue.shift();
-        if (!art) break;
-        const prompt = sharedPrompt || art.prompt || FAITHFUL_REGEN_PROMPT;
-        const result = await runGen(art, prompt, {
-          ratio: genRatio === "auto" ? art.ratio || "1:1" : genRatio,
-          style: genStyle,
-          count: genCount,
-          resolution: genResolution,
-          parentId: art.id,
-          refUrls: [art.image],
-          operationKey: `batch-run:${art.id}:${Date.now()}`,
-          taskLabel: "批量运行中…",
-          selectOnComplete: false,
-          userPrompt: sharedPrompt,
-        });
-        if (result.length) done++;
-      }
-    };
+  function currentSelectionRunTargets(ids: string[]) {
+    if (!ids.length) return [];
+    const selectedIds = new Set(ids);
+    const positions = new Map((rfRef.current?.getNodes() ?? []).map(node => [node.id, node.position]));
+    const busyIds = new Set(generationTasks.filter(task => !task.failure || generationFailureBlocks(task.failure)).map(task => task.sourceId));
+    const point = (id: string, x = 0, y = 0) => positions.get(id) || { x, y };
+    const busy = (id: string) => busyIds.has(id) || generationOperationRef.current.has(`node:${id}`) || generationOperationRef.current.has(`retry:${id}`) || pendNodesRef.current.some(node => node.generating && node.operationKey === `node:${id}`);
+    return selectionRunTargets(ids, [
+      ...(activeProjectRef.current?.members || []).filter(art => selectedIds.has(art.id)).map(art => ({ id: art.id, kind: "image" as const, ...point(art.id, art.canvasX ?? 0, art.canvasY ?? 0), locked: isNodeLocked(art.id), busy: busy(art.id), runnable: canFeature("generate") && art.status === "completed" && !art.videoUrl && art.category !== "audio" && art.category !== "media" && !["workflow-decoration", "workflow-placeholder"].includes(art.source || "") && hasRenderableImage(art.image) })),
+      ...textNodesRef.current.filter(node => selectedIds.has(node.id) && node.projectKey === activeKey).map(node => ({ id: node.id, kind: "text" as const, ...point(node.id, node.canvasX, node.canvasY), locked: isNodeLocked(node.id), busy: node.status === "generating" || generationOperationRef.current.has(`text:${node.id}`), runnable: !!(node.content || node.prompt).trim() })),
+      ...pendNodesRef.current.filter(node => selectedIds.has(node.id)).map(node => ({ id: node.id, kind: "pending" as const, ...point(node.id, node.x, node.y), busy: node.generating || node.uploading || node.needsAttention || generationOperationRef.current.has(`pend:${node.id}`), runnable: canFeature("generate") && !node.taskId && node.inputs.some(id => activeProjectRef.current?.members.some(art => art.id === id && hasRenderableImage(art.image) && !art.videoUrl) || textNodesRef.current.some(text => text.id === id && text.projectKey === activeKey && text.status !== "generating" && !!(text.content || text.prompt).trim())) })),
+    ]);
+  }
+
+  async function batchRunSelection(ids = multiSel) {
+    if (readOnly || !user || !nodeSettingsReady || historySaving || batchRunLockRef.current) return;
+    const targets = currentSelectionRunTargets(ids);
+    const initiallySkipped = new Set(ids).size - targets.length;
+    if (!targets.length) return;
+    // A synchronous guard closes the double-click gap before React rerenders.
+    batchRunLockRef.current = true;
+    setBatchRunBusy(true); setBatchRunProgress({ completed: 0, total: targets.length }); setCtxMenu(null);
+    const epoch = canvasContextEpochRef.current, account = canvasAccountRef.current;
+    const isCurrent = () => batchRunMountedRef.current && epoch === canvasContextEpochRef.current && account === canvasAccountRef.current;
     try {
-      await Promise.all([worker(), worker()]);
-      flashTip(`批量运行完成 ${done}/${arts.length}`);
+      const result = await runSelectionBatch(targets, {
+        isCurrent,
+        canRun: target => !batchRunAccessRef.current.readOnly && batchRunAccessRef.current.ready && (target.kind === "text" || batchRunAccessRef.current.canGenerate) && currentSelectionRunTargets([target.id]).length > 0,
+        onProgress: (completed, total) => setBatchRunProgress({ completed, total }),
+        run: async target => {
+          if (target.kind === "text") {
+            const node = textNodesRef.current.find(node => node.id === target.id);
+            return node ? generateTextNode({ node, prompt: node.content || node.prompt, silent: true }) : false;
+          }
+          if (target.kind === "pending") {
+            const pend = pendNodesRef.current.find(node => node.id === target.id);
+            if (!pend) return false;
+            return generatePend({ pend, prompt: "", forceStandard: true, isCurrent });
+          }
+          const art = activeProjectRef.current?.members.find(art => art.id === target.id);
+          if (!art) return false;
+          // Artwork persists prompt/ratio/resolution/style, not an individual
+          // model/quality/count recipe. Those retain the current canvas defaults.
+          const results = await runGen(art, art.prompt?.trim() || FAITHFUL_REGEN_PROMPT, {
+            ratio: art.ratio || "1:1", resolution: art.resolution || genResolution,
+            style: art.style || "", count: 1, parentId: art.id, refUrls: [art.image],
+            isCurrent, operationKey: `node:${art.id}`, taskLabel: L("批量运行中…", "Running selection…"),
+          });
+          return results.length > 0;
+        },
+      });
+      if (isCurrent()) flashTip(L(`批量运行：成功 ${result.succeeded}，失败 ${result.failed}，跳过 ${result.skipped + initiallySkipped}`, `Batch run: ${result.succeeded} succeeded, ${result.failed} failed, ${result.skipped + initiallySkipped} skipped`));
     } finally {
-      setBatchRunBusy(false);
+      batchRunLockRef.current = false; setBatchRunBusy(false);
     }
   }
+
+  async function batchRunImages(arts: Artwork[]) { await batchRunSelection(arts.map(art => art.id)); }
+
+  const batchRunAccessRef = useRef({ readOnly, canGenerate: canFeature("generate"), ready: nodeSettingsReady });
+  batchRunAccessRef.current = { readOnly, canGenerate: canFeature("generate"), ready: nodeSettingsReady };
+  const selectionRunCount = nodeSettingsReady ? currentSelectionRunTargets(multiSel).length : 0;
+  const batchRunButton = (label: string) => (selectionRunCount > 0 || batchRunBusy) && (
+    <button type="button" data-testid="canvas-selection-run" disabled={batchRunBusy || !nodeSettingsReady || historySaving}
+      onClick={() => void batchRunSelection()} title={L("分别运行选中节点，跳过锁定和运行中的节点", "Run selected nodes; skip locked or running nodes")}
+      className="canvas-ui-primary flex items-center text-xs font-semibold transition-colors disabled:opacity-45">
+      {batchRunBusy ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Play aria-hidden="true" />}
+      {batchRunBusy ? `${L("运行中", "Running")} ${batchRunProgress.completed}/${batchRunProgress.total}` : label}
+    </button>
+  );
 
   // 智能帮写:每个反推节点右侧生成成对的帮写节点(@产品图 前缀 + 已绑产品)
   async function assistWriteForNodes(textNodeIds: string[], product: Artwork) {
@@ -7734,7 +7915,7 @@ export function CanvasClient() {
       })
     );
   }
-  // 底部工具条:🕘 从生成历史选择(画布中心)
+  // 底部工具条:从生成历史选择(画布中心)
   function toolHistory() {
     if (readOnly) return;
     const c = centerScreen();
@@ -7745,6 +7926,15 @@ export function CanvasClient() {
     pendUploadRef.current?.click();
   }
   function onPendRemove(id: string) {
+    const retained = editTaskStateRef.current.get(id);
+    if (retained) {
+      if (retained.account !== canvasAccountRef.current || retained.project !== (activeProjectRef.current?.key || null)) return;
+      if (retained.node.generating || generationFailureBlocks(retained.node.generationFailure)) {
+        flashTip("原任务仍在处理或待核查，请保留任务状态，不要重复生成");
+        return;
+      }
+      editTaskStateRef.current.delete(id);
+    }
     setPendNodes((prev) => prev.filter((p) => p.id !== id));
     setSelectedPendId((cur) => (cur === id ? null : cur));
   }
@@ -7754,11 +7944,12 @@ export function CanvasClient() {
     prompt?: string;
     ratio?: string;
     forceStandard?: boolean;
-  }) {
-    if (readOnly || !user) return;
+    isCurrent?: () => boolean;
+  }): Promise<boolean> {
+    if (readOnly || !user) return false;
     // 可传入指定的空白节点(拉线「生成衍生图」用,避免依赖尚未刷新的 state)
     const pend = opts?.pend ?? pendNodes.find((p) => p.id === selectedPendId);
-    if (!pend || pend.generating) return;
+    if (!pend || pend.generating || pend.uploading || pend.needsAttention || generationFailureBlocks(pend.generationFailure)) return false;
     const text = (opts?.prompt ?? editPrompt).trim();
     const inputArts = pend.inputs
       .map((id) => active?.members.find((m) => m.id === id))
@@ -7776,17 +7967,17 @@ export function CanvasClient() {
     if (generationMode === "detail" && !opts?.forceStandard) {
       if (!inputArts.length) {
         flashTip(t("canvas.detailNeedRefs"));
-        return;
+        return false;
       }
       await generateDetailSequence(inputArts[0], inputArts, text, [], pend);
-      return;
+      return false;
     }
     if (!text && !pend.inputs.length) {
       flashTip(t("canvas.pendNeedPrompt"));
-      return;
+      return false;
     }
     const operationKey = `pend:${pend.id}`;
-    if (generationOperationRef.current.has(operationKey)) return;
+    if (generationOperationRef.current.has(operationKey)) return false;
     generationOperationRef.current.add(operationKey);
     // 没写提示词时:不再注入"生成一张电商商业图"这种会重绘/改风格的通用词
     // (那会让输出莫名其妙变样,还被存成节点提示词)。改为沿用主输入图自身的
@@ -7801,15 +7992,19 @@ export function CanvasClient() {
       FAITHFUL_REGEN_PROMPT;
     setGenError(null);
     const generationSize = generationPlaceholderSize(opts?.ratio || genRatio);
-    const generationPosition = placeGenerationPreview({ x: pend.x, y: pend.y }, generationSize,
-      (rfRef.current?.getNodes() ?? rfNodes).filter(node => node.id !== pend.id).map(node => ({ ...node.position, ...flowNodeSize(node) })));
+    const livePend = rfRef.current?.getNode(pend.id)?.position ?? pendNodesRef.current.find(node => node.id === pend.id) ?? pend;
+    const generationPosition = generationPositionForTask(livePend, livePend, generationSize, []);
     setPendNodes((prev) =>
-      prev.map((p) => (p.id === pend.id ? { ...p, generating: true, generationStage: "preparing", generationStartedAt: Date.now(),
+      prev.map((p) => (p.id === pend.id ? { ...p, generationFailure: undefined, onGenerationCheck: undefined, generating: true, generationStage: "preparing", generationStartedAt: Date.now(),
         ...generationPosition, generationSize, generationCount: normalizeCanvasCount(genCount) } : p))
     );
+    let attempted = false, terminal = false, jobId: string | undefined, resultIds: string[] = [];
+    let failure: GenerationFailure | undefined;
+    const requestAccount = canvasAccountRef.current, requestProject = activeProjectRef.current?.key || null;
     try {
       const fd = new FormData();
       fd.append("prompt", promptToUse);
+      fd.set("imagegenNodeId",operationKey);fd.set("imagegenNodeX",String(generationPosition.x));fd.set("imagegenNodeY",String(generationPosition.y));
       fd.append("category", "main");
       const requestedRatio = normalizeCanvasRatio(opts?.ratio || genRatio);
       fd.append("ratio", requestedRatio);
@@ -7834,28 +8029,29 @@ export function CanvasClient() {
       }
       // 把每个输入图下载后作为参考图一起送(图生图/合并);无输入=纯文生图
       for (const a of inputArts) {
-        const dl = await fetch(
-          `/api/download?u=${encodeURIComponent(a.image)}&n=ref.png`
-        );
-        if (dl.ok) {
-          const blob = await dl.blob();
+        try {
+          const blob = await readBrowserImage(a.image);
           fd.append(
             "image",
             new File([blob], "ref.png", { type: blob.type || "image/png" })
           );
-        }
+        } catch { throw new ImagegenHttpError("参考图片加载失败，请重新选择或上传后再试", 0, false); }
       }
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      attempted = true;
       const startRes = await privateFetch("/api/generate-image", {
         method: "POST",
         headers: await authHeader(),
-        body: fd,
+        body: fd, isCurrent: opts?.isCurrent,
       });
       const start = await readJsonSafe(startRes);
-      if (!startRes.ok) throw new Error(start.error || t("canvas.genFail"));
-      const jobId: string | undefined = start.jobId;
+      if (!startRes.ok) throw new ImagegenHttpError(start.error || t("canvas.genFail"), startRes.status, start.accepted === false || [400,401,403,409,413,422,429].includes(startRes.status) ? false : undefined);
+      jobId = start.jobId;
       if (!jobId) throw new Error(t("canvas.genFail"));
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      rememberGenerationDrag(pend.id, rfRef.current?.getNode(pend.id)?.position ?? generationPosition, true);
       setPendNodes(current => current.map(p => p.id === pend.id ? { ...p, generationStage: "generating" } : p));
-      const deadline = Date.now() + 6 * 60 * 1000;
+      let deadline = Date.now() + 6 * 60 * 1000;
       let newIds: string[] = [];
       let generatedSizes: { id: string; width?: number; height?: number }[] = [];
       for (;;) {
@@ -7866,24 +8062,33 @@ export function CanvasClient() {
           { cache: "no-store", headers: await authHeader() }
         );
         const pj = await readJsonSafe(pr);
+        if (opts?.isCurrent && !opts.isCurrent()) return false;
         if (pr.ok && pj.user) applyServerUser(pj.user);
         if (!pr.ok) throw new Error(pj.error || t("canvas.genFail"));
+        if(pj.status==="pending"){const queued=pj.operationStatus==="queued";if(queued)deadline=Date.now()+6*60*1000;setPendNodes(current=>current.map(p=>p.id===pend.id?{...p,generationStage:queued?"queued":"generating"}:p));}
         if (pj.status === "done") {
+          const warning=imageOutputWarningText(pj.warnings);if(warning)flashTip(warning);
           setPendNodes(current => current.map(p => p.id === pend.id ? { ...p, generationStage: "saving" } : p));
           generatedSizes = ((pj.images ?? []) as { id?: string; width?: number; height?: number }[])
             .filter((image): image is { id: string; width?: number; height?: number } => !!image.id)
             .map((image) => ({ id: image.id, width: image.width, height: image.height }));
           newIds = generatedSizes.map((image) => image.id);
+          resultIds = newIds;
           if (!newIds.length) throw new Error(t("canvas.genFail"));
           if (pj.user) applyServerUser(pj.user); // 即时回写余额积分
           break;
         }
-        if (pj.status === "error")
+        if (pj.status === "error") {
+          terminal = !pj.reviewRequired && pj.operationStatus !== "needs_attention";
+          resultIds = (pj.images || []).filter((image: { id?: string; url?: string }) => image.id && image.url).map((image: { id: string }) => image.id);
+          if((pj.operationStatus==="failed"||pj.operationStatus==="cancelled")&&!resultIds.length)completeCanvasReceipt(jobId);
           throw new Error(pj.error || t("canvas.genFail"));
+        }
       }
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
       // 把生成结果落到空白节点的位置
       if (newIds.length) {
-        const livePosition = rfRef.current?.getNode(pend.id)?.position ?? generationPosition;
+        const livePosition = rfRef.current?.getNode(pend.id)?.position ?? pendNodesRef.current.find(node => node.id === pend.id) ?? generationPosition;
         let generatedY = livePosition.y;
         await Promise.all(
           newIds.map((id, index) => {
@@ -7898,36 +8103,56 @@ export function CanvasClient() {
                 x: Math.round(livePosition.x),
                 y: Math.round(y),
               }),
-            }).catch(() => {});
+            }).then(response => expectJsonOk(response, t("canvas.saveFailed")));
           })
         );
-        pendingNodeRef.current = newIds[0];
+        // 已有项目不跳转；新画布仅在用户仍选中本占位时打开首个结果项目。
+        if (selectedPendIdRef.current === pend.id) {
+          if (!activeKey) pendingNodeRef.current = newIds[0];
+        }
       }
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
       const fresh = await mergeWorks(newIds);
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      assertGenerationResultsPresent(newIds, fresh);
       setPendNodes((prev) => prev.filter((p) => p.id !== pend.id));
+      completeCanvasReceipt(jobId);
       setSelectedPendId((current) => (current === pend.id ? null : current));
       pushAddUndo(newIds[0] ?? null, fresh);
       if (newIds.length && inputTextNodes.length) {
-        const updatedTextNodes = inputTextNodes.map((node) => ({
+        // 提交只冻结输入内容；完成时链接合并到实时节点，保留期间的编辑和其他任务链接。
+        const inputIds = new Set(inputTextNodes.map(node => node.id));
+        const updatedTextNodes = textNodesRef.current.filter(node => inputIds.has(node.id)).map(node => ({
           ...node,
           targetIds: Array.from(new Set([...(node.targetIds ?? []), ...newIds])),
           updatedAt: new Date().toISOString(),
         }));
-        const updatedById = new Map(updatedTextNodes.map((node) => [node.id, node]));
-        setTextNodes((current) =>
-          current.map((node) => updatedById.get(node.id) ?? node)
-        );
+        const linksById = new Map(updatedTextNodes.map(node => [node.id, node.targetIds]));
+        const mergeLinks = (current: CanvasTextNode[]) => current.map(node => linksById.has(node.id) ? {
+          ...node, targetIds: Array.from(new Set([...(node.targetIds ?? []), ...linksById.get(node.id)!])),
+        } : node);
+        textNodesRef.current = mergeLinks(textNodesRef.current);
+        setTextNodes(mergeLinks);
         await Promise.all(updatedTextNodes.map((node) => persistTextNode(node)));
       }
+      return true;
     } catch (e) {
-      setGenError(
-        e instanceof Error && e.message ? e.message : t("canvas.genFail")
-      );
-      setPendNodes((prev) =>
-        prev.map((p) => (p.id === pend.id ? { ...p, generating: false } : p))
-      );
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if (requestAccount !== canvasAccountRef.current || requestProject !== (activeProjectRef.current?.key || null)) return false;
+      if (e instanceof ImagegenPreparationCancelled) {
+        setPendNodes(nodes=>nodes.map(node=>node.id===pend.id?{...node,generating:false,generationFailure:undefined}:node));
+        return false;
+      }
+      failure = classifyGenerationFailure(e, { attempted, jobId, terminal, hasResults: resultIds.length > 0 });
+      const message = generationFailureMessage(failure);
+      if (selectedPendIdRef.current === pend.id) setGenError(message);
+      else flashTip(`${pend.label}：${message}`);
+      const retainedFailure = failure;
+      setPendNodes((prev) => prev.map((p) => p.id === pend.id ? { ...p, generating: false, generationFailure: retainedFailure,
+        onGenerationCheck: jobId ? () => checkGenerationReceipt({ jobId: jobId!, pendId: pend.id, operationKey, position: generationPosition, account: requestAccount, project: requestProject }) : undefined } : p));
+      return false;
     } finally {
-      generationOperationRef.current.delete(operationKey);
+      if (!generationFailureBlocks(failure)) generationOperationRef.current.delete(operationKey);
     }
   }
   // 占位节点里选了图片 → 带进度上传 → 完成后移除占位、刷新出真节点
@@ -7962,50 +8187,18 @@ export function CanvasClient() {
     }
     fd.append("x", String(Math.round(pend.x)));
     fd.append("y", String(Math.round(pend.y)));
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/artworks/add");
-    const auth = await authHeader();
-    for (const [key, value] of Object.entries(auth)) xhr.setRequestHeader(key, value);
-    if (xhr.upload) {
-      xhr.upload.onprogress = (e) => {
-        if (!e.lengthComputable) return;
-        const pct = (e.loaded / e.total) * 100;
-        setPendNodes((prev) =>
-          prev.map((p) => (p.id === pendId ? { ...p, progress: pct } : p))
-        );
-      };
+    try {
+      const body = await uploadFormData<{ id?: string; error?: string }>("/api/artworks/add", fd,
+        (sent, total) => setPendNodes(prev => prev.map(p => p.id === pendId ? { ...p, progress: total ? sent / total * 100 : 0 } : p)));
+      if (!body.id) throw new Error(body.error || t("canvas.genFail"));
+      setPendNodes(prev => prev.filter(p => p.id !== pendId));
+      setSelectedPendId(cur => cur === pendId ? null : cur);
+      pendingNodeRef.current = body.id;
+      void mergeWorks([body.id]).then(fresh => pushAddUndo(body.id!, fresh));
+    } catch (error) {
+      setGenError(error instanceof Error ? error.message : t("canvas.genFail"));
+      setPendNodes(prev => prev.map(p => p.id === pendId ? { ...p, uploading: false } : p));
     }
-    xhr.onload = () => {
-      let newId: string | null = null;
-      let error = t("canvas.genFail");
-      try {
-        const body = JSON.parse(xhr.responseText) as { id?: string; error?: string };
-        newId = body.id ?? null;
-        error = body.error || error;
-      } catch {
-        /* ignore */
-      }
-      if (xhr.status < 200 || xhr.status >= 300 || !newId) {
-        setGenError(error);
-        setPendNodes((prev) =>
-          prev.map((p) => (p.id === pendId ? { ...p, uploading: false } : p))
-        );
-        return;
-      }
-      setPendNodes((prev) => prev.filter((p) => p.id !== pendId));
-      setSelectedPendId((cur) => (cur === pendId ? null : cur));
-      if (newId) pendingNodeRef.current = newId;
-      void mergeWorks(newId ? [newId] : []).then((fresh) =>
-        pushAddUndo(newId, fresh)
-      );
-    };
-    xhr.onerror = () => {
-      setGenError(t("canvas.genFail"));
-      setPendNodes((prev) =>
-        prev.map((p) => (p.id === pendId ? { ...p, uploading: false } : p))
-      );
-    };
-    xhr.send(fd);
   }
   function showCopyTip() {
     setCopyTip(true);
@@ -8014,10 +8207,7 @@ export function CanvasClient() {
   // 复制图片到系统剪贴板(剪贴板只可靠支持 PNG,非 PNG 先转码;失败退回复制图片链接)
   async function copyImageToClipboard(image: string) {
     try {
-      const res = await fetch(
-        `/api/download?u=${encodeURIComponent(image)}&n=img.png`
-      );
-      let blob = await res.blob();
+      let blob = await readBrowserImage(image);
       if (blob.type !== "image/png") {
         const bmp = await createImageBitmap(blob);
         const c = document.createElement("canvas");
@@ -8040,6 +8230,9 @@ export function CanvasClient() {
     }
   }
   function handleCanvasCopy(event: ClipboardEvent) {
+    const generic=genericNodeClipRef.current;
+    if(generic&&canvasCopyIntentRef.current===generic.marker&&!isEditableClipboardTarget(event.target)&&event.clipboardData){event.preventDefault();setCanvasNodeClipboardData(event.clipboardData,generic.marker,L("画布节点","Canvas nodes"));canvasCopyIntentRef.current=null;return;}
+
     const copied = nodeClipRef.current;
     const intendedNodeId = canvasCopyIntentRef.current;
     canvasCopyIntentRef.current = null;
@@ -8059,7 +8252,7 @@ export function CanvasClient() {
   }
   canvasCopyHandlerRef.current = handleCanvasCopy;
 
-  async function writeCanvasNodeClipboard(a: Artwork) {
+  async function writeCanvasNodeClipboard(a: Pick<Artwork,"id"|"title">) {
     const title = a.title || t("canvas.imageNode");
     const html = `<span data-naumi-canvas-node="${encodeURIComponent(a.id)}">${escapeClipboardHtml(title)}</span>`;
     try {
@@ -8089,12 +8282,35 @@ export function CanvasClient() {
   }
 
   function copyNodeToClip(a: Artwork, writeSystemClipboard = false) {
-    nodeClipRef.current = a;
+    genericNodeClipRef.current=null;nodeClipRef.current = a;
     setHasClip(true);
     if (writeSystemClipboard) void writeCanvasNodeClipboard(a);
   }
+  function copyCanvasSelection(ids:string[]){
+    if(!user||!ids.length)return;
+    const wanted=Array.from(new Set(ids)).filter(id=>videoNodesStore.getNode(id)||textNodesRef.current.some(node=>node.id===id)||(works||[]).some(node=>node.id===id));if(!wanted.length)return;
+    const clip={marker:`clip-${browserRandomUUID()}`,ids:wanted,owner:user.email.toLowerCase()};genericNodeClipRef.current=clip;nodeClipRef.current=null;setHasClip(true);canvasCopyIntentRef.current=clip.marker;
+    try{localStorage.setItem(`naumi:canvas-node-clipboard:${user.email.toLowerCase()}`,JSON.stringify(clip));}catch{}
+    void writeCanvasNodeClipboard({id:clip.marker,title:L("画布节点","Canvas nodes")});
+  }
+  function readGenericNodeClip(marker?:string){
+    let clip=genericNodeClipRef.current;try{if(!clip&&user)clip=JSON.parse(localStorage.getItem(`naumi:canvas-node-clipboard:${user.email.toLowerCase()}`)||"null");}catch{}
+    return clip&&clip.owner===user?.email.toLowerCase()&&typeof clip.marker==="string"&&Array.isArray(clip.ids)&&clip.ids.length>0&&clip.ids.length<=200&&clip.ids.every(id=>typeof id==="string")&&(!marker||clip.marker===marker)?clip:null;
+  }
+  async function duplicateCanvasNodes(ids:string[]){
+    if(!user||readOnly)return;const epoch=canvasContextEpochRef.current,account=canvasAccountRef.current;
+    const projectKey=!browsing&&!creatingNew?active?.key:undefined,fingerprint=JSON.stringify([user.email,ids,projectKey]);let operationId=copyAttemptsRef.current.get(fingerprint);
+    if(!operationId){operationId=browserRandomUUID();copyAttemptsRef.current.set(fingerprint,operationId);}
+    try{
+      const response=await privateFetchRaw("/api/canvas/nodes/copy",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({ids,projectKey,operationId})});const data=await expectJsonOk(response,"复制节点失败");if(epoch!==canvasContextEpochRef.current||account!==canvasAccountRef.current)return;
+      const fresh=await mergeWorks(data.artworkIds||[]);if(epoch!==canvasContextEpochRef.current||account!==canvasAccountRef.current)return;setTextNodes(current=>{const wanted=new Set((data.textNodes as CanvasTextNode[]).map(node=>node.id));return [...current.filter(node=>!wanted.has(node.id)),...data.textNodes];});await videoNodesStore.refresh();if(epoch!==canvasContextEpochRef.current||account!==canvasAccountRef.current)return;
+      pushUndo({kind:"mixed-add",artworks:fresh.filter(art=>(data.artworkIds||[]).includes(art.id)),textNodes:data.textNodes,videoNodes:data.nodes,projectKey:data.projectKey});
+      setCreatingNew(false);setActiveKey(data.projectKey);setBrowsing(false);setSelectedId(null);setSelectedTextId(null);setSelectedPendId(null);setMultiSel(Object.values(data.idMap));const selection={ids:Object.values(data.idMap) as string[],projectKey:String(data.projectKey),owner:user.email.toLowerCase()};pendingNodeSelectionRef.current=selection;window.setTimeout(()=>{if(pendingNodeSelectionRef.current===selection)pendingNodeSelectionRef.current=null;},1500);copyAttemptsRef.current.delete(fingerprint);
+    }catch(error){flashTip(error instanceof Error?error.message:"复制节点失败");}
+  }
   async function pasteNode() {
-    if (nodeClipRef.current) await duplicateArt(nodeClipRef.current);
+    if(nodeClipRef.current){await duplicateArt(nodeClipRef.current);return;}
+    const clip=readGenericNodeClip();if(clip){await duplicateCanvasNodes(clip.ids);return;}
   }
 
   // 拖拽后记住节点坐标(本地即时生效 + 异步持久化)
@@ -8112,78 +8328,15 @@ export function CanvasClient() {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ email: user.email, id, x, y }),
-    }).catch(() => {});
+    }).then(response => expectJsonOk(response, t("canvas.saveFailed"))).catch(error => flashTip(error instanceof Error ? error.message : t("canvas.saveFailed")));
   }
 
-  function saveManyNodePositions(
-    moves: Array<{
-      id: string;
-      from: { x: number; y: number };
-      to: { x: number; y: number };
-    }>
-  ) {
-    if (readOnly || !user || !moves.length) return;
-    moves=moves.filter(move=>!isNodeLocked(move.id));
-    if(!moves.length)return;
-    const artworkMoves = moves.filter((move) => !move.id.startsWith("text-"));
-    const textMoves = moves.filter((move) => move.id.startsWith("text-"));
-    const artworkPositions = new Map(
-      artworkMoves.map((move) => [move.id, move.to])
-    );
-    const textPositions = new Map(textMoves.map((move) => [move.id, move.to]));
-    const updatedAt = new Date().toISOString();
-    const movedTextNodes = textNodes
-      .filter((node) => textPositions.has(node.id))
-      .map((node) => {
-        const position = textPositions.get(node.id)!;
-        return {
-          ...node,
-          canvasX: position.x,
-          canvasY: position.y,
-          updatedAt,
-        };
-      });
-    setWorks((current) =>
-      current?.map((work) => {
-        const position = artworkPositions.get(work.id);
-        return position
-          ? { ...work, canvasX: position.x, canvasY: position.y }
-          : work;
-      }) ?? current
-    );
-    if (textMoves.length) {
-      setTextNodes((current) =>
-        current.map((node) => {
-          const position = textPositions.get(node.id);
-          return position
-            ? {
-                ...node,
-                canvasX: position.x,
-                canvasY: position.y,
-                updatedAt,
-              }
-            : node;
-        })
-      );
-    }
-    void Promise.all(
-      [
-        ...artworkMoves.map((move) =>
-          privateFetchRaw("/api/artworks/position", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              email: user.email,
-              id: move.id,
-              x: move.to.x,
-              y: move.to.y,
-            }),
-          }).catch(() => {})
-        ),
-        ...movedTextNodes.map((node) => persistTextNode(node)),
-      ]
-    );
-    pushUndo({ kind: "move-many", moves });
+  async function saveManyNodePositions(moves:Array<{id:string;from:{x:number;y:number};to:{x:number;y:number}}>){
+    if(readOnly||!user||!moves.length||historyBusyRef.current)return;
+    moves=moves.filter(move=>!isNodeLocked(move.id));if(!moves.length)return;
+    historyBusyRef.current=true;setHistorySaving(true);const act:UndoAct={kind:"move-many",moves};
+    try{await applyHistory(act,false);pushUndo(act);}catch(error){const positions=new Map(moves.map(move=>[move.id,move.from]));setRfNodes(current=>current.map(node=>positions.has(node.id)?{...node,position:positions.get(node.id)!}:node));flashTip(error instanceof Error?error.message:t("canvas.saveFailed"));}
+    finally{historyBusyRef.current=false;setHistorySaving(false);}
   }
 
   function rememberManyNodeDrag(nodes: Node[]) {
@@ -8224,18 +8377,30 @@ export function CanvasClient() {
     return true;
   }
 
-  // 生成完成后自动平移聚焦到新节点
+  // Explicit node focus / deep links move the view, never the nodes.
+  // fitView queues until *all* nodes initialize; a large virtualized project can
+  // leave that queue pending. Focus a known node directly, independent of offscreen DOM.
   useEffect(() => {
-    if (!focusId || !rfRef.current) return;
-    if (!rfNodes.some((node) => node.id === focusId)) return;
-    rfRef.current.fitView({
-      nodes: [{ id: focusId }],
-      duration: 600,
-      maxZoom: 1.2,
-      padding: 0.6,
+    if (!focusId || !flowReady) return;
+    const node = rfNodes.find(item => item.id === focusId);
+    if (!node) return;
+    let cancelled = false;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        if (cancelled) return;
+        const instance = rfRef.current;
+        if (!instance) return;
+        const live = instance.getNode(focusId) ?? node;
+        const size = flowNodeSize(live);
+        const target = canvasFocusViewport({ ...live.position, ...size }, canvasSize, overlaySafeArea, CANVAS_MIN_ZOOM);
+        if (!target) return;
+        void instance.setViewport(target, { duration: 280 }).then(ok => {
+          if (ok && !cancelled) setFocusId(current => current === focusId ? null : current);
+        });
+      });
     });
-    setFocusId(null);
-  }, [focusId, rfNodes]);
+    return () => { cancelled = true; cancelAnimationFrame(frame); };
+  }, [focusId, flowReady, rfNodes, canvasSize, overlaySafeArea]);
 
   // 画布全局快捷键只在画布本体接管。弹窗、遮罩、确认框、侧边编辑器或菜单
   // 打开时必须完全让出键盘，避免用户在账户/帮助等上层界面操作时误删底层节点。
@@ -8256,8 +8421,10 @@ export function CanvasClient() {
       (propertiesOpen && (selectedId || selectedTextId)) ||
       cropArtwork ||
       ratioMenuOpen ||
+      nodeTypeMenu ||
       expandOpen ||
-      videoOpen ||
+        !!videoHistoryId ||
+      !!videoMedia ||
       spawnMenu ||
       ctxMenu ||
       addMenuOpen ||
@@ -8273,11 +8440,10 @@ export function CanvasClient() {
   // macOS / Windows 共用键盘层：⌘ 或 Ctrl 作为主修饰键；输入框和上层界面不接管系统快捷键。
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (historyBusyRef.current) { e.preventDefault(); return; }
       const el =
-        e.target instanceof HTMLElement
+        e.target instanceof Element
           ? e.target
-          : (document.activeElement as HTMLElement | null);
+          : document.activeElement;
       const tag = el?.tagName;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
@@ -8286,15 +8452,20 @@ export function CanvasClient() {
         e.isComposing ||
         el?.closest('[data-canvas-hotkeys-blocked="true"], [data-canvas-hotkeys-scope="assistant"]') ||
         canvasShortcutLayerOpen ||
-        document.querySelector(
-          '[data-canvas-hotkeys-blocked="true"]:not(button), .fixed.inset-0'
-        ) ||
+        document.querySelector(CANVAS_MODAL_SELECTOR) ||
         tag === "INPUT" ||
         tag === "TEXTAREA" ||
         tag === "SELECT" ||
-        el?.isContentEditable
+        isEditableClipboardTarget(el)
       ) {
+        // A focused modal/menu button is not an editor: Backspace must not invoke
+        // WebKit's history navigation even while canvas commands yield to it.
+        if (!browsing && key === "backspace" && !e.isComposing && tag !== "SELECT" && !isEditableClipboardTarget(el)) e.preventDefault();
         return;
+      }
+      if (historyBusyRef.current || cuttingEdgesRef.current.size > 0) {
+        // Let unrelated browser shortcuts and viewport actions pass through.
+        if ((mod && (key === "z" || key === "y")) || key === "delete" || key === "backspace") { e.preventDefault(); return; }
       }
       if (!mod && !e.altKey && !e.shiftKey && !readOnly && !browsing) {
         if (key === "v") {
@@ -8332,6 +8503,10 @@ export function CanvasClient() {
       }
       if (mod && key === "c") {
         canvasCopyIntentRef.current = null;
+        const nativeText=window.getSelection();
+        if((multiSel.length>1||selectedTextId||selectedId&&videoNodesStore.getNode(selectedId))&&(!nativeText||nativeText.isCollapsed)){
+          copyCanvasSelection(multiSel.length?multiSel:[selectedTextId||selectedId!]);flashTip(t("canvas.copied"));return;
+        }
         const nativeSelection = window.getSelection();
         if (!selected || (nativeSelection && !nativeSelection.isCollapsed)) return;
         canvasCopyIntentRef.current = selected.id;
@@ -8353,7 +8528,7 @@ export function CanvasClient() {
         key === "v" &&
         (tag === "VIDEO" || tag === "AUDIO") &&
         canvasCopyIntentRef.current &&
-        nodeClipRef.current?.id === canvasCopyIntentRef.current
+        (nodeClipRef.current?.id === canvasCopyIntentRef.current||genericNodeClipRef.current?.marker===canvasCopyIntentRef.current)
       ) {
         // Native media focus can suppress both copy/paste clipboard events.
         // Consume only the short-lived intent created by the immediately
@@ -8392,7 +8567,16 @@ export function CanvasClient() {
         return;
       }
       if (e.key === "Delete" || e.key === "Backspace") {
-        if (readOnly || selectedGenerating) return;
+        // Safari/WebKit can navigate back on Backspace when no editable field owns it.
+        // Empty canvas selection must be a no-op, not leave the current project.
+        if (!browsing) e.preventDefault();
+        if (readOnly || e.repeat) return;
+        if (selectedEdge) {
+          e.preventDefault();
+          void cutEdge(selectedEdge);
+          return;
+        }
+        if (selectedGenerating) return;
         const realSel = multiSel.filter(
           (id) => !id.startsWith("pend-") && !id.startsWith("task-")
         );
@@ -8405,11 +8589,6 @@ export function CanvasClient() {
         } else if (selectedTextId) {
           e.preventDefault();
           void removeTextNode(selectedTextId);
-        } else if (selectedEdge) {
-          // 选中连线 → Delete 剪断(替代原先"点线即删",防误触)
-          e.preventDefault();
-          void cutEdge(selectedEdge);
-          setSelectedEdge(null);
         }
         return;
       }
@@ -8507,37 +8686,12 @@ export function CanvasClient() {
   const activeImageModelLabel =
     imageModels.find((item) => item.id === genModel)?.label || (canvasImageCatalogError ? "模型加载失败" : "模型加载中");
   const modelControl = (disabled = false) => (
-    <DarkSelect
-      dir="up"
-      light={lightCanvas}
-      value={genModel}
-      disabled={disabled || imageModels.length < 2}
-      options={imageModels.map((item) => ({
-        value: item.id,
-        label: (
-          <span className="flex min-w-0 items-center justify-between gap-3">
-            <span className="flex min-w-0 items-center gap-2">
-              <ModelIcon modelId={item.id} modelName={item.label} size={16} />
-              <span className="truncate">{item.label}</span>
-            </span>
-            {!item.supportsEdit && (
-              <span className="text-[10px] text-[#697180]">{t("canvas.modelTextOnly")}</span>
-            )}
-          </span>
-        ),
-      }))}
-      onPick={pickGenerationModel}
-      triggerClass="canvas-ui-control flex h-8 max-w-[190px] cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-0 text-[12.5px] font-semibold disabled:cursor-default disabled:opacity-70"
-      trigger={
-        <>
-          <ModelIcon modelId={genModel} modelName={activeImageModelLabel} size={15} />
-          <span data-testid="canvas-generation-model" className="truncate" title={t("canvas.dockModelHint")}>
-            {activeImageModelLabel || t("canvas.dockModel")}
-          </span>
-        </>
-      }
-    />
+    <CanvasModelSelect value={genModel} label={t("canvas.dockModel")} placeholder={activeImageModelLabel}
+      disabled={disabled} testId="canvas-generation-model" onChange={pickGenerationModel}
+      options={imageModels.map(item => ({ value: item.id, modelId: item.id, label: item.label,
+        ...(!item.supportsEdit ? { note: t("canvas.modelTextOnly") } : {}) }))} />
   );
+
   const ratioControl = (
     <button
       ref={ratioBtnRef}
@@ -8545,7 +8699,7 @@ export function CanvasClient() {
       onClick={openRatioMenu}
       className="canvas-ui-control flex h-8 items-center gap-1.5 rounded-[9px] border px-2.5 py-0 text-[12.5px] font-semibold transition-colors"
     >
-      📐
+      <Ruler aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
       <span>
         {genRatio === "auto" ? t("canvas.ratioAuto") : genRatio} ·{" "}
         {genResolution}
@@ -8635,6 +8789,7 @@ export function CanvasClient() {
       </div>}
 
       {ratioMenu}
+      {frameChoice.pending&&<FrameRatioDialog key={frameChoice.pending.id} choices={frameChoice.pending.choices} english={locale==="en"} onChoose={id=>frameChoice.choose(frameChoice.pending!.id,id)}/>}
       {/* 占位节点上传用的隐藏 input */}
       <input
         ref={pendUploadRef}
@@ -8649,7 +8804,7 @@ export function CanvasClient() {
           {/* 左上:画布专属 logo(回主页) */}
           <Link href="/" className="flex min-w-0 items-center gap-2">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
+            <CachedImage
               src={BRAND_CANVAS_LOGO}
               alt={BRAND}
               className="h-9 w-auto max-w-[180px] object-contain"
@@ -8707,7 +8862,6 @@ export function CanvasClient() {
                   remaining={credits ?? remaining}
                   dark={accountDockDark}
 
-                  isAdmin={accountIsAdmin}
                   className="right-0 top-11"
                   onClose={() => setAccountDockOpen(false)}
                   onToggleTheme={() => setAccountDockDark(toggleAccountTheme())}
@@ -9005,7 +9159,7 @@ export function CanvasClient() {
                               >
                                 {p.cover ? (
                                   /* eslint-disable-next-line @next/next/no-img-element */
-                                  <img
+                                  <CachedImage
                                     src={cdnUrl(p.cover)}
                                     alt={p.name}
                                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.025]"
@@ -9113,12 +9267,17 @@ export function CanvasClient() {
               </div>
             </div>
           ) : (
-            <ReactFlow
+
+              <ReactFlow
               key={active?.key ?? "__new__"}
               colorMode="dark"
               style={{ background: "transparent" }}
               className={cn(
+                // Promote two render surfaces, not hundreds of individual cards.
+                // Selected/linking edges retain React Flow's original z-index plane.
+                !selectedEdge && !linking && "canvas-render-layers",
                 boxSelectMode && "canvas-box-select",
+                canvasTool === "move" && "canvas-select-tool",
                 canvasTool === "hand" && "canvas-hand-tool",
                 linking && "canvas-linking"
               )}
@@ -9132,12 +9291,25 @@ export function CanvasClient() {
               edgeTypes={edgeTypes}
               onInit={(inst) => {
                 rfRef.current = inst;
-                setViewport(inst.getViewport());
+                setFlowReady(value => value + 1);
+                viewportRef.current = inst.getViewport();
+                setViewport(viewportRef.current);
               }}
-              onMove={(_, vp) => setViewport(vp)}
+              onMove={(event, vp) => {
+                recordCanvasNativeMove(event);
+                viewportRef.current = vp;
+                updateLiveViewport(vp);
+              }}
+              onMoveEnd={(_, vp) => {
+                viewportRef.current = vp;
+                updateLiveViewport(vp);
+                setViewport(previous => canvasZoomState(previous, vp));
+              }}
               onNodeClick={(event, node) => {
                 if (canvasTool === "hand") return;
                 if (node.id.startsWith("task-")) return;
+                setSelectedEdge(null);
+                setRfEdges(current => current.map(edge => edge.selected ? { ...edge, selected: false } : edge));
                 if (node.id.startsWith("pend-")) {
                   // 选中空白节点 → 出文生图/合并 dock
                   setSelectedId(null);
@@ -9182,35 +9354,44 @@ export function CanvasClient() {
                 setSelectedId(node.id);
               }}
               onNodeDoubleClick={(_, node) => {
+                if(videoNodesStore.nodes.some(item=>item.id===node.id)){openVideoEditor(node.id);return;}
                 const m = active?.members.find((x) => x.id === node.id);
                 if (m) setLightbox({ src: m.image, alt: m.title });
               }}
               // 连线交互:悬停出剪刀提示可剪断;点击=选中(RF 原生连线选择),
               // 选中后按 Delete/Backspace 才真正剪断,防止点一下误删。
+              onEdgeClick={(_, edge) => {
+                if (canvasTool === "hand" || edge.selectable === false) return;
+                setSelectedId(null);
+                setSelectedTextId(null);
+                setSelectedPendId(null);
+                setMultiSel([]);
+                setRfNodes(current => current.map(node => node.selected ? { ...node, selected: false } : node));
+                setSelectedEdge({ id: edge.id, source: edge.source, target: edge.target });
+                setRfEdges(current => current.map(item => ({ ...item, selected: item.id === edge.id })));
+              }}
               onEdgeMouseMove={
                 readOnly
                   ? undefined
                   : (ev, edge) => {
+                      if (canvasTool === "hand" || ev.buttons || edge.selectable === false) return;
                       const rect =
                         canvasAreaRef.current?.getBoundingClientRect();
                       if (!rect) return;
-                      setEdgeCut({
-                        id: edge.id,
-                        source: edge.source,
-                        target: edge.target,
+                      edgeHoverHintRef.current?.show({
                         x: ev.clientX - rect.left,
                         y: ev.clientY - rect.top,
                       });
                     }
               }
-              onEdgeMouseLeave={readOnly ? undefined : () => setEdgeCut(null)}
+              onEdgeMouseLeave={readOnly ? undefined : () => edgeHoverHintRef.current?.clear()}
               onPaneClick={() => {
                 setSelectedId(null);
                 setSelectedPendId(null);
                 setSelectedTextId(null);
                 clearCanvasSelection();
                 setCtxMenu(null);
-                setEdgeCut(null);
+                edgeHoverHintRef.current?.clear();
               }}
               onMoveStart={() => {
                 if (spawnMenu) setSpawnMenu(null);
@@ -9230,6 +9411,11 @@ export function CanvasClient() {
                 });
                 // 连线选中态:同防抖处理,只有真的变化才更新
                 const edge = selEdges[0];
+                if (edge && ids.length === 0) {
+                  setSelectedId(null);
+                  setSelectedTextId(null);
+                  setSelectedPendId(null);
+                }
                 setSelectedEdge((prev) => {
                   const next = edge
                     ? { id: edge.id, source: edge.source, target: edge.target }
@@ -9282,6 +9468,7 @@ export function CanvasClient() {
                 }
               }}
               onNodeDrag={(_, node) => {
+                rememberGenerationDrag(node.id, node.position);
                 const grouped = groupedDragStartRef.current;
                 if (!grouped || grouped.anchorId !== node.id) return;
                 const anchorStart = grouped.starts[node.id];
@@ -9303,6 +9490,7 @@ export function CanvasClient() {
                 );
               }}
               onNodeDragStop={(_, node, draggedNodes) => {
+                rememberGenerationDrag(node.id, node.position, true);
                 if (node.id.startsWith("task-")) {
                   // 生成中占位:每个任务独立记住拖到的位置。
                   generationTaskPosRef.current[node.id] = {
@@ -9357,6 +9545,10 @@ export function CanvasClient() {
                   );
                   saveManyNodePositions(moves);
                   return;
+                }
+                if(videoNodesStore.nodes.some(item=>item.id===node.id)){
+                  if(finishManyNodeDrag(draggedNodes))return;
+                  void patchVideoNode(node.id,{x:node.position.x,y:node.position.y}).catch(error=>flashTip(error.message));return;
                 }
                 // React Flow 从某个已选节点发起多选拖动时，只触发 onNodeDragStop，
                 // 第三个参数才是整组节点；onSelectionDragStop 不会触发。
@@ -9417,11 +9609,14 @@ export function CanvasClient() {
               proOptions={{ hideAttribution: true }}
               nodesDraggable={!readOnly && canvasTool !== "hand"}
               nodesConnectable={!readOnly && canvasTool !== "hand"}
+              elementsSelectable={canvasTool !== "hand"}
               deleteKeyCode={null}
-              panOnDrag={boxSelectMode ? [1] : [0, 1]}
-              selectionOnDrag={boxSelectMode}
+              // V/M drag empty space to select; H alone owns left-button panning.
+              // Space and the middle button still provide temporary panning.
+              panOnDrag={canvasTool === "hand" ? [0, 1] : [1]}
+              selectionOnDrag={canvasTool !== "hand"}
               selectionMode={SelectionMode.Partial}
-              selectionKeyCode={boxSelectMode ? null : "Shift"}
+              selectionKeyCode={canvasTool === "hand" ? null : "Shift"}
               multiSelectionKeyCode={["Control", "Meta", "Shift"]}
               panActivationKeyCode="Space"
               panOnScroll
@@ -9430,8 +9625,10 @@ export function CanvasClient() {
               zoomActivationKeyCode={["Control", "Meta"]}
               snapToGrid={snapGrid}
               snapGrid={[16, 16]}
-              onlyRenderVisibleElements={rfNodes.length > 60}
+              onlyRenderVisibleElements={shouldVirtualizeCanvas(rfNodes.length, rfEdges.length)}
             >
+              <CanvasPerformanceProbe />
+              <CanvasRenderLayerGuard />
               {showMinimap && (
                 <MiniMap
                   pannable
@@ -9446,16 +9643,7 @@ export function CanvasClient() {
           )}
 
           {/* 剪刀:鼠标在连线上时跟随光标(pointer-events-none,点击穿透到线 → onEdgeClick 剪断) */}
-          {!browsing && !readOnly && edgeCut && (
-            <div
-              className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
-              style={{ left: edgeCut.x, top: edgeCut.y }}
-            >
-              <span className="canvas-ui-surface flex h-8 w-8 items-center justify-center rounded-full border shadow-lg backdrop-blur">
-                <Scissors className="h-4 w-4" />
-              </span>
-            </div>
-          )}
+          {!browsing && !readOnly && <CanvasEdgeHoverHint key={"edge-hover:" + (activeKey || "__new__")} ref={edgeHoverHintRef} />}
 
           {/* ── 进入项目后的全屏悬浮挂件(对齐原型:左上项目/右上挂件/底部工具条) ── */}
           {!browsing && (
@@ -9477,7 +9665,7 @@ export function CanvasClient() {
                     className="flex flex-none items-center gap-1 rounded-lg px-1 pr-0.5 transition-colors hover:bg-white/5"
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
+                    <CachedImage
                       src={BRAND_CANVAS_LOGO}
                       alt={BRAND}
                       className="h-7 w-auto max-w-[108px] flex-none rounded-lg object-contain sm:max-w-[140px]"
@@ -9543,7 +9731,7 @@ export function CanvasClient() {
 
               {/* 右上:分享(下载)/ 模板库 / 会员特惠+积分 / 头像 */}
               <div data-testid="canvas-top-actions" style={{ top: canvasSize.width > 0 && canvasSize.width < 768 ? 60 : 12 }} className="absolute right-3 z-30 flex max-w-[calc(100%-1.5rem)] items-center gap-1.5 overflow-visible">
-                {!readOnly && <CanvasAgentToggle open={assistantVisible} label={t("canvas.assistant.entry")} onClick={toggleAssistant} />}
+                {!readOnly && canFeature("agent") && <CanvasAgentToggle open={assistantVisible} label={t("canvas.assistant.entry")} onClick={toggleAssistant} />}
                 {active && (
                   <button
                     type="button"
@@ -9604,7 +9792,6 @@ export function CanvasClient() {
                       remaining={credits ?? remaining}
                       dark={accountDockDark}
 
-                      isAdmin={accountIsAdmin}
                       className="right-0 top-11"
                       onClose={() => setAccountDockOpen(false)}
                       onToggleTheme={() => setAccountDockDark(toggleAccountTheme())}
@@ -9680,18 +9867,14 @@ export function CanvasClient() {
 
                   <span className="mx-0.5 h-5 w-px flex-none bg-[var(--canvas-ui-border)] sm:mx-1 sm:h-6" />
 
-                  <CanvasActionMenu label={t("canvas.toolbar.addToCanvas")} light={lightCanvas}
+                  <CanvasActionMenu label={t("canvas.addNode")} light={lightCanvas} disabled={readOnly}
                     open={addMenuOpen} onOpenChange={open => { setMoreToolsOpen(false); setAddMenuOpen(open); }}
                     triggerIcon={Plus} iconOnly triggerTestId="canvas-add-node-button" menuTestId="canvas-create-menu"
                     triggerClassName="flex h-7 w-7 flex-none items-center justify-center rounded-md bg-primary text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 sm:h-9 sm:w-9"
                     items={[
-                      { id: "text", icon: Type, label: t("canvas.toolbar.addText"), hint: t("canvas.toolbar.addTextHint"),
-                        onSelect: () => { const c = centerScreen(); addTextNodeAtScreen(c.x, c.y); } },
-                      { id: "image-node", icon: ImagePlus, label: t("canvas.toolbar.addImageNode"), hint: t("canvas.toolbar.addImageNodeHint"),
-                        onSelect: toolAddNode },
-                      { id: "upload", icon: Upload, label: t("canvas.uploadImage"), hint: t("canvas.toolbar.uploadHint"),
-                        onSelect: () => { const c = centerScreen(); triggerUpload(c.x, c.y); } },
-                      { id: "history", icon: Clock, label: t("canvas.fromHistory"), hint: t("canvas.toolbar.historyHint"), onSelect: toolHistory },
+                      { id: "text", icon: Type, label: t("canvas.toolbar.addText"), onSelect: () => createCanvasNode("text") },
+                      { id: "image-node", icon: ImagePlus, label: t("canvas.toolbar.addImageNode"), onSelect: () => createCanvasNode("image") },
+                      { id: "video-node", icon: Video, label: L("新增视频节点", "Add video node"), disabled: !canFeature("video"), onSelect: () => createCanvasNode("video") },
                     ]}
                   />
                   <button type="button" data-tool="text" aria-label={t("canvas.toolbar.addText")} title={t("canvas.toolbar.addText")}
@@ -9736,16 +9919,23 @@ export function CanvasClient() {
                 </div>
               )}
 
-              {selectedBatchArts.length > 1 && !readOnly && (
+              {mixedNativeSelection&&!readOnly&&<BatchSelectionToolbar label={L("节点操作","Node actions")} selectionLabel={L(`已选择 ${multiSel.length} 个节点`,`${multiSel.length} nodes selected`)} clearLabel={t("canvas.batchClear")} testId="mixed-node-batch-bar" onClear={()=>clearCanvasSelection(true)} primaryAction={batchRunButton(L(`批量运行 (${selectionRunCount})`, `Run selection (${selectionRunCount})`))}>
+                <button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" onClick={()=>copyCanvasSelection(multiSel)}>{t("canvas.copyNode")}</button>
+                <button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" disabled={historySaving||multiSel.some(isNodeLocked)} onClick={()=>void duplicateCanvasNodes(multiSel)}>{t("canvas.duplicate")}</button>
+                <button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" disabled={historySaving||multiSel.some(isNodeLocked)} onClick={()=>batchDelete(multiSel)}>{t("canvas.delete")}</button>
+              </BatchSelectionToolbar>}
+              {(selectedBatchArts.length > 1 || multiSel.length > 1 && multiSel.some(id => pendNodes.some(node => node.id === id))) && !readOnly && !mixedNativeSelection && (
                 <BatchSelectionToolbar
                   label={t("canvas.batchActions")}
                   testId="image-batch-bar"
-                  selectionLabel={fmt(t("canvas.batchSelected"), { n: selectedBatchArts.length })}
+                  primaryAction={batchRunButton(t("canvas.batchRunImages"))}
+                  selectionLabel={fmt(t("canvas.batchSelected"), { n: multiSel.length })}
                   clearLabel={t("canvas.batchClear")}
                   onClear={() => clearCanvasSelection(true)}
                 >
                   <button
                     type="button"
+                    disabled={selectedBatchArts.length < 2}
                     onClick={() =>
                       void (selectedBatchCanvasGroupId
                         ? ungroupBatchSelection()
@@ -9762,6 +9952,7 @@ export function CanvasClient() {
                   </button>
                   <button
                     type="button"
+                    disabled={selectedBatchArts.length < 2}
                     onClick={createMergeNodeFromSelection}
                     className="flex h-9 items-center gap-1.5 rounded-xl canvas-ui-primary px-3 text-xs font-semibold text-white transition-colors hover:opacity-90"
                   >
@@ -9770,17 +9961,7 @@ export function CanvasClient() {
                   </button>
                   <button
                     type="button"
-                    disabled={batchRunBusy}
-                    onClick={() => void batchRunImages(selectedBatchArts)}
-                    title={t("canvas.batchRunImages")}
-                    className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors disabled:opacity-45"
-                  >
-                    {batchRunBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-                    {t("canvas.batchRunImages")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={promptMining}
+                    disabled={promptMining || selectedBatchArts.length < 2}
                     onClick={() => void reversePromptsForSelection(selectedBatchArts)}
                     title={t("canvas.batchRunText")}
                     className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors disabled:opacity-45"
@@ -9790,7 +9971,7 @@ export function CanvasClient() {
                   </button>
                   <button
                     type="button"
-                    disabled={promptMining}
+                    disabled={promptMining || selectedBatchArts.length < 2}
                     onClick={() => void reversePromptsForSelection(selectedBatchArts)}
                     title={t("canvas.reverseHint")}
                     className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors disabled:opacity-45"
@@ -9804,6 +9985,7 @@ export function CanvasClient() {
                   </button>
                   <button
                     type="button"
+                    disabled={selectedBatchArts.length < 2}
                     onClick={() => void markBatchSelection()}
                     className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors"
                   >
@@ -9816,7 +9998,7 @@ export function CanvasClient() {
                   </button>
                   <button
                     type="button"
-                    disabled={stitching}
+                    disabled={stitching || selectedBatchArts.length < 2}
                     onClick={() => void stitchBatchSelection()}
                     title={t("canvas.stitchOrderHint")}
                     className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors disabled:opacity-45"
@@ -9830,7 +10012,7 @@ export function CanvasClient() {
                   </button>
                   <button
                     type="button"
-                    disabled={zipping}
+                    disabled={zipping || selectedBatchArts.length < 2}
                     onClick={() => void downloadBatchSelection()}
                     className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors disabled:opacity-45"
                   >
@@ -9851,10 +10033,11 @@ export function CanvasClient() {
                   </button>
                 </BatchSelectionToolbar>
               )}
-              {selectedTextBatchNodes.length > 1 && !readOnly && selectedBatchArts.length === 0 && (
+              {selectedTextBatchNodes.length > 1 && !readOnly && !mixedNativeSelection && selectedBatchArts.length === 0 && (
                 <BatchSelectionToolbar
                   label={t("canvas.textBatchActions")}
                   testId="text-batch-bar"
+                  primaryAction={batchRunButton(t("canvas.batchRunText"))}
                   selectionLabel={fmt(t("canvas.textBatchSelected"), { n: selectedTextBatchNodes.length })}
                   clearLabel={t("canvas.batchClear")}
                   onClear={() => clearCanvasSelection(true)}
@@ -9900,13 +10083,13 @@ export function CanvasClient() {
               </div>
             </div>
           )}
-          {imageImports.length > 0 && (
+          {imageImports.some(batch => batch.owner === user?.email.toLowerCase()) && (
             <div className="absolute right-3 top-[108px] z-40 max-h-[40%] w-80 max-w-[calc(100%-24px)] overflow-y-auto rounded-lg border border-slate-200 bg-white text-slate-700 shadow-sm md:top-16" data-testid="canvas-import-status" aria-live="polite">
-              {imageImports.map(batch => (
+              {imageImports.filter(batch => batch.owner === user?.email.toLowerCase()).map(batch => (
                 <div key={batch.id} className="border-b border-slate-100 p-3 last:border-0">
                   <div className="flex items-center gap-2 text-xs font-medium">
                     {!batch.finished && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span className="flex-1">{batch.finished ? t("canvas.importDone") : t("canvas.importBusy")} {batch.done} / {batch.total} · {t("canvas.importSuccess")} {batch.success}{batch.errors.length ? ` · ${t("canvas.importErrors")} ${batch.errors.length}` : ""}</span>
+                    <span className="flex-1">{batch.phase === "sync" ? (locale === "en" ? "Syncing canvas" : "等待画布同步") : batch.finished ? t("canvas.importDone") : t("canvas.importBusy")} {batch.done} / {batch.total} · {t("canvas.importSuccess")} {batch.success}{batch.errors.length ? ` · ${t("canvas.importErrors")} ${batch.errors.length}` : ""}</span>
                     {batch.finished && <button type="button" aria-label={t("canvas.importDismiss")} className="p-1 hover:bg-slate-100" onClick={() => setImageImports(current => current.filter(item => item.id !== batch.id))}><X className="h-3.5 w-3.5" /></button>}
                   </div>
                   {!batch.finished && (
@@ -9919,6 +10102,16 @@ export function CanvasClient() {
                         <span>{batch.uploadBytes < batch.originalBytes ? `${bytesLabel(batch.originalBytes)} → ${bytesLabel(batch.uploadBytes)}` : bytesLabel(batch.uploadBytes)}</span>
                       </div>
                     </div>
+                  )}
+                  {batch.finished && batch.phase === "sync" && batch.owner === user?.email.toLowerCase() && <button type="button" data-testid="canvas-import-resync" className="mt-2 rounded-md px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50" onClick={() => void retryImportSynchronization(batch.id)}>{locale === "en" ? "Sync saved images" : "同步图片"}</button>}
+                  {batch.finished && batch.nodeIds?.some(id => active?.members.some(member => member.id === id)) && (
+                    <button type="button" data-testid="canvas-import-locate" className="mt-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50"
+                      onClick={() => {
+                        const id = batch.nodeIds?.find(id => active?.members.some(member => member.id === id));
+                        if (id) { setSelectedId(null); setSelectedTextId(null); setSelectedPendId(null); setFocusId(id); }
+                      }}>
+                      <ScanSearch className="h-3.5 w-3.5" />{locale === "en" ? "View image" : "查看图片"}
+                    </button>
                   )}
                   {batch.errors.length > 0 && (
                     <ul className="mt-2 space-y-1 text-xs text-red-600">
@@ -10018,11 +10211,12 @@ export function CanvasClient() {
                   type="button"
                   onClick={() => setZoomMenuOpen((v) => !v)}
                   title={t("canvas.toolbar.zoom")}
+                  ref={zoomButtonRef}
                   aria-label={`${t("canvas.toolbar.zoom")} ${zoomPercentLabel(viewport.zoom)}`}
                   aria-expanded={zoomMenuOpen}
                   className="rounded-lg px-1.5 py-1 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
                 >
-                  {zoomPercentLabel(viewport.zoom)}
+                  <span ref={zoomLabelRef}>{zoomPercentLabel(viewport.zoom)}</span>
                 </button>
                 {zoomMenuOpen && (
                   <>
@@ -10035,6 +10229,7 @@ export function CanvasClient() {
                       {/* 可输入的缩放值 */}
                       <div className="canvas-ui-control mx-1.5 mb-1 flex items-center justify-between rounded-lg px-3 py-2">
                         <input
+                          ref={zoomInputRef}
                           value={zoomInput}
                           onChange={(e) => {
                             const next = e.target.value.replace(",", ".");
@@ -10135,10 +10330,10 @@ export function CanvasClient() {
                       {t("canvas.spawnTitle")}
                     </p>
                     {[
-                      { key: "image", icon: "🖼️", label: t("canvas.spawnImage") },
-                      { key: "upload", icon: "⬆️", label: t("canvas.spawnUpload") },
+                      { key: "image", icon: ImageIcon, label: t("canvas.spawnImage") },
+                      { key: "upload", icon: Upload, label: t("canvas.spawnUpload") },
                       ...(!spawnMenu.sourceId.startsWith("text-")
-                        ? [{ key: "text", icon: "T", label: t("canvas.textGenerate") }]
+                        ? [{ key: "text", icon: Type, label: t("canvas.textGenerate") }]
                         : []),
                     ].map((it) => (
                       <button
@@ -10148,7 +10343,7 @@ export function CanvasClient() {
                         className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left text-sm text-foreground transition-colors hover:bg-secondary"
                       >
                         <span className="flex h-7 w-7 flex-none items-center justify-center rounded-md bg-secondary text-[15px]">
-                          {it.icon}
+                          <it.icon aria-hidden="true" className="h-4 w-4 shrink-0" />
                         </span>
                         {it.label}
                       </button>
@@ -10157,6 +10352,14 @@ export function CanvasClient() {
                 </>
               );
             })()}
+
+          {nodeTypeMenu && <div data-testid="canvas-node-type-menu">
+            <ContextMenuSurface x={nodeTypeMenu.cx} y={nodeTypeMenu.cy} light={true} onClose={() => setNodeTypeMenu(null)}>
+              <Item label={t("canvas.toolbar.addText")} disabled={readOnly} onClick={() => createCanvasNode("text", nodeTypeMenu)} />
+              <Item label={t("canvas.toolbar.addImageNode")} disabled={readOnly} onClick={() => createCanvasNode("image", nodeTypeMenu)} />
+              <Item label={L("新增视频节点", "Add video node")} disabled={readOnly || !canFeature("video")} onClick={() => createCanvasNode("video", nodeTypeMenu)} />
+            </ContextMenuSurface>
+          </div>}
 
           {/* 上传图片作根节点(隐藏 input,右键「上传图片/添加节点」触发) */}
           <input
@@ -10177,7 +10380,8 @@ export function CanvasClient() {
                 : null;
               const textNode = textNodes.find(item => item.id === ctxMenu.nodeId && item.projectKey === activeKey);
               const pendNode = pendNodes.find(item => item.id === ctxMenu.nodeId);
-              if (ctxMenu.nodeId && !node && !textNode && !pendNode) return null;
+              const videoNode=videoNodesStore.nodes.find(item=>item.id===ctxMenu.nodeId&&item.projectKey===activeKey);
+              if (ctxMenu.nodeId && !node && !textNode && !pendNode&&!videoNode) return null;
               const mutationDisabled = readOnly || !nodeSettingsReady || historySaving || Boolean(ctxMenu.nodeId && isNodeLocked(ctxMenu.nodeId));
               const Sep = () => <div className="canvas-ui-divider my-1 h-px" />;
               const batchContextSelection = Boolean(
@@ -10219,15 +10423,15 @@ export function CanvasClient() {
                         />
                         <Item
                           label={t("canvas.batchGenerate")}
-                          disabled={readOnly}
+                          disabled={readOnly || selectedBatchArts.length < 2}
                           onClick={createMergeNodeFromSelection}
                         />
                         <Sep />
-                        <Item
+                        <FeatureVisible feature="generate"><Item
                           label={t("canvas.batchRunImages")}
-                          disabled={batchRunBusy || readOnly}
+                          disabled={batchRunBusy || readOnly || !nodeSettingsReady || selectionRunCount === 0}
                           onClick={() => void batchRunImages(selectedBatchArts)}
-                        />
+                        /></FeatureVisible>
                         <Item
                           label={t("canvas.batchRunText")}
                           disabled={promptMining || readOnly}
@@ -10247,7 +10451,7 @@ export function CanvasClient() {
                               ? "canvas.batchUnmark"
                               : "canvas.batchMark"
                           )}
-                          disabled={readOnly}
+                          disabled={readOnly || selectedBatchArts.length < 2}
                           onClick={() => void markBatchSelection()}
                         />
                         <Item
@@ -10262,12 +10466,24 @@ export function CanvasClient() {
                           onClick={() => batchDelete(selectedBatchIds)}
                         />
                       </>
+                    ) : videoNode ? (
+                      <>
+                        <Item label="视频设置" disabled={mutationDisabled} onClick={()=>openVideoEditor(videoNode.id)}/>
+                        <Item label={L("属性设置","Properties")} disabled={readOnly} onClick={()=>{setSelectedId(videoNode.id);openProperties();}}/>
+                        {nodeManagementItems(videoNode.id).map(item=><Item key={item.id} label={item.label} disabled={item.disabled} onClick={item.onSelect}/>)}
+                        <Sep/>
+                        <Item label={t("canvas.copyNode")} onClick={()=>copyCanvasSelection(multiSel.includes(videoNode.id)?multiSel:[videoNode.id])}/>
+                        <Item label={t("canvas.duplicate")} disabled={mutationDisabled} onClick={()=>void duplicateCanvasNodes(multiSel.includes(videoNode.id)?multiSel:[videoNode.id])}/>
+                        <Item label={t("canvas.delete")} disabled={mutationDisabled} danger onClick={()=>batchDelete(multiSel.includes(videoNode.id)?multiSel:[videoNode.id])}/>
+                      </>
                     ) : textNode ? (
                       <>
                         <Item label={t("canvas.editName")} disabled={mutationDisabled} onClick={() => { setNodeRenameValue(textNode.title); setRenamingNodeId(textNode.id); }} />
                         <Item label={t("canvas.toolbar.productCopy")} disabled={mutationDisabled || assistBusy} onClick={() => setProductPicker({ textNodeIds: [textNode.id] })} />
-                        <Item label={t("canvas.toolbar.textToImages")} disabled={mutationDisabled || textNode.status === "generating"} onClick={() => setGenImageMenu({ textNodeIds: [textNode.id] })} />
+                        <FeatureVisible feature="generate"><Item label={t("canvas.toolbar.textToImages")} disabled={mutationDisabled || textNode.status === "generating"} onClick={() => setGenImageMenu({ textNodeIds: [textNode.id] })} /></FeatureVisible>
                         <Sep />
+                        <Item label={t("canvas.copyNode")} onClick={()=>copyCanvasSelection(multiSel.includes(textNode.id)?multiSel:[textNode.id])}/>
+                        <Item label={t("canvas.duplicate")} disabled={mutationDisabled} onClick={()=>void duplicateCanvasNodes(multiSel.includes(textNode.id)?multiSel:[textNode.id])}/>
                         <Item label={t("canvas.copyToClipboard")} disabled={!textNode.content} onClick={() => void copyText(textNode.content).then(ok => ok && showCopyTip())} />
                         <Item label={L("文字样式", "Text style")} disabled={readOnly} onClick={openProperties} />
                         {nodeManagementItems(textNode.id).map(item => <Item key={item.id} label={item.label} disabled={item.disabled} onClick={item.onSelect} />)}
@@ -10276,7 +10492,7 @@ export function CanvasClient() {
                       </>
                     ) : pendNode ? (
                       <>
-                        <Item label={t("canvas.ctxGenerate")} disabled={readOnly || pendNode.generating || pendNode.uploading || pendNode.needsAttention} onClick={() => setSelectedPendId(pendNode.id)} />
+                        <FeatureVisible feature="generate"><Item label={t("canvas.ctxGenerate")} disabled={readOnly || pendNode.generating || pendNode.uploading || pendNode.needsAttention} onClick={() => setSelectedPendId(pendNode.id)} /></FeatureVisible>
                         <Item label={t("canvas.uploadImage")} disabled={readOnly || pendNode.generating || pendNode.uploading || pendNode.needsAttention} onClick={() => onPendUpload(pendNode.id)} />
                         <Item label={t("canvas.delete")} danger disabled={readOnly || pendNode.generating || pendNode.uploading || pendNode.needsAttention} onClick={() => onPendRemove(pendNode.id)} />
                       </>
@@ -10293,7 +10509,7 @@ export function CanvasClient() {
                             void downloadOne(node.image)
                           }
                         />
-                        {!readOnly && (
+                        {!readOnly && canFeature("generate") && (
                           <Item
                             label={t("canvas.ctxGenerate")}
                             onClick={() => {
@@ -10309,7 +10525,7 @@ export function CanvasClient() {
                             onClick={() => void reversePromptsForSelection([node])}
                           />
                         )}
-                        {!readOnly && (
+                        {!readOnly && canFeature("agent") && (
                           <Item
                             label={t("canvas.assistant.entry")}
                             onClick={() => {
@@ -10364,7 +10580,7 @@ export function CanvasClient() {
                           <Item
                             label={t("canvas.delete")}
                             disabled={mutationDisabled}
-                            hk={isMac ? "⌘⌫" : "Del"}
+                            hk={isMac ? "⌫" : "Del"}
                             danger
                             onClick={() => void deleteTree(node.id)}
                           />
@@ -10382,9 +10598,7 @@ export function CanvasClient() {
                         <Item
                           label={t("canvas.addNode")}
                           disabled={readOnly}
-                          onClick={() =>
-                            addPendAtScreen(ctxMenu.x, ctxMenu.y, null, false)
-                          }
+                          onClick={() => setNodeTypeMenu({ x: ctxMenu.x, y: ctxMenu.y, cx: ctxMenu.cx, cy: ctxMenu.cy })}
                         />
                         <Item
                           label={t("canvas.uploadImage")}
@@ -10425,8 +10639,25 @@ export function CanvasClient() {
                 : menu;
             })()}
 
+          {selectedVideo&&multiSel.length<=1&&!propertiesOpen&&topbarStyle&&<VideoNodeToolbar
+            ref={nodeToolbarRef} style={{left:topbarStyle.left,top:topbarStyle.top}} light={lightCanvas}
+            readOnly={readOnly} locked={isNodeLocked(selectedVideo.id)} busy={!nodeSettingsReady||historySaving}
+            hasResult={!!videoInputChoices.find(choice=>choice.nodeId===selectedVideo.id&&choice.available)}
+            onSettings={()=>setVideoDockAdvancedId(current=>current===selectedVideo.id?null:selectedVideo.id)}
+            onHistory={()=>setVideoHistoryId(selectedVideo.id)}
+            onRename={()=>{setNodeRenameValue(selectedVideo.title);setRenamingNodeId(selectedVideo.id);}}
+            onCopy={()=>copyCanvasSelection([selectedVideo.id])} onDuplicate={()=>void duplicateCanvasNodes([selectedVideo.id])}
+            onDownload={()=>{const result=videoInputChoices.find(choice=>choice.nodeId===selectedVideo.id&&choice.available);if(result)downloadVideo(result.value);}}
+            onDelete={()=>batchDelete([selectedVideo.id])} onProperties={openProperties} management={nodeManagementItems(selectedVideo.id)}/>}
+          {selected?.videoUrl&&selectedBatchArts.length<=1&&multiSel.length<=1&&!propertiesOpen&&topbarStyle&&<VideoNodeToolbar
+            ref={nodeToolbarRef} style={{left:topbarStyle.left,top:topbarStyle.top}} light={lightCanvas}
+            readOnly={readOnly} locked={isNodeLocked(selected.id)} busy={!nodeSettingsReady||historySaving} hasResult hasHistory={false}
+            settingsLabel={L("视频处理","Video tools")} onSettings={()=>extractVideoToCanvas(selected.id,{action:'trim'})} onHistory={()=>{}}
+            onRename={()=>{setNodeRenameValue(selected.title);setRenamingNodeId(selected.id);}}
+            onCopy={()=>copyCanvasSelection([selected.id])} onDuplicate={()=>void duplicateArt(selected)} onDownload={()=>downloadVideo(selected.videoUrl!)}
+            onDelete={()=>void deleteTree(selected.id)} onProperties={openProperties} management={nodeManagementItems(selected.id)}/>}
           {/* 顶部图像工具条：统一使用16px Lucide线性图标，颜色继承画布主题。 */}
-          {(selected || selectedPend) &&
+          {((selected&&!selected.videoUrl) || selectedPend) &&
             selectedBatchArts.length <= 1 &&
             !readOnly &&
             topbarStyle && (
@@ -10446,13 +10677,13 @@ export function CanvasClient() {
                 className="canvas-ui-action flex h-[34px] items-center justify-center gap-1 rounded-[9px] px-2 text-[12px] font-semibold transition-colors disabled:opacity-40">
                 <Pencil className="h-4 w-4 shrink-0" aria-hidden="true" /> {t("canvas.editName")}
               </button>
-              <button type="button" data-action="assistant" aria-label={t("canvas.toolbar.assistant")} title={t("canvas.toolbar.assistantHint")}
+              <FeatureVisible feature="agent"><button type="button" data-action="assistant" aria-label={t("canvas.toolbar.assistant")} title={t("canvas.toolbar.assistantHint")}
                 disabled={!selected || readOnly} onClick={() => selected && openAssistant(selected)}
                 className="canvas-ui-action flex h-[34px] items-center justify-center gap-1 rounded-[9px] px-2 text-[12px] font-semibold transition-colors disabled:opacity-40">
                 <MessageSquareText className="h-4 w-4 shrink-0" aria-hidden="true" /> {t("canvas.toolbar.assistant")}
-              </button>
+              </button></FeatureVisible>
               {QUICK_ACTIONS.filter(
-                (a) => ["bg", "angle", "caption"].includes(a.key)
+                (a) => canFeature("generate") && ["bg", "angle", "caption"].includes(a.key)
               ).map((a) => (
                 <button
                   key={a.key}
@@ -10468,7 +10699,7 @@ export function CanvasClient() {
                 </button>
               ))}
               {/* 抠图:发丝级,扣 1 积分/张(已去掉免费极速档) */}
-              <button
+              <FeatureVisible feature="cutout"><button
                 type="button"
                 disabled={selectedGenerating || !selected}
                 title={!selected ? t("canvas.toolNeedImage") : t("canvas.toolbar.cutoutHint")}
@@ -10477,9 +10708,9 @@ export function CanvasClient() {
               >
                 <Scissors className="h-4 w-4 shrink-0" aria-hidden="true" />
                 {t("canvas.qa.cutout")}
-              </button>
+              </button></FeatureVisible>
               {/* 高清:下拉选分辨率(深色弹出,向下) */}
-              <DarkSelect
+              <FeatureVisible feature="generate"><DarkSelect
                 hint={t("canvas.toolbar.hdHint")}
                 dir="down"
                 light={lightCanvas}
@@ -10502,9 +10733,9 @@ export function CanvasClient() {
                     {t("canvas.qa.hd")}
                   </>
                 }
-              />
+              /></FeatureVisible>
               {/* 改比例(ChatGPT 式重生成):选目标比例,按原图重画再裁切,无需提示词 */}
-              <DarkSelect
+              <FeatureVisible feature="generate"><DarkSelect
                 hint={t("canvas.toolbar.ratioHint")}
                 dir="down"
                 light={lightCanvas}
@@ -10530,10 +10761,10 @@ export function CanvasClient() {
                     {t("canvas.qa.ratio")}
                   </>
                 }
-              />
+              /></FeatureVisible>
               <span className="canvas-ui-divider mx-1.5 h-5 w-px flex-none" />
               {/* 内容编辑与生成变换使用不同名称，避免暗示只是修改参数。 */}
-              <button
+              <FeatureVisible feature="generate"><button
                 type="button"
                 title={t("canvas.toolbar.editTextHint")}
                 disabled={!selected || selectedGenerating || readOnly}
@@ -10541,9 +10772,9 @@ export function CanvasClient() {
                 className="canvas-ui-action flex h-[34px] items-center justify-center gap-1 rounded-[9px] px-2 text-[12px] font-semibold transition-colors disabled:opacity-40"
               >
                 <Type className="h-4 w-4 shrink-0" aria-hidden="true" /> {t("canvas.toolbar.editText")}
-              </button>
+              </button></FeatureVisible>
               {/* 扩图:选目标比例 + 原图锚点,outpaint 保原图内容补全四周 */}
-              <div className="relative flex items-center">
+              <FeatureVisible feature="generate"><div className="relative flex items-center">
                 <button
                   type="button"
                   ref={expandButtonRef}
@@ -10558,7 +10789,7 @@ export function CanvasClient() {
                 >
                   <Maximize2 className="h-4 w-4 shrink-0" aria-hidden="true" /> {t("canvas.toolbar.expand")}
                 </button>
-                {expandOpen && selected && (
+                {canFeature("generate") && expandOpen && selected && (
                     <CanvasActionPanel anchorRef={expandButtonRef} label={t("canvas.toolbar.expand")} light={lightCanvas} width={256} onClose={() => setExpandOpen(false)}>
                       <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider opacity-70">
                         目标比例
@@ -10624,9 +10855,9 @@ export function CanvasClient() {
                       </p>
                     </CanvasActionPanel>
                 )}
-              </div>
+              </div></FeatureVisible>
               {/* 标注编辑:箭头/涂抹/编号标注 + 逐条指令改图 */}
-              <button
+              <FeatureVisible feature="generate"><button
                 type="button"
                 title={t("canvas.toolbar.annotateHint")}
                 disabled={!selected || selectedGenerating || readOnly}
@@ -10634,20 +10865,20 @@ export function CanvasClient() {
                 className="canvas-ui-action flex h-[34px] items-center justify-center gap-1 rounded-[9px] px-2 text-[12px] font-semibold transition-colors disabled:opacity-40"
               >
                 <PenLine className="h-4 w-4 shrink-0" aria-hidden="true" /> {t("canvas.toolbar.annotate")}
-              </button>
+              </button></FeatureVisible>
               {/* 低频处理与节点管理使用一个可访问的Portal菜单。 */}
 
               </>}
               <CanvasActionMenu triggerRef={imageMoreRef} label={t("canvas.toolbar.imageMore")} light={lightCanvas}
                 items={[
-                  ...QUICK_ACTIONS.filter(a => a.key === "relight").map(a => ({
+                  ...QUICK_ACTIONS.filter(a => canFeature("generate") && a.key === "relight").map(a => ({
                     id: a.key, icon: a.icon, label: t(`canvas.qa.${a.key}`), hint: t(`canvas.toolbar.${a.key}Hint`),
                     disabled: selectedGenerating || !selected, onSelect: () => onQuickAction(a.key),
                   })),
                   { id: "workflow", icon: Workflow, label: t("canvas.toolbar.workflow"), hint: t("canvas.toolbar.workflowHint"),
                     disabled: !selected || readOnly, onSelect: () => setComfyOpen(true) },
                   { id: "video", icon: Video, label: t("canvas.toolbar.video"), hint: t("canvas.toolbar.videoHint"),
-                    disabled: readOnly || videoBusy, onSelect: () => { setVideoOpen(open => !open); if (selected) setVideoPrompt(selected.prompt || ""); } },
+                    disabled: readOnly, onSelect: () => { void openVideoNodeFromSelection(); } },
                   ...(selected ? [
                     {id:"copy-node",icon:Copy,label:t("canvas.copyNode"),onSelect:()=>copyNodeToClip(selected,true)},
                     {id:"copy-image",icon:ImageIcon,label:t("canvas.copyImage"),onSelect:()=>void copyImageToClipboard(selected.image)},
@@ -10658,75 +10889,7 @@ export function CanvasClient() {
                 ].filter(item => selected || item.id === "video")}
               />
 
-              {/* 视频:OpenAI videos 协议,图生视频/文生视频,产物为画布视频节点 */}
-              <div className="relative flex items-center">
 
-                {videoOpen && (
-                    <CanvasActionPanel anchorRef={imageMoreRef} label={t("canvas.toolbar.video")} light={lightCanvas} width={280} onClose={() => setVideoOpen(false)}>
-                      <textarea
-                        value={videoPrompt}
-                        onChange={(event) => setVideoPrompt(event.target.value)}
-                        rows={3}
-                        placeholder="描述视频内容与运镜,如:商品缓慢旋转展示,柔和灯光"
-                        className="w-full resize-none rounded-lg border border-current/20 bg-transparent px-2.5 py-2 text-[12px] leading-relaxed outline-none"
-                      />
-                      <div className="mt-2 flex items-center gap-2">
-                        <span className="text-[11px] font-semibold opacity-70">时长</span>
-                        {(videoCapability?.durations?.length ? videoCapability.durations.map(String) : ["4", "8", "12"]).map((sec) => (
-                          <button
-                            key={sec}
-                            type="button"
-                            onClick={() => setVideoSeconds(sec)}
-                            className={cn(
-                              "rounded-lg px-2 py-1 text-[11.5px] font-semibold transition-colors",
-                              videoSeconds === sec ? "bg-teal-500 text-white" : "canvas-ui-action"
-                            )}
-                          >
-                            {sec}s
-                          </button>
-                        ))}
-                        <span className="ml-auto text-[11px] font-semibold opacity-70">画幅</span>
-                        <button
-                          type="button"
-                          title="横屏 1280x720"
-                          onClick={() => setVideoLandscape(true)}
-                          className={cn("rounded-lg px-2 py-1 text-[11.5px] font-semibold transition-colors", videoLandscape ? "bg-teal-500 text-white" : "canvas-ui-action")}
-                        >
-                          横
-                        </button>
-                        <button
-                          type="button"
-                          title="竖屏 720x1280"
-                          onClick={() => setVideoLandscape(false)}
-                          className={cn("rounded-lg px-2 py-1 text-[11.5px] font-semibold transition-colors", !videoLandscape ? "bg-teal-500 text-white" : "canvas-ui-action")}
-                        >
-                          竖
-                        </button>
-                      </div>
-                      {videoCatalog.length > 0 && <div className="mt-2 grid grid-cols-2 gap-2">
-                        <select value={videoProviderId} onChange={(event) => { const provider = event.target.value; setVideoProviderId(provider); const next = videoCatalog.find((item) => item.providerId === provider && item.isDefault) || videoCatalog.find((item) => item.providerId === provider); if (next) { setVideoModelId(next.modelId); setVideoSeconds(String(next.durations[0] || 4)); } }} className="canvas-ui-action min-w-0 rounded-lg px-2 py-1.5 text-[11px]">
-                          {Array.from(new Map(videoCatalog.map((item) => [item.providerId, item.providerId])).values()).map((provider) => <option key={provider} value={provider}>{provider}</option>)}
-                        </select>
-                        <select value={videoModelId} onChange={(event) => setVideoModelId(event.target.value)} className="canvas-ui-action min-w-0 rounded-lg px-2 py-1.5 text-[11px]">
-                          {videoCatalog.filter((item) => item.providerId === videoProviderId).map((item) => <option key={item.modelId} value={item.modelId}>{item.label}</option>)}
-                        </select>
-                      </div>}
-                      {videoCapability?.note && <p className="mt-1.5 text-[10.5px] opacity-60">{videoCapability.note}</p>}
-                      {selectedBatchArts.length > 1 && <p className="mt-1.5 text-[10.5px] opacity-60">将按当前模型上限使用框选的图片 / 视频 / 音频素材</p>}
-                      <button
-                        type="button"
-                        disabled={!videoPrompt.trim() || videoBusy}
-                        onClick={() => void onGenerateVideo()}
-                        className="mt-3 w-full rounded-[10px] bg-teal-500 px-3 py-2 text-[12px] font-semibold text-white transition-colors hover:bg-teal-600 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        {selected ? `以选中${selected.category === "audio" ? "音轨" : selected.videoUrl ? "视频" : "图片"}生成视频` : "文生视频"} · 按次计费
-                      </button>
-                      <p className="mt-2 text-[11px] leading-relaxed opacity-60">
-                        {selected ? `以选中${selected.category === "audio" ? "音轨" : selected.videoUrl ? "视频" : "图片"}作为生成参考。` : "未选择参考节点,将纯文字生成。"}生成约需 1-3 分钟,完成后出现在画布。
-                      </p>
-                    </CanvasActionPanel>
-                )}
-              </div>
               {/* 画布助手:围绕选中节点+上游链对话,可一键生图回画布 */}
 
               {selected && <>
@@ -10802,7 +10965,7 @@ export function CanvasClient() {
                 )}
                 {t("canvas.toolbar.productCopy")}
               </button>
-              <button
+              <FeatureVisible feature="generate"><button
                 type="button"
                 onClick={() => setGenImageMenu({ textNodeIds: [selectedText.id] })}
                 aria-label={t("canvas.toolbar.textToImages")}
@@ -10811,7 +10974,7 @@ export function CanvasClient() {
               >
                 <ImageIcon className="h-4 w-4" />
                 {t("canvas.toolbar.textToImages")}
-              </button>
+              </button></FeatureVisible>
 
               <span className="canvas-ui-divider mx-1.5 h-5 w-px flex-none" />
               <button type="button" aria-label={L("文字样式","Text style")} title={L("文字样式","Text style")} onClick={openProperties}
@@ -10878,7 +11041,7 @@ export function CanvasClient() {
           )}
 
           {/* ComfyUI 工作流面板(BYOC):端点/导入/运行,图片产物按血缘挂树 */}
-          <CanvasComfyDialog
+          {canFeature("comfyui") && (comfyOpen || comfyMounted) && <CanvasComfyDialog
             open={comfyOpen}
             onClose={() => setComfyOpen(false)}
             source={selected}
@@ -10886,7 +11049,7 @@ export function CanvasClient() {
               if (!selected) return Promise.reject(new Error("请先选择一张图"));
               return runComfyWorkflow(selected, payload);
             }}
-          />
+          />}
 
           {ocrArtworkId && (
             <aside
@@ -11069,12 +11232,13 @@ export function CanvasClient() {
             </aside>
           )}
 
-          {/* 重命名节点:在节点标签处弹出内联输入(✏️ 触发),失焦/回车确定、Esc 取消 */}
+          {/* 重命名节点:在节点标签处弹出内联输入(编辑按钮触发),失焦/回车确定、Esc 取消 */}
           {renamingNodeId &&
-            (selected || selectedText) &&
-            renamingNodeId === (selected?.id ?? selectedText?.id) &&
+            (selected || selectedText || selectedVideo) &&
+            renamingNodeId === (selected?.id ?? selectedText?.id ?? selectedVideo?.id) &&
             nodeScreen && (
               <div
+                ref={nodeRenamePositionRef}
                 className="absolute z-30 -translate-x-1/2"
                 style={{
                   left: nodeScreen.cx,
@@ -11107,67 +11271,33 @@ export function CanvasClient() {
               </div>
             )}
 
+          {selectedVideo&&multiSel.length<=1&&!propertiesOpen&&canFeature("video")&&<VideoSettingsDialog
+            key={`${user?.email}:${targetEmail}:${activeKey}:${selectedVideo.id}`} node={selectedVideo} presentation="dock"
+            dockRef={panelRef} dockStyle={dockStyle??{left:12,bottom:12,maxHeight:"60%"}} draftScope={JSON.stringify([user?.email,targetEmail,activeKey])} advanced={videoDockAdvancedId===selectedVideo.id} onCloseAdvanced={()=>setVideoDockAdvancedId(null)}
+            task={videoTaskStore.tasks.find(task=>task.id===selectedVideo.lastTaskId)}
+            generationBlocked={!!selectedVideo.lastTaskId&&!videoTaskStore.tasks.some(task=>task.id===selectedVideo.lastTaskId)}
+            onCancel={()=>{if(selectedVideo.lastTaskId)void videoTaskStore.cancel(selectedVideo.lastTaskId).catch(error=>flashTip(error.message));}}
+            email={targetEmail||user?.email} models={videoCatalog} catalogLoading={videoModelCatalog.loading} catalogError={videoModelCatalog.error} onRetryCatalog={videoModelCatalog.refresh}
+            choices={videoInputChoices} light={lightCanvas} readOnly={readOnly||!nodeSettingsReady||isNodeLocked(selectedVideo.id)} onClose={()=>{setVideoDockAdvancedId(null);setSelectedId(null);}}
+            onSave={draft=>saveVideoDraft(selectedVideo.id,draft)} onGenerate={(draft,quote,onPersisted)=>generateVideoDraft(selectedVideo.id,draft,quote,onPersisted)}
+            onImport={async files=>{try{const choices=await videoAssetStore.upload(files,selectedVideo.projectKey);await mergeWorks(choices.map(choice=>choice.nodeId));return choices;}catch(cause){if(cause instanceof VideoAssetImportError&&cause.choices.length)await mergeWorks(cause.choices.map(choice=>choice.nodeId));throw cause;}}}
+            onLoadMoreAssets={videoAssetStore.loadMore} canLoadMoreAssets={!!videoAssetStore.nextCursor}/>}
           {/* 底部生成器(配方):选中节点正下方居中,横向 dock(原型 dock) */}
-          {selected && selectedBatchArts.length <= 1 && !propertiesOpen && (
-            <div
+          {selected?.videoUrl&&selectedBatchArts.length<=1&&multiSel.length<=1&&!propertiesOpen&&<VideoResultDock
+            ref={panelRef} style={dockStyle??{left:12,bottom:12,maxHeight:"60%"}} prompt={selected.prompt||""}
+            readOnly={readOnly||!nodeSettingsReady||isNodeLocked(selected.id)} canGenerate={canFeature("video")}
+            onProcess={action=>extractVideoToCanvas(selected.id,action)} onContinue={()=>void openVideoNodeFromSelection()}/>}
+          {canFeature("generate") && selected && !selected.videoUrl && selectedBatchArts.length <= 1 && !propertiesOpen && (
+            <CanvasComposerShell
               data-testid="image-node-dock"
               key={`dock-${selected.id}`}
               ref={panelRef}
               style={dockStyle ?? { left: 12, bottom: 12, maxHeight: "60%" }}
-              className="canvas-ui-surface canvas-dock-entry absolute z-10 flex max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[18px] border"
-            >
+
+             kind="image" heading={selected.title || L("图片生成", "Image generation")} onDismiss={() => setSelectedId(null)} closeLabel={L("关闭创作栏", "Close composer")}>
               {/* dbody:风格/标记/聚焦 chips + 引用图 + 提示词(对齐原型 .cz-dock .dbody) */}
-              <div className={cn("min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5", selectedGenerating && "hidden")}>
+              <div data-composer-body="true" className="min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5">
                 <div className="mb-3 flex flex-wrap items-center gap-2">
-                  {!readOnly && (
-                    <>
-                      <DarkSelect
-                        dir="up"
-                        light={lightCanvas}
-                        value={genStyle}
-                        options={GENERATION_STYLES.map((s) => ({
-                          value: s,
-                          label: s,
-                        }))}
-                        onPick={(v) => setGenStyle(v)}
-                        triggerClass="canvas-ui-control flex cursor-pointer items-center gap-1.5 rounded-[10px] border px-2.5 py-2 text-[12.5px] transition-colors"
-                        trigger={
-                          <>
-                            🧊
-                            <span className="max-w-[88px] truncate">
-                              {genStyle}
-                            </span>
-                          </>
-                        }
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void toggleNodeMark()}
-                        aria-pressed={!!selected.marked}
-                        className={cn(
-                          "flex items-center gap-1.5 rounded-[10px] border px-2.5 py-2 text-[12.5px] transition-colors",
-                          selected.marked
-                            ? "border-amber-400/60 bg-amber-400/10 text-amber-200"
-                            : "canvas-ui-control"
-                        )}
-                      >
-                        <MapPin
-                          className={cn(
-                            "h-3.5 w-3.5",
-                            selected.marked && "fill-current"
-                          )}
-                        />
-                        {t(selected.marked ? "canvas.dockUnmark" : "canvas.dockMark")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setFocusId(selected.id)}
-                        className="canvas-ui-control flex items-center gap-1.5 rounded-[10px] border px-2.5 py-2 text-[12.5px] transition-colors"
-                      >
-                        ⊡ {t("canvas.dockFocus")}
-                      </button>
-                    </>
-                  )}
                   {/* 引用图:上一级父节点的图(本节点由此生成);多输入则全部显示。
                       悬停右上角"×"可移除(改用自己上传的参考图) */}
                   {visibleDockRefs.map((ref) => (
@@ -11184,7 +11314,7 @@ export function CanvasClient() {
                         className="block h-full w-full"
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
+                        <CachedImage
                           src={cdnUrl(ref.image)}
                           alt={ref.title}
                           className="h-full w-full object-cover"
@@ -11213,7 +11343,7 @@ export function CanvasClient() {
                         className="relative h-[46px] w-[46px] flex-none overflow-hidden rounded-[9px] border border-[var(--canvas-ui-border)]"
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
+                        <CachedImage
                           src={src}
                           alt={`ref ${i + 1}`}
                           className="h-full w-full object-cover"
@@ -11251,25 +11381,14 @@ export function CanvasClient() {
                       )}
                     </>
                   )}
-                  <span className="canvas-ui-muted ml-1 min-w-0 flex-1 truncate text-[12px]">
-                    {fmt(t("canvas.dockRef"), {
-                      n: visibleDockRefs.length + extraFiles.length,
-                      name: selected.title,
-                    })}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(null)}
-                    aria-label={t("canvas.close")}
-                    className="canvas-ui-action flex h-6 w-6 flex-none items-center justify-center rounded-full transition-colors"
-                  >
-                    <X className="h-4 w-4" />
-                </button>
+
+
                 </div>
 
                 {/* 提示词:短内容至少约 5 行，长内容自适应增长，超过上限后内部滚动。 */}
                 <Textarea
                   ref={promptAreaRef}
+                  aria-label="节点提示词"
                   value={editPrompt}
                   readOnly={readOnly}
                   placeholder={readOnly ? "" : t("canvas.promptPlaceholder")}
@@ -11285,13 +11404,12 @@ export function CanvasClient() {
 
               {/* dbar:模型 / 比例·清晰度 / 数量 + 积分 + 发送(对齐原型 .dbar) */}
               {!readOnly && (
-                <div className="canvas-ui-divider flex flex-none flex-wrap items-center gap-2 border-t bg-transparent px-3.5 py-2.5">
-                  {modelControl(selectedGenerating)}
+                <CanvasComposerFooter controls={<>
+                  {modelControl(false)}
                   <DarkSelect
                     dir="up"
-                    light={lightCanvas}
+                    light={true}
                     value={generationMode}
-                    disabled={selectedGenerating}
                     options={[
                       { value: "standard", label: t("canvas.modeStandard") },
                       { value: "detail", label: t("canvas.modeDetail") },
@@ -11318,23 +11436,67 @@ export function CanvasClient() {
                     }
                   />
                   {ratioControl}
-                  <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} disabled={selectedGenerating} />
+                  <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} />
                   {generationMode === "standard" || generationMode === "detail" ? (
                     <ImageCountControl
                       value={genCount}
                       onChange={setGenCount}
-                      disabled={selectedGenerating}
-                      light={lightCanvas}
+                      light={true}
                     />
                   ) : (
-                    <span className="canvas-ui-control inline-flex h-8 items-center rounded-[9px] border px-2.5 py-0 text-[12.5px] font-semibold">
-                      🖼 {generationMode === "split"
+                    <span className="canvas-ui-control inline-flex h-8 items-center gap-1.5 rounded-[9px] border px-2.5 py-0 text-[12.5px] font-semibold">
+                      <ImageIcon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                      {generationMode === "split"
                         ? t("canvas.viewNodesCount")
                         : t("canvas.viewSheetCount")}
                     </span>
                   )}
-                  <span className="flex-1" />
-                  <button
+                  <CanvasComposerOptions label={L("更多图片参数", "More image settings")}><DarkSelect
+                        dir="up"
+                        light={true}
+                        value={genStyle}
+                        options={GENERATION_STYLES.map((s) => ({
+                          value: s,
+                          label: s,
+                        }))}
+                        onPick={(v) => setGenStyle(v)}
+                        triggerClass="canvas-ui-control flex cursor-pointer items-center gap-1.5 rounded-[10px] border px-2.5 py-2 text-[12.5px] transition-colors"
+                        trigger={
+                          <>
+                            <Box aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                            <span className="max-w-[88px] truncate">
+                              {genStyle}
+                            </span>
+                          </>
+                        }
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void toggleNodeMark()}
+                        aria-pressed={!!selected.marked}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-[10px] border px-2.5 py-2 text-[12.5px] transition-colors",
+                          selected.marked
+                            ? "border-amber-400/60 bg-amber-400/10 text-amber-200"
+                            : "canvas-ui-control"
+                        )}
+                      >
+                        <MapPin
+                          className={cn(
+                            "h-3.5 w-3.5",
+                            selected.marked && "fill-current"
+                          )}
+                        />
+                        {t(selected.marked ? "canvas.dockUnmark" : "canvas.dockMark")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFocusId(selected.id)}
+                        className="canvas-ui-control flex items-center gap-1.5 rounded-[10px] border px-2.5 py-2 text-[12.5px] transition-colors"
+                      >
+                        <Focus aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                        {t("canvas.dockFocus")}
+                      </button><button
                     type="button"
                     onClick={() => void retrySelected()}
                     disabled={selectedGenerating}
@@ -11343,35 +11505,25 @@ export function CanvasClient() {
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     {t("canvas.retryImage")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={generateChild}
-                    disabled={selectedGenerating}
-                    title={t("canvas.generate")}
-                    className="canvas-ui-primary flex h-10 w-10 flex-none items-center justify-center rounded-[11px] text-[18px] font-bold transition-opacity hover:opacity-90 disabled:opacity-50"
-                  >
-                    {selectedGenerating ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      "↑"
-                    )}
-                  </button>
-                </div>
+                  </button></CanvasComposerOptions> </>} actions={<>
+
+                  <GenerationSubmitAction generating={selectedGenerating} failure={selectedGenerationFailure}
+                    onGenerate={generateChild} onCheck={selectedGenerationCheck} english={locale === "en"} />
+                 </>}/>
               )}
-            </div>
+            </CanvasComposerShell>
           )}
 
           {/* 空白节点生成 dock(文生图 / 合并多输入):选中空白节点时出现(图3 旁支节点) */}
-          {selectedPend && !readOnly && (
-            <div
+          {canFeature("generate") && selectedPend && !readOnly && (
+            <CanvasComposerShell
               data-testid="pending-node-dock"
               ref={panelRef}
               key={`pdock-${selectedPend.id}`}
               style={dockStyle ?? { left: 12, bottom: 12 }}
-              className="canvas-ui-surface canvas-dock-entry absolute z-10 flex max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[18px] border"
-            >
-              <div className={cn("min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5", selectedPendGenerating && "hidden")}>
+
+             kind="image" heading={L("图片生成", "Image generation")} onDismiss={() => setSelectedPendId(null)} closeLabel={L("关闭创作栏", "Close composer")}>
+              <div data-composer-body="true" className="min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5">
                 <div className="mb-3 flex flex-wrap items-center gap-2">
                   {pendInputArts.length > 0 ? (
                     pendInputArts.map((a) => (
@@ -11383,39 +11535,20 @@ export function CanvasClient() {
                         className="h-[46px] w-[46px] flex-none overflow-hidden rounded-[9px] border border-[var(--canvas-ui-border)]"
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
+                        <CachedImage
                           src={cdnUrl(a.image)}
                           alt={a.title}
                           className="h-full w-full object-cover"
                         />
                       </button>
                     ))
-                  ) : (
-                    <span className="canvas-ui-muted flex h-[46px] items-center rounded-[9px] border border-dashed border-[var(--canvas-ui-border)] px-3 text-[12px]">
-                      🅰️ {t("canvas.pendText2img")}
-                    </span>
-                  )}
-                  <span className="canvas-ui-muted ml-1 min-w-0 flex-1 truncate text-[12px]">
-                    {generationMode === "detail" && pendInputArts.length > 0
-                      ? fmt(t("canvas.pendDetail"), {
-                          refs: pendInputArts.length,
-                          count: genCount,
-                        })
-                      : pendInputArts.length > 0
-                        ? fmt(t("canvas.pendMerge"), { n: pendInputArts.length })
-                        : t("canvas.pendNewImage")}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedPendId(null)}
-                    aria-label={t("canvas.close")}
-                    className="canvas-ui-action flex h-6 w-6 flex-none items-center justify-center rounded-full transition-colors"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
+                  ) : null}
+
+
                 </div>
                 <Textarea
                   ref={pendPromptRef}
+                  aria-label="节点提示词"
                   value={editPrompt}
                   placeholder={t("canvas.pendPromptPlaceholder")}
                   onChange={(e) => setEditPrompt(e.target.value)}
@@ -11427,13 +11560,12 @@ export function CanvasClient() {
                   </p>
                 )}
               </div>
-              <div className="canvas-ui-divider flex flex-none flex-wrap items-center gap-2 border-t bg-transparent px-3.5 py-2.5">
-                {modelControl(selectedPendGenerating)}
+              <CanvasComposerFooter controls={<>
+                {modelControl(false)}
                 <DarkSelect
                   dir="up"
-                  light={lightCanvas}
+                  light={true}
                   value={generationMode === "detail" ? "detail" : "standard"}
-                  disabled={selectedPendGenerating}
                   options={[
                     { value: "standard", label: t("canvas.modeStandard") },
                     { value: "detail", label: t("canvas.modeDetail") },
@@ -11454,34 +11586,22 @@ export function CanvasClient() {
                   }
                 />
                 {ratioControl}
-                <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} disabled={selectedPendGenerating} />
+                <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} />
                 <ImageCountControl
                   value={genCount}
                   onChange={setGenCount}
-                  disabled={selectedPendGenerating}
-                  light={lightCanvas}
+                  light={true}
                 />
-                <span className="flex-1" />
-                <button
-                  type="button"
-                  onClick={() => void generatePend()}
-                  disabled={selectedPendGenerating}
-                  title={t("canvas.generate")}
-                  className="canvas-ui-primary flex h-10 w-10 flex-none items-center justify-center rounded-[11px] text-[18px] font-bold transition-opacity hover:opacity-90 disabled:opacity-50"
-                >
-                  {selectedPendGenerating ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    "↑"
-                  )}
-                </button>
-              </div>
-            </div>
+                 </>} actions={<>
+                <GenerationSubmitAction generating={selectedPendGenerating} failure={selectedPend.generationFailure}
+                  onGenerate={() => void generatePend()} onCheck={selectedPend.onGenerationCheck} english={locale === "en"} />
+               </>}/>
+            </CanvasComposerShell>
           )}
 
           {/* 文字生成节点：布局与图片节点一致，配色跟随画布黑/白主题。 */}
           {selectedText && selectedTextBatchNodes.length <= 1 && !readOnly && !propertiesOpen && !isNodeLocked(selectedText.id) && (
-            <div
+            <CanvasComposerShell
               ref={textComposerDockRef}
               key={`tdock-${selectedText.id}`}
               data-testid="text-node-dock"
@@ -11502,16 +11622,10 @@ export function CanvasClient() {
                       width: canvasSize.width ? Math.max(1, Math.min(820, canvasSize.width - 24)) : 820,
                     }
               }
-              className={cn(
-                "canvas-dock-entry absolute z-20 flex min-h-[218px] max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[18px] border shadow-2xl",
-                textComposerExpanded ? "resize-none" : "resize-y",
-                lightCanvas
-                  ? "border-[#dfe4ea] bg-white text-[#252933] shadow-[0_18px_45px_rgba(7,12,24,0.18)]"
-                  : "border-[#40444f] bg-[#191b21] text-[#e7e9ee]"
-              )}
-            >
+              className={textComposerExpanded ? "resize-none" : "resize-y"}
+             kind="text" heading={selectedText.title || L("文字生成", "Text generation")} onDismiss={() => setSelectedTextId(null)} expanded={textComposerExpanded} onToggleExpand={() => { if (textComposerDockRef.current) textComposerDockRef.current.style.height = ""; setTextComposerManuallySized(false); setTextComposerExpanded(value => !value); }} expandLabel={L("展开文字编辑窗口", "Expand text editor")} collapseLabel={L("收起文字编辑窗口", "Collapse text editor")} closeLabel={L("关闭创作栏", "Close composer")}>
               <div
-                ref={textComposerBodyRef}
+                ref={textComposerBodyRef} data-composer-body="true"
                 className="flex min-h-0 flex-1 items-stretch gap-2 overflow-hidden px-3.5 pb-2 pt-3"
               >
                 <button
@@ -11566,39 +11680,8 @@ export function CanvasClient() {
                       : "text-[#e7e9ee] placeholder:text-[#818895]"
                   )}
                 />
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (textComposerDockRef.current) {
-                      textComposerDockRef.current.style.height = "";
-                    }
-                    setTextComposerManuallySized(false);
-                    setTextComposerExpanded((expanded) => !expanded);
-                  }}
-                  aria-label={textComposerExpanded ? "收起文字编辑窗口" : "展开文字编辑窗口"}
-                  title={textComposerExpanded ? "收起编辑窗口" : "展开编辑窗口"}
-                  className={cn(
-                    "mt-0.5 flex h-7 w-7 flex-none items-center justify-center transition-colors",
-                    lightCanvas
-                      ? "text-[#8a93a0] hover:bg-[#f1f3f5] hover:text-[#303641]"
-                      : "text-[#9aa1ae] hover:bg-[#1f2229] hover:text-white"
-                  )}
-                >
-                  {textComposerExpanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedTextId(null)}
-                  aria-label={t("canvas.close")}
-                  className={cn(
-                    "flex h-7 w-7 flex-none items-center justify-center rounded-full transition-colors",
-                    lightCanvas
-                      ? "text-[#8a93a0] hover:bg-[#f1f3f5] hover:text-[#303641]"
-                      : "text-[#9aa1ae] hover:bg-[#1f2229] hover:text-white"
-                  )}
-                >
-                  <X className="h-4 w-4" />
-                </button>
+
+
               </div>
               {/* @提及选图:输入 @ 触发,点击=插入 @图片名 并绑引用(等同连线) */}
               {mentionState && selectedText && (() => {
@@ -11652,12 +11735,7 @@ export function CanvasClient() {
                                 : "border-[#343842] bg-[#20232a] text-[#cdd2da] hover:border-[#6bd7ec] hover:text-[#8fe7f5]"
                             )}
                           >
-                            <span
-                              className="h-5 w-5 flex-none bg-cover bg-center"
-                              style={{
-                                backgroundImage: `url(${JSON.stringify(cdnUrl(member.image))})`,
-                              }}
-                            />
+                            <CachedImage src={cdnUrl(member.image)} alt="" className="h-5 w-5 flex-none object-cover" />
                             <span className="truncate">@{member.title || t("canvas.imageNode")}</span>
                           </button>
                         ))}
@@ -11714,12 +11792,7 @@ export function CanvasClient() {
                                 : "border-[#343842] bg-[#20232a] text-[#cdd2da] hover:border-[#596170]"
                           )}
                         >
-                          <span
-                            className="h-5 w-5 flex-none bg-cover bg-center"
-                            style={{
-                              backgroundImage: `url(${JSON.stringify(cdnUrl(reference.image))})`,
-                            }}
-                          />
+                          <CachedImage src={cdnUrl(reference.image)} alt="" className="h-5 w-5 flex-none object-cover" />
                           <span className="truncate">@{reference.title}</span>
                         </button>
                       );
@@ -11767,15 +11840,9 @@ export function CanvasClient() {
               {textError && (
                 <p className="px-12 pb-2 text-xs font-medium text-red-400">{textError}</p>
               )}
-              <div
-                data-testid="text-node-dock-footer"
-                className={cn(
-                  "flex min-h-12 flex-wrap items-center gap-2 border-t px-3.5 py-2.5",
-                  lightCanvas ? "border-[#edf0f3]" : "border-[#2a2d36]"
-                )}
-              >
-                <TextModelSelect feature="canvas.text-generate" compact dark={!lightCanvas} direction="up" />
-                <span className="flex-1" />
+              <CanvasComposerFooter testId="text-node-dock-footer" controls={<>
+                <TextModelSelect feature="canvas.text-generate" compact dark={false} direction="up" />
+
                 <button
                   type="button"
                   disabled={assistBusy}
@@ -11795,7 +11862,7 @@ export function CanvasClient() {
                   )}
                   {t("canvas.assistWrite")}
                 </button>
-                <button
+                <FeatureVisible feature="generate"><button
                   type="button"
                   onClick={() => setGenImageMenu({ textNodeIds: [selectedText.id] })}
                   title={t("canvas.genImagesHint")}
@@ -11808,20 +11875,20 @@ export function CanvasClient() {
                 >
                   <ImageIcon className="h-3.5 w-3.5" />
                   {t("canvas.genImages")}
-                </button>
-                <span
+                </button></FeatureVisible>
+                 </>} actions={<> <span
                   className={cn(
                     "text-[11px] font-semibold",
                     lightCanvas ? "text-[#547886]" : "text-[#6bd7ec]"
                   )}
                 >
-                  ◆ {selectedTextRefs.length}/5
+                  {selectedTextRefs.length}/5
                 </span>
                 <button
                   type="button"
                   onClick={() => void generateTextNode()}
                   disabled={!textPrompt.trim() || selectedText.status === "generating"}
-                  title={t("canvas.textGenerate")}
+                  title={t("canvas.textGenerate")} aria-label={t("canvas.textGenerate")}
                   className={cn(
                     "flex h-10 w-10 items-center justify-center rounded-[11px] transition-opacity hover:opacity-90 disabled:opacity-45",
                     lightCanvas ? "bg-[#20242c] text-white" : "bg-white text-[#111]"
@@ -11830,35 +11897,37 @@ export function CanvasClient() {
                   {selectedText.status === "generating" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
-                    <span className="text-base font-semibold">↑</span>
+                    <ArrowUp aria-hidden="true" className="h-4 w-4" />
                   )}
                 </button>
-              </div>
-            </div>
+               </>}/>
+            </CanvasComposerShell>
           )}
-          {!browsing && !readOnly && user && <CanvasAgentOrb key={user.email} email={user.email}
-            busy={assistantBusy} outcome={assistantOutcome} steps={assistantSteps} open={assistantVisible}
+          {!browsing && !readOnly && canFeature("agent") && user && <CanvasAgentOrb key={`${user.email}:${activeKey || "workspace"}`} email={user.email}
+            busy={assistantBusy} outcome={assistantOutcome} steps={assistantSteps} responding={assistantResponding} open={assistantVisible} companion={orbCompanion} onCue={orbCue}
             english={locale === "en"} onActivate={toggleAssistant} light={lightCanvas} />}
         </div>
-        {propertiesOpen && !browsing && (selectedText || selected) && <NodePropertiesPanel
-          key={(selectedText || selected)!.id} title={(selectedText || selected)!.title} kind={selectedText ? "text" : "image"}
-          settings={nodeSettings[(selectedText || selected)!.id] || DEFAULT_CANVAS_SETTINGS} light={lightCanvas} english={locale==='en'} busy={historySaving || localEditBusy} readOnly={readOnly || !nodeSettingsReady}
+        {propertiesOpen && !browsing && (selectedText || selected || selectedVideo) && <NodePropertiesPanel
+          key={(selectedText || selected || selectedVideo)!.id} title={(selectedText || selected || selectedVideo)!.title} kind={selectedText ? "text" : "image"}
+          settings={nodeSettings[(selectedText || selected || selectedVideo)!.id] || DEFAULT_CANVAS_SETTINGS} light={lightCanvas} english={locale==='en'} busy={historySaving || localEditBusy} readOnly={readOnly || !nodeSettingsReady}
           content={selectedText?.content || selectedText?.prompt}
-          displaySize={selectedText ? {width:selectedText.width,height:selectedText.height} : artworkNodeSize(selected!)}
-          imageEditable={!selected?.videoUrl}
+          displaySize={selectedText ? {width:selectedText.width,height:selectedText.height} : selectedVideo?{width:selectedVideo.width,height:selectedVideo.height}:artworkNodeSize(selected!)}
+          imageEditable={!selectedVideo&&!selected?.videoUrl}
           imageSize={selected?.width && selected?.height ? {width:selected.width,height:selected.height} : undefined}
-          onSave={settings=>commitNodeSettings((selectedText || selected)!.id,settings)} onClose={()=>setPropertiesOpen(false)}
+          onSave={settings=>commitNodeSettings((selectedText || selected || selectedVideo)!.id,settings)} onClose={()=>setPropertiesOpen(false)}
           onCrop={()=>selected && setCropArtwork(selected)} onReplace={()=>selected && requestReplace(selected)} />}
         {cropArtwork && <ImageCropDialog image={cdnUrl(cropArtwork.image)} title={cropArtwork.title} light={lightCanvas} english={locale==='en'} busy={localEditBusy}
           onApply={crop=>saveLocalImageEdit(cropArtwork,crop)} onClose={()=>{if(!localEditBusyRef.current)setCropArtwork(null);}} />}
         <input ref={replaceInputRef} data-testid="canvas-replace-image-input" type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
           onChange={event=>{const file=event.target.files?.[0],target=replaceTargetRef.current;if(file && target)void saveLocalImageEdit(target,undefined,file);}} />
         {/* 助手作为画布的并列侧栏：桌面让出空间，窄屏浮层；OCR仍互斥。 */}
-        {!browsing && !readOnly && (() => {
+        {!browsing && !readOnly && canFeature("agent") && (() => {
           const anchor = active?.members.find(artwork => artwork.id === assistantArtworkId);
           return <CanvasAssistantPanel open={assistantVisible} focusInput={assistantFocusInput} contextReady={true} modelControl={<TextModelSelect feature="canvas.assistant" compact composer dark={!lightCanvas} />} key={`assistant:${activeKey || "empty"}`} historyScopeKey={activeKey||"workspace"} light={lightCanvas} anchorTitle={anchor?.title || (locale==="en"?"Text conversation":"文本对话")}
-            contextImages={anchor ? assistantContext(active?.members ?? [], anchor.id).map(artwork => ({ id: artwork.id, title: artwork.title, image: cdnUrl(artwork.image) })) : []}
-            turns={assistantTurns} input={assistantInput} busy={assistantBusy} error={assistantError} steps={assistantSteps} onStop={() => void stopAssistantTask()}
+            contextImages={currentAssistantReferences().map(artwork => ({ id: artwork.id, title: artwork.title, image: cdnUrl(artwork.image) }))}
+            onUploadImages={files=>void uploadAssistantImages(files)} uploadingImages={assistantUploading} uploadError={assistantUploadError}
+            onRemoveReference={id=>{if(assistantBusy||assistantUploadToken.current)return;setAssistantAttachments(current=>current.filter(art=>art.id!==id));setAssistantExcludedReferences(current=>[...current,id]);setAssistantUploadError(null);assistantRetry.current=null;}}
+            selectedSkill={assistantSkill} onSkillSelect={skill => { setAssistantSkill(skill); assistantRetry.current = null; }} skillAccountKey={user?.email || ""} skillSessionId={assistantSessionId.current} turns={assistantTurns} input={assistantInput} busy={assistantBusy} error={assistantError} steps={assistantSteps} english={locale === "en"} responding={assistantResponding} activity={assistantActivity} attention={orbCompanion.model.attention} onStop={() => void stopAssistantTask()}
             labels={{title: t("canvas.assistant.title"),
               scrollToBottom: t("canvas.assistant.scrollToBottom"),
               newChat: t("canvas.assistant.newChat"),
@@ -11886,16 +11955,16 @@ export function CanvasClient() {
               retry: t("canvas.assistant.retry")}}
             tasks={["main", "detail", "scene", "retouch", "background", "copyLayout", "review", "prompt"].map(id => ({ id, label: t(`canvas.assistant.${id}`), prompt: t(`canvas.assistant.${id}Prompt`) }))}
             costLabel={billing.catalog?.features["canvas.assistant"]?.prices.medium?.["1K"] === 0 ? "对话免费 · 生图另行计费" : billing.catalog?.features["canvas.assistant"]?.prices.medium?.["1K"] != null ? `${billing.catalog.features["canvas.assistant"].prices.medium["1K"]} 积分 / 轮 · 生图另行计费` : "对话报价加载中 · 生图另行计费"}
-            onInputChange={setAssistantInput} onSend={() => void sendAssistantMessage()}
-            onClearReference={()=>{setAssistantArtworkId(null);setSelectedId(null);setSelectedTextId(null);assistantRetry.current=null;}}
-            onNewChat={() => { assistantSessionId.current = browserRandomUUID(); setAssistantSteps([]); setAssistantOutcome("idle"); setAssistantTurns([]); setAssistantInput(""); setAssistantError(null); assistantRetry.current = null; }}
+            onInputChange={value => { setAssistantInput(value); orbCue({ type: "draft", text: value }); }} onSend={() => void sendAssistantMessage()}
+            onClearReference={()=>{if(assistantUploadToken.current)return;setAssistantAttachments([]);setAssistantExcludedReferences([]);setAssistantArtworkId(null);setSelectedId(null);setSelectedTextId(null);assistantRetry.current=null;}}
+            onNewChat={() => { if(assistantUploadToken.current)return;setAssistantAttachments([]);setAssistantExcludedReferences([]);setAssistantUploadError(null);orbCue({ type: "reset" }); assistantSessionId.current = browserRandomUUID(); setAssistantSteps([]); setAssistantOutcome("idle"); setAssistantTurns([]); setAssistantInput(""); setAssistantError(null); assistantRetry.current = null; }}
             historyLoader={async () => { const response=await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey||"workspace")}`);const data=await expectJsonOk(response,"历史记录读取失败");return (data.sessions||[]).map((session:{id:string;title:string;updatedAt:string;anchorId:string})=>({...session,turns:[]})); }}
             onRenameHistory={async(id,title)=>{await expectJsonOk(await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey || "workspace")}&id=${encodeURIComponent(id)}`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({title})}),"会话改名失败");}}
-            onDeleteHistory={async(id)=>{await expectJsonOk(await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey || "workspace")}&id=${encodeURIComponent(id)}`,{method:"DELETE"}),"删除会话失败");if(assistantSessionId.current===id){assistantSessionId.current=browserRandomUUID();setAssistantTurns([]);setAssistantSteps([]); setAssistantOutcome("idle");}}}
-            onRestoreChat={(turns,id) => { if(id){void restoreAssistantConversation(anchor?.id||"",id);return;}assistantSessionId.current=browserRandomUUID();setAssistantSteps([]); setAssistantOutcome("idle");setAssistantTurns(turns);setAssistantInput("");setAssistantError(null);assistantRetry.current=null; }}
+            onDeleteHistory={async(id)=>{await expectJsonOk(await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey || "workspace")}&id=${encodeURIComponent(id)}`,{method:"DELETE"}),"删除会话失败");if(assistantSessionId.current===id){orbCue({ type: "reset" }); assistantSessionId.current=browserRandomUUID();setAssistantTurns([]);setAssistantSteps([]); setAssistantOutcome("idle");}}}
+            onRestoreChat={(turns,id) => { if(id){void restoreAssistantConversation(anchor?.id||"",id);return;}orbCue({ type: "reset" }); assistantSessionId.current=browserRandomUUID();setAssistantSteps([]); setAssistantOutcome("idle");setAssistantTurns(turns);setAssistantInput("");setAssistantError(null);assistantRetry.current=null; }}
             onClose={closeAssistant}
             onPreview={image => setLightbox({ src: image.image, alt: image.title })}
-            onCopy={copyText} renderContent={renderAssistantContent}
+            onCopy={copyAssistantText} feedbackLabels={locale === "en" ? { positive: "Helpful", negative: "Needs improvement" } : { positive: "有帮助", negative: "需要改进" }} onFeedback={positive => orbCue({ type: "feedback", positive })} renderContent={renderAssistantContent}
           />;
         })()}
 
@@ -11938,12 +12007,7 @@ export function CanvasClient() {
                     onClick={() => void assistWriteForNodes(productPicker.textNodeIds, member)}
                     className="group flex flex-col items-stretch gap-1.5 rounded-lg border border-border bg-background p-1.5 text-left transition-colors hover:border-primary/60"
                   >
-                    <span
-                      className="block h-20 w-full rounded bg-cover bg-center"
-                      style={{
-                        backgroundImage: `url(${JSON.stringify(cdnUrl(member.image))})`,
-                      }}
-                    />
+                    <CachedImage src={cdnUrl(member.image)} alt="" className="block h-20 w-full rounded object-cover" />
                     <span className="truncate text-[11px] font-medium text-foreground">
                       {member.title || t("canvas.imageNode")}
                     </span>
@@ -11959,7 +12023,7 @@ export function CanvasClient() {
         </div>
       )}
       {/* 生成图片:纯产品 / 复刻竞品构图 两种模式 */}
-      {genImageMenu && (
+      {canFeature("generate") && genImageMenu && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
           onClick={() => setGenImageMenu(null)}
@@ -12068,7 +12132,7 @@ export function CanvasClient() {
                       className="group relative overflow-hidden rounded-xl border border-border bg-secondary"
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
+                      <CachedImage
                         src={cdnUrl(w.image)}
                         alt={w.title}
                         loading="lazy"
@@ -12102,36 +12166,47 @@ export function CanvasClient() {
         </div>
       )}
 
+      {videoMedia&&videoMedia.projectKey===activeKey&&<MediaActionsDialog key={`${user?.email}:${videoMedia.projectKey}:${videoMedia.id}`} initial={videoMedia.initial} sourceId={videoMedia.id} projectKey={videoMedia.projectKey} choices={videoInputChoices.filter(choice=>choice.available&&choice.kind!=="text").map(choice=>({id:choice.nodeId,title:choice.title,kind:choice.kind as MediaInputChoice["kind"],url:choice.value}))} light={lightCanvas} readOnly={readOnly||isNodeLocked(videoMedia.id)} jobs={mediaJobStore.jobs} historyError={mediaJobStore.error} canLoadMore={!!mediaJobStore.nextCursor} onLoadMore={mediaJobStore.loadMore} onQuote={mediaJobStore.estimate} onSubmit={mediaJobStore.submit} onCancel={mediaJobStore.cancel} onClose={()=>setVideoMedia(null)}/>}
+      {videoHistoryId&&videoNodesStore.nodes.find(node=>node.id===videoHistoryId&&node.projectKey===activeKey)&&<VideoHistoryPicker key={`${user?.email}:${targetEmail}:${activeKey}:${videoHistoryId}`} email={targetEmail||user?.email} projectKey={activeKey} node={videoNodesStore.getNode(videoHistoryId)} projects={projects.map(project=>({key:project.key,name:project.name}))} assets={videoAssetStore.assets} canLoadMoreAssets={!!videoAssetStore.nextCursor} onLoadMoreAssets={videoAssetStore.loadMore} request={privateFetchRaw} light={lightCanvas} readOnly={readOnly||isNodeLocked(videoHistoryId)} onClose={()=>setVideoHistoryId(null)} onSelectResult={(id,revision)=>selectVideoResult(videoHistoryId,id,revision)} onReuseSettings={async snapshot=>{const node=videoNodesStore.getNode(videoHistoryId),account=canvasAccountRef.current,epoch=canvasContextEpochRef.current;if(!node||readOnly||isNodeLocked(node.id))throw new Error("无法修改视频设置");const draft=videoHistoryDraft(snapshot);await mergeWorks(draft.choices.filter(choice=>choice.kind!=="text").map(choice=>choice.nodeId));if(account!==canvasAccountRef.current||epoch!==canvasContextEpochRef.current)throw new Error("账号或项目已切换");await saveVideoDraft(node.id,{title:node.title,config:draft.config,inputs:draft.inputs,expectedRevision:node.revision});if(account!==canvasAccountRef.current||epoch!==canvasContextEpochRef.current)return;setVideoHistoryId(null);openVideoEditor(node.id);}} onSent={async result=>{await mergeWorks([result.artworkId,...(result.artworkIds||[]),...(result.inputArtworkIds||[])]);await videoNodesStore.refresh();await videoAssetStore.refresh();}} onRetried={async()=>{await videoNodesStore.refresh();await videoTaskStore.refresh();await refreshCredits();}} onProcess={(id,action)=>{const account=canvasAccountRef.current;void mergeWorks([id]).then(()=>{if(account===canvasAccountRef.current)extractVideoToCanvas(id,action);}).catch(error=>flashTip(error instanceof Error?error.message:"媒体加载失败"));}}/>}
       {/* 从生成历史选择:作品选择器 */}
       {historyPicker && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-          onClick={() => setHistoryPicker(null)}
+          data-testid="canvas-history-picker"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
+          onClick={() => { if (!historyAddingRef.current) setHistoryPicker(null); }}
         >
           <div
-            className="flex max-h-[80vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="canvas-history-picker-title"
+            aria-busy={Boolean(historyAddingId)}
+            className="canvas-ui-light flex max-h-[80vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex flex-none items-center justify-between border-b border-border px-4 py-3">
-              <span className="text-sm font-semibold">
+              <span id="canvas-history-picker-title" className="text-sm font-semibold">
                 {t("canvas.fromHistory")}
               </span>
               <button
                 type="button"
+                aria-label={t("canvas.close")}
+                disabled={Boolean(historyAddingId)}
                 onClick={() => setHistoryPicker(null)}
                 className="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {historyPickerError && <p role="alert" className="mx-4 mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{historyPickerError}</p>}
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
               {(() => {
-                const items = (works ?? [])
+                const available = (works ?? [])
                   .filter(
                     (w) =>
-                      w.status === "completed" && /^https?:\/\//.test(w.image)
-                  )
-                  .slice(0, 60);
+                      w.status === "completed" && hasRenderableImage(w.image) &&
+                      !["workflow-decoration", "workflow-placeholder"].includes(w.source || "")
+                  );
+                const items = available.slice(0, historyVisibleCount);
                 if (items.length === 0)
                   return (
                     <p className="py-10 text-center text-sm text-muted-foreground">
@@ -12140,25 +12215,30 @@ export function CanvasClient() {
                   );
                 // 瀑布流:每张图按原始比例排列,不裁切、不变形,高低错落
                 return (
-                  <div className="columns-3 gap-3 [column-fill:_balance] sm:columns-5">
+                  <><div className="columns-3 gap-3 [column-fill:_balance] sm:columns-5">
                     {items.map((w) => (
                       <button
                         key={w.id}
                         type="button"
+                        data-history-artwork-id={w.id}
+                        disabled={Boolean(historyAddingId)}
                         onClick={() => void addFromHistory(w)}
                         title={w.title}
-                        className="group mb-3 block w-full break-inside-avoid overflow-hidden rounded-xl border border-border bg-secondary transition-all hover:-translate-y-0.5 hover:border-primary/50"
+                        className="group relative mb-3 block w-full break-inside-avoid overflow-hidden rounded-xl border border-slate-200 bg-slate-50 transition-all hover:-translate-y-0.5 hover:border-primary/50 disabled:cursor-wait disabled:opacity-60"
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
+                        <CachedImage
                           src={cdnUrl(w.image)}
                           alt={w.title}
                           loading="lazy"
                           className="block w-full"
                         />
+                        {historyAddingId === w.id && <span className="absolute inset-0 flex items-center justify-center bg-white/60"><Loader2 aria-label={locale === "en" ? "Adding artwork" : "正在添加"} className="h-5 w-5 animate-spin text-primary" /></span>}
                       </button>
                     ))}
                   </div>
+                    {available.length > historyVisibleCount && <button type="button" disabled={Boolean(historyAddingId)} onClick={() => setHistoryVisibleCount(count => count + 60)} className="mx-auto mt-3 block rounded-lg border border-slate-200 px-4 py-2 text-sm hover:bg-slate-50 disabled:opacity-50">{locale === "en" ? "Load more" : "加载更多"}</button>}
+                  </>
                 );
               })()}
             </div>
@@ -12179,46 +12259,7 @@ export function CanvasClient() {
         </div>
       )}
       {/* 快捷键 / 帮助弹框 */}
-      {helpOpen && (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-          onClick={() => setHelpOpen(false)}
-        >
-          <div
-            className="w-full max-w-md overflow-hidden rounded-2xl border border-border bg-card p-5 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-base font-bold text-foreground">
-                {t("canvas.shortcuts")}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setHelpOpen(false)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <ul className="space-y-2 text-sm text-muted-foreground">
-              {[
-                fmt(t("canvas.help1"), { mod: modifierKey }),
-                t("canvas.help2"),
-                t("canvas.help3"),
-                t("canvas.help4"),
-                t("canvas.help5"),
-                fmt(t("canvas.help6"), { mod: modifierKey }),
-                t("canvas.help7"),
-              ].map((line, i) => (
-                <li key={i} className="flex gap-2">
-                  <span className="text-primary">·</span>
-                  <span>{line}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
+      {helpOpen && <CanvasHelpDialog isMac={isMac} english={locale === "en"} onClose={() => setHelpOpen(false)} />}
       {/* 居中确认弹框(删除等),贴合站点暗色配色 */}
       {confirmModal && (
         <div

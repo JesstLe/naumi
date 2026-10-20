@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
 import { dbEnabled, addArtworks, setArtworkPosition, listArtworksByIds } from "@/lib/db";
 import { provenanceEntry } from "@/lib/artwork-provenance";
-import { uploadImage } from "@/lib/storage";
+import { uploadImage, privateMedia, storageKeyFromManagedUrl } from "@/lib/storage";
+import {canReadMedia} from '@/lib/media-assets';
 import { authenticatedEmail } from "@/lib/request-auth";
 import { adaptiveCanvasImageSize } from "@/lib/mock-data";
-import sharp from "sharp";
+import {ORIGINAL_IMAGE_MAX_BYTES} from "@/lib/image-upload-policy";
+import {originalImageMetadata,browserPreviewsFromForm,saveCanvasOriginal} from "@/lib/canvas-original-upload";
+import {readImagegenBody} from "@/lib/imagegen/body";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,7 +41,8 @@ export async function POST(request: Request) {
   if (ctype.includes("multipart/form-data")) {
     let fd: FormData;
     try {
-      fd = await request.formData();
+      const bytes=await readImagegenBody(request,ORIGINAL_IMAGE_MAX_BYTES+9*1024*1024);
+      fd = await new Response(new Uint8Array(bytes),{headers:{"content-type":ctype}}).formData();
     } catch {
       return NextResponse.json({ error: "请求格式不正确" }, { status: 400 });
     }
@@ -54,29 +58,26 @@ export async function POST(request: Request) {
     if (!(file instanceof File)) {
       return NextResponse.json({ error: "缺少参数" }, { status: 400 });
     }
-    if (file.size > 12 * 1024 * 1024) {
-      return NextResponse.json({ error: "图片过大(≤12MB)" }, { status: 400 });
+    if (file.size > ORIGINAL_IMAGE_MAX_BYTES) {
+      return NextResponse.json({ error: "原图过大（每张不超过64MiB）" }, { status: 413 });
     }
+    if(file.size>12*1024*1024&&(!fd.get("thumbnail")||!fd.get("preview")))return NextResponse.json({error:"大图请通过画布上传，浏览器会自动准备预览"},{status:422});
     const id = newId();
     const buf = new Uint8Array(await file.arrayBuffer());
     let width: number | null = null;
     let height: number | null = null;
+    let ext="png";
     try {
-      const meta = await sharp(Buffer.from(buf)).rotate().metadata();
+      const meta = await originalImageMetadata(Buffer.from(buf));
       width = meta.width ?? null;
       height = meta.height ?? null;
+      ext=meta.extension;
     } catch {
       return NextResponse.json({ error: "图片格式无效" }, { status: 400 });
     }
-    const type = file.type || "image/png";
-    const ext = type.includes("png")
-      ? "png"
-      : type.includes("webp")
-        ? "webp"
-        : "jpg";
     let url: string;
     try {
-      url = await uploadImage(buf, type, `canvas-uploads/${id}.${ext}`);
+      const saved=await saveCanvasOriginal(Buffer.from(buf),`canvas-uploads/${id}.${ext}`,email,await browserPreviewsFromForm(fd));url=saved.url;
     } catch {
       return NextResponse.json({ error: "上传失败" }, { status: 500 });
     }
@@ -163,6 +164,10 @@ export async function POST(request: Request) {
   }
   const id = newId();
   const sourceId = String(src.id || "").trim().slice(0, 240);
+  if(privateMedia){
+    for(const url of [image,videoUrl].filter(Boolean) as string[]){const key=storageKeyFromManagedUrl(url);
+      if(key&&!await canReadMedia(key,email))return NextResponse.json({error:'素材不存在'},{status:404});}
+  }
   if (sourceId) {
     const original = (await listArtworksByIds(email, [sourceId]))[0];
     if (!original || original.image !== image || (original.videoUrl || null) !== videoUrl)

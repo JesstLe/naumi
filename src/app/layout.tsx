@@ -1,3 +1,5 @@
+
+import { FeatureAccessProvider } from "@/lib/feature-access/client";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
@@ -40,7 +42,7 @@ import { SiteVersion } from "@/components/site-version";
 const THEME_INIT = `(function(){try{if(localStorage.getItem('theme')==='dark')document.documentElement.classList.add('dark');}catch(e){}})();`;
 
 export const metadata: Metadata = {
-  title: `${BRAND} — 面向电商卖家的商业视觉生产力工具`,
+  title: `${BRAND}- AI创作平台`,
   description:
     `${BRAND} 是一款面向电商营销的 B2B 生产力工具，帮品牌与卖家高效产出电商主图、Banner、场景图与详情页视觉。`,
   keywords: [
@@ -64,12 +66,12 @@ export default async function RootLayout({
   // Fail closed for configured deployments before serving authenticated pages.
   if (process.env.DATABASE_URL) { settingsSecret(); workerSecret(); }
   // Configured instances retain the setup lock regardless of hosting environment.
-  const pathname = headers().get("x-pathname") || "";
+  const pathname = (await headers()).get("x-pathname") || "";
   if (pathname !== "/setup" && !(await isConfigured())) {
     redirect("/setup");
   }
 
-  const locale = getServerLocale();
+  const locale = await getServerLocale();
 
   // 后台 DB(开关 + 已配收款)→ env 兜底,SSR 注入前端门控,两站一套代码。
   const rechargeEnabled =
@@ -95,7 +97,7 @@ export default async function RootLayout({
             logoHasText={brand.logoHasText}
           >
           <AuthProvider>
-            <BillingProvider><TextModelProvider><ImageQualityProvider>
+            <FeatureAccessProvider><BillingProvider><TextModelProvider><ImageQualityProvider>
             <AuthModalProvider>
               <RechargeModalProvider>
                 <ToastProvider>
@@ -109,7 +111,7 @@ export default async function RootLayout({
                 </ToastProvider>
               </RechargeModalProvider>
             </AuthModalProvider>
-            </ImageQualityProvider></TextModelProvider></BillingProvider>
+            </ImageQualityProvider></TextModelProvider></BillingProvider></FeatureAccessProvider>
           </AuthProvider>
           </BrandProvider>
           </PaymentProvider>

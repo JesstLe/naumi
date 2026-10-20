@@ -1,4 +1,6 @@
+import { applicationAPIMartImages } from "./apimart-image-policy";
 import "server-only";
+import { guardChannelSubmission } from "./channel-availability";
 import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -10,10 +12,11 @@ import { ModelConfigError } from "./types";
 import { capacityFetch } from "./capacity";
 import { dbEnabled, getPool } from "../db";
 import { supplierCostFetch } from "../supplier-cost/collect";
+import {noteImageSupplierDispatch} from "../image-gateway";
 import type { ModelExecutionScope } from "./context";
 
 /** Pins validated DNS answers for the actual connection; redirects never carry supplier credentials. */
-export function modelEndpointFetch(baseUrl: string, options: ValidationOptions = {}, provider?: { providerId: string; maxConcurrent?: number; timeoutMs: number; apiKey?: string; wireModel?: string; protocol?: string; credentialRef?: string; costScope?: ModelExecutionScope; costDisabled?: boolean; actor?:{userEmail:string;feature:string} }): typeof fetch {
+export function modelEndpointFetch(baseUrl: string, options: ValidationOptions = {}, provider?: { providerId: string; maxConcurrent?: number; timeoutMs: number; apiKey?: string; wireModel?: string; protocol?: string; credentialRef?: string; costScope?: ModelExecutionScope; costDisabled?: boolean; actor?:{userEmail:string;feature:string} }, responsePolicy?:{redirectResponse?:boolean}): typeof fetch {
   const base = new URL(validateModelEndpoint(baseUrl, options));
   const trusted = options.trustedOrigins?.includes(base.origin);
   // Only server-approved origins can use a proxy. Other destinations retain DNS pinning and private-address rejection.
@@ -29,6 +32,11 @@ export function modelEndpointFetch(baseUrl: string, options: ValidationOptions =
     const url = new URL(request.url);
     if (url.origin !== base.origin || url.username || url.password || url.hash) throw new ModelConfigError("INVALID_ENDPOINT", "模型请求超出已配置接口范围");
     if (request.signal.aborted) throw request.signal.reason;
+    // Recheck after cost-ledger preparation too: its DB waits must not create
+    // a window in which an administrator's completed disable is ignored.
+    if (request.method === "POST" && provider?.costScope?.channelGuard) await guardChannelSubmission(getPool(), provider.costScope, !applicationAPIMartImages(provider.costScope.connection.protocol,provider.costScope.parameterMap) || /\/images\/generations$/.test(url.pathname));
+    request.signal.throwIfAborted();
+    if(request.method==="POST")noteImageSupplierDispatch();
     return new Promise<Response>((resolve, reject) => {
       const headers = Object.fromEntries(request.headers.entries());
       const transport = url.protocol === "https:" ? httpsRequest : httpRequest;
@@ -41,7 +49,7 @@ export function modelEndpointFetch(baseUrl: string, options: ValidationOptions =
         }).catch(error => callback(error, "", 0));
       } }, response => {
         const status = response.statusCode || 502;
-        if (status >= 300 && status < 400) { response.resume(); reject(new ModelConfigError("INVALID_ENDPOINT", "模型接口重定向已拒绝", 503)); return; }
+        if (status >= 300 && status < 400 && !responsePolicy?.redirectResponse) { response.resume(); reject(new ModelConfigError("INVALID_ENDPOINT", "模型接口重定向已拒绝", 503)); return; }
         const responseHeaders = new Headers();
         for (const [key, value] of Object.entries(response.headers)) if (value !== undefined) responseHeaders.set(key, Array.isArray(value) ? value.join(", ") : value);
         response.on("error", reject);
@@ -64,5 +72,12 @@ export function modelEndpointFetch(baseUrl: string, options: ValidationOptions =
   };
   // Acquire the local capacity gate FIRST: a locally rejected request is not a supplier attempt.
   const observed = provider && !provider.costDisabled ? supplierCostFetch(transport, { ...provider, baseUrl }) : transport;
-  return !provider?.costScope?.capacityReserved && provider?.maxConcurrent && dbEnabled && process.env.NAUMI_ROUTER_MANAGEMENT_URL ? capacityFetch(observed, getPool(), { ...provider, baseUrl, maxConcurrent: provider.maxConcurrent }) : observed;
+  const guarded: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    request.signal.throwIfAborted();
+    if (request.method === "POST" && provider?.costScope?.channelGuard) await guardChannelSubmission(getPool(), provider.costScope, false);
+    request.signal.throwIfAborted();
+    return observed(request);
+  };
+  return !provider?.costScope?.capacityReserved && provider?.maxConcurrent && dbEnabled && process.env.NAUMI_ROUTER_MANAGEMENT_URL ? capacityFetch(guarded, getPool(), { ...provider, baseUrl, maxConcurrent: provider.maxConcurrent }) : guarded;
 }

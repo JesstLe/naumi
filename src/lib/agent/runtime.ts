@@ -1,3 +1,8 @@
+
+import { agentRestrictionMessage } from "./public-status";
+import {createModelActivityTracker,type PublicModelPhase} from "./model-activity";
+import { publicToolDetails } from "./tool-presentation";
+import { FeatureAccessError, assertAgentToolAccess } from "@/lib/feature-access/server";
 import type { Agent } from "@earendil-works/pi-agent-core";
 import { currentModelExecution, currentExecutionBundle } from "@/lib/model-config/context";
 import { signAcceptedModelContext } from "@/lib/model-config/accepted-context";
@@ -21,6 +26,16 @@ import {agentBillingPrecheck} from "@/lib/billing/agent";
 import type {BillingQuote} from "@/lib/billing/types";
 import {fingerprint} from "@/lib/billing/fingerprint";
 import type { CanvasAgentContext } from "./canvas-context";
+import { buildAgentSystemPrompt, latestUserText, pelicanPromptSection } from "./response-policy";
+import { imageSkillPrompt, type ImageSkill } from "@/lib/image-skills/catalog";
+import { readPelicanArtifact } from "./pelican-artifact";
+import { AgentHarness, HarnessError, PublicOutputBuffer, explicitQuoteConsent, untrustedAgentData, validateHarnessHistory } from "./harness";
+import { assertMediaUrl, publicImageBytes, readBoundedBytes } from "./harness-network";
+import { describeNaumiTools } from "./naumi-tools";
+import { releaseProcessRegistry } from "@/lib/release-runtime/identity";
+import { startAgentActivity, endAgentActivity, type AgentActivity } from "@/lib/release-runtime/agent-activity";
+import { withAcceptedExecution } from "@/lib/release-runtime/accepted-context";
+import { accountKey, releaseIdentity } from "@/lib/release-runtime/identity";
 
 // ---------------------------------------------------------------------------
 // Naumi Agent 运行时:常驻 Agent 会话管理器。
@@ -71,6 +86,11 @@ export function markVisionUnsupported(
 
 // 各工具的预估单价(积分),与站内 API 实际扣费保持一致(粗粒度预检用)。
 export type Session = {
+  releaseActivity?: AgentActivity;
+  harness: AgentHarness;
+  userConfirmedQuote?: boolean;
+  lastPendingQuoteKey?: string;
+  pendingQuoteExpires?: Map<string,number>;
   modelExecutionStamp?: string;
   agent: Agent;
   modelId: string;
@@ -78,9 +98,9 @@ export type Session = {
   email: string;
   title: string;
   /** 凭证对(cookie+authorization),会话续期时刷新 */
-  cred: { cookie: string; authorization: string; imageQuality?: string; canvas?: CanvasAgentContext };
+  cred: { cookie: string; authorization: string; imageQuality?: string; canvas?: CanvasAgentContext;imageSkill?:Pick<ImageSkill,"id"|"revision"> };
   contextStamp?: string;
-  onToolResult?: (result: unknown, tool: string) => Promise<void>;
+  onToolResult?: (result: unknown, tool: string, toolCallId: string) => Promise<void>;
   toolResultsPending?: Promise<void>;
   persistPending?: Promise<void>;
   turnId?: string;
@@ -97,6 +117,8 @@ export type Session = {
   canvasExecuting?: boolean;
   pendingQuotes?: Map<string,Pick<BillingQuote,"configVersion"|"requestedCredits">>;
   preparedBilling?: {billingVersion:number;billingCredits:number;billingOperationId:string};
+  preparedImagegen?:import("../imagegen/types").ImagegenPlan;
+  preparedVideoWorkflow?:import("../video/canvas-workflow").PreparedCanvasVideoWorkflow;
   repeatSignature: string;
   repeatCount: number;
   /**
@@ -104,9 +126,11 @@ export type Session = {
    * (deltas 会冲垮 400 条事件上限并打乱轮询游标),由路由注册本回调直写 SSE。
    */
   onDelta?: (text: string) => void;
+  onModelActivity?: (phase:PublicModelPhase)=>void;
 };
 
-const SESSIONS = new Map<string, Session>();
+const SESSIONS = releaseProcessRegistry().sessions as Map<string, Session>;
+const CREATING = releaseProcessRegistry().creating as Map<string, Promise<Session>>;
 const providerModels = new Map<string, ReturnType<typeof createModels>>();
 
 function gcSessions() {
@@ -201,27 +225,51 @@ function conversationMessages(history: {role:string;content:string}[], modelId:s
   } : {role:"user",content:message.content,timestamp:Date.now()});
 }
 
+/** 鹈鹕主题命中时把站内成品代码补挂进系统提示词。在 prompt 入口调用：
+ *  会话创建时新消息尚未到达（history 不含本次消息），只能在此时机按消息内容注入。幂等。 */
+export function primeAgentSystemPrompt(session: Session, message: string) {
+  const section = pelicanPromptSection(message);
+  if (!section) return;
+  const current = session.agent.state.systemPrompt;
+  if (current.includes(readPelicanArtifact())) return;
+  session.agent.state.systemPrompt = `${current}\n${section}`;
+}
+
 export async function getOrCreateSession(
+  ...args: Parameters<typeof createRuntimeSession>
+): Promise<Session> {
+  const sessionKey=key(args[0].trim().toLowerCase(),args[1]);
+  const pending=CREATING.get(sessionKey);if(pending)return pending;
+  const promise=createRuntimeSession(...args);CREATING.set(sessionKey,promise);
+  try{return await promise;}finally{if(CREATING.get(sessionKey)===promise)CREATING.delete(sessionKey);}
+}
+
+async function createRuntimeSession(
   email: string,
   sessionId: string,
   history: { role: string; content: string }[],
   cred: { cookie: string; authorization: string; imageQuality?: string } = { cookie: "", authorization: "" },
   modelId = MODEL_ID,
-  options?: { systemPrompt: string; canvas: CanvasAgentContext; onToolResult: (result: unknown, tool: string) => Promise<void> }
+  options?: { systemPrompt: string; canvas: CanvasAgentContext; onToolResult: (result: unknown, tool: string, toolCallId: string) => Promise<void> },
+  imageSkill?: ImageSkill | null
 ): Promise<Session> {
+  email = email.trim().toLowerCase();
+  validateHarnessHistory(history);
   gcSessions();
   const scope = currentModelExecution("text") || currentModelExecution("vision");
   const managed = scope ? await configuredPiModels(scope,{userEmail:email,feature:options ? 'canvas.assistant' : 'agent.text'}) : null;
-  const contextStamp = options ? JSON.stringify({canvas:options.canvas,billingVersion:currentExecutionBundle()?.billingVersion}) : undefined;
+  const contextStamp = JSON.stringify({ canvas: options?.canvas, billingVersion: currentExecutionBundle()?.billingVersion, imageSkill: imageSkill ? { id: imageSkill.id, revision: imageSkill.revision } : null });
   const existing = SESSIONS.get(key(email, sessionId));
   if (existing && (existing.running || existing.canvasExecuting || existing.modelId === modelId && existing.modelExecutionStamp === managed?.stamp && existing.contextStamp === contextStamp)) {
     existing.lastUsedAt = Date.now();
     // 凭证刷新:token/会话可能已轮换,常驻实例必须用最新凭证
-    existing.cred = { ...cred, canvas: options?.canvas };
+    if (!existing.running && !existing.canvasExecuting) existing.cred = { ...cred, canvas: options?.canvas,imageSkill:imageSkill?{id:imageSkill.id,revision:imageSkill.revision}:undefined };
     if (!existing.running && !existing.canvasExecuting) existing.onToolResult = options?.onToolResult;
     return existing;
   }
 
+  // A skill/context switch must rebuild the prompt from the latest persisted history.
+  await existing?.persistPending;
   if (existing) SESSIONS.delete(key(email, sessionId));
   const models = managed?.models || await ensureModels(modelId);
   const model = models.getModel("naumi-relay", managed?.wireModel || modelId);
@@ -232,17 +280,18 @@ export async function getOrCreateSession(
     : null;
   const savedHistory = Array.isArray(persisted?.messages) ? persisted.messages.filter((turn:any)=>["user","assistant"].includes(turn?.role)&&typeof turn?.content==="string").map((turn:any)=>({role:String(turn.role),content:String(turn.content)})) : history;
   const session: Session = {
+    harness: new AgentHarness(email, sessionId, event => appendSessionEvent(session, "harness", event)),
     id: sessionId,
     modelId,
     modelExecutionStamp: managed?.stamp,
     email,
     title: persisted?.title || history[0]?.content.slice(0, 120) || "Agent 任务",
-    cred: { ...cred, canvas: options?.canvas },
+    cred: { ...cred, canvas: options?.canvas,imageSkill:imageSkill?{id:imageSkill.id,revision:imageSkill.revision}:undefined },
     contextStamp,
     onToolResult: options?.onToolResult,
     createdAt: Date.now(),
     lastUsedAt: Date.now(),
-    events: Array.isArray(persisted?.steps) ? persisted.steps.map((step: any) => ({type:String(step.type),at:Date.now(),data:Object.fromEntries(Object.entries(step).filter(([key])=>key!=="type"))})) : [],
+    events: Array.isArray(persisted?.steps) ? persisted.steps.map((step: any) => ({type:String(step.type),at:typeof step.at === "number" && Number.isFinite(step.at) ? step.at : 0,data:Object.fromEntries(Object.entries(step).filter(([key])=>key!=="type" && key!=="at"))})) : [],
     running: false,
     repeatSignature: "",
     repeatCount: 0,
@@ -251,23 +300,41 @@ export async function getOrCreateSession(
   const { Agent } = await import("@earendil-works/pi-agent-core");
   // Renew only the signature lifetime: every child call retains this session's accepted versions.
   const acceptedBundle = currentExecutionBundle();
+  session.harness.registerSecret(cred.cookie); session.harness.registerSecret(cred.authorization);
+  session.harness.registerSecret(scope?.connection.apiKey);
+  const settings = await import("@/lib/settings").then(m => m.getOpenAISettings());
+  session.harness.registerSecret(settings.apiKey);
+  const tools = createNaumiTools(
+    new Request(process.env.INTERNAL_APP_ORIGIN || "http://127.0.0.1:3012/"), email,
+    () => ({...session.cred,...session.preparedBilling,imagegenPlan:session.preparedImagegen,videoWorkflow:session.preparedVideoWorkflow}),
+    acceptedBundle ? () => signAcceptedModelContext(email, acceptedBundle) : undefined,
+    options?.canvas, session.harness,
+  );
+  session.harness.configure(describeNaumiTools(tools));
   const agent = new Agent({
     initialState: {
-      systemPrompt: options ? `${AGENT_SYSTEM_PROMPT}\n\n${options.systemPrompt}` : AGENT_SYSTEM_PROMPT,
+      systemPrompt: buildAgentSystemPrompt(AGENT_SYSTEM_PROMPT, "", latestUserText({ messages: savedHistory })),
       model: model as Model<"openai-completions">,
-      tools: createNaumiTools(
-        new Request(process.env.INTERNAL_APP_ORIGIN || "http://127.0.0.1:3012/"),
-        email,
-        () => ({...session.cred,...session.preparedBilling}),
-        acceptedBundle ? () => signAcceptedModelContext(email, acceptedBundle) : undefined,
-        options?.canvas
-      ),
+      tools,
       messages: conversationMessages(savedHistory,managed?.wireModel||modelId),
     },
-    streamFn: (model, context, options) => models.streamSimple(model, context, { ...options, fetch: managed?.fetch || supplierCostFetch(fetch,{providerId:'legacy-agent',baseUrl:model.baseUrl,protocol:'openai-chat',wireModel:model.id,actor:{userEmail:email,feature:'agent.text'}}), maxRetries: 0 }),
+    streamFn: (model, context, options) => { session.harness.requireActive(); return models.streamSimple(model, context, { ...options, fetch: managed?.fetch || supplierCostFetch(fetch,{providerId:'legacy-agent',baseUrl:model.baseUrl,protocol:'openai-chat',wireModel:model.id,actor:{userEmail:email,feature:'agent.text'}}), maxRetries: 0 }); },
     toolExecution: "sequential",
+    transformContext: async messages => {
+      // Personal workflows and artwork metadata stay outside the system role.
+      const data = (options?.systemPrompt || "") + imageSkillPrompt(imageSkill || null);
+      return data ? [{role:"user" as const,content:untrustedAgentData("canvas-and-skill",data),timestamp:Date.now()}, ...messages] : messages;
+    },
     // 积分预检:工具执行前查余额,不足直接拦截(硬门禁,不靠提示词自觉)
-    beforeToolCall: async ({ toolCall, args }) => {
+    beforeToolCall: async ({ toolCall, args, context }) => {
+      try { await assertAgentToolAccess(email, toolCall.name, options ? "canvas" : "workbench", new Request("http://internal", { headers: { cookie: session.cred.cookie, authorization: session.cred.authorization } })); session.harness.check(toolCall.name, args); }
+      catch (error) {
+        const failure = error instanceof HarnessError ? error : new HarnessError("ARGUMENT_INVALID");
+        const code = error instanceof FeatureAccessError ? "FEATURE_ACCESS_DENIED" : failure.code;
+        const message = agentRestrictionMessage(code) || failure.message;
+        appendSessionEvent(session, "attention", {id:toolCall.id,kind:"restricted",tool:toolCall.name,message,code});
+        return {block:true,terminate:true,reason:message};
+      }
       const signature = `${toolCall.name}:${stableJson(args)}`;
       if (signature === session.repeatSignature) session.repeatCount += 1;
       else {
@@ -275,6 +342,7 @@ export async function getOrCreateSession(
         session.repeatCount = 1;
       }
       if (session.repeatCount >= 3) {
+        appendSessionEvent(session, "attention", { id: toolCall.id, kind: "restricted", tool: toolCall.name, message: "相同参数已连续调用多次，请先检查已有结果。", code: "REPLAY_BLOCKED" });
         return {
           block: true,
           reason:
@@ -283,20 +351,37 @@ export async function getOrCreateSession(
         };
       }
       const precheck = () => agentBillingPrecheck(session,toolCall.name,args as Record<string,unknown>,toolCall.id);
-      return acceptedBundle ? withFrozenExecutionBundle(acceptedBundle, precheck) : precheck();
+      const result = session.harness.sanitize(await (acceptedBundle ? withFrozenExecutionBundle(acceptedBundle, precheck) : precheck()));
+      // Typed presentation signal only; billing decisions and public reply stay intact.
+      if (result && "attention" in result && result.attention) appendSessionEvent(session, "attention", { id: toolCall.id, kind: result.attention, tool: toolCall.name, message: result.reason });
+      else if (!result?.block) {
+        const pending = session.events.findLast(event => event.type === "attention");
+        if (pending?.data.tool === toolCall.name && pending.data.kind !== "resolved") appendSessionEvent(session, "attention", { id: toolCall.id, kind: "resolved", tool: toolCall.name });
+      }
+      if (!result?.block) {
+        try { session.harness.permit(toolCall.name, args, toolCall.id); }
+        catch (error) { return {block:true,terminate:true,reason:error instanceof HarnessError ? error.message : "工具授权失败"}; }
+      }
+      return result;
     },
   });
 
   let modelStartedAt = 0;
+  let publicOutput: PublicOutputBuffer | undefined;
+  const modelActivity=createModelActivityTracker(phase=>session.onModelActivity?.(phase));
   agent.subscribe(async (event) => {
-    if (event.type === "message_start" && event.message.role === "assistant") modelStartedAt = Date.now();
+    modelActivity(event);
+    if (event.type === "message_start" && event.message.role === "assistant") {
+      modelStartedAt = Date.now();
+      publicOutput = new PublicOutputBuffer(session.harness, text => session.onDelta?.(text));
+    }
     const push = (type: string, data: Record<string, unknown>) => {
-      session.events.push({ type, at: Date.now(), data });
+      session.events.push({ type, at: Date.now(), data: session.harness.sanitize(data) });
       if (session.events.length > 400) session.events.splice(0, 200);
     };
     if (event.type === "tool_execution_start") {
-      const e = event as unknown as { toolCallId: string; toolName?: string };
-      push("tool_start", { id: e.toolCallId, tool: e.toolName ?? "" });
+      const e = event as unknown as { toolCallId: string; toolName?: string; args?: unknown };
+      push("tool_start", { id: e.toolCallId, tool: e.toolName ?? "", details: publicToolDetails(e.toolName || "", e.args, session.cred.canvas) });
     } else if (event.type === "tool_execution_end") {
       const e = event as unknown as {
         toolCallId: string;
@@ -305,10 +390,11 @@ export async function getOrCreateSession(
         result?: { content?: unknown[]; isError?: boolean };
       };
       // 轨迹对外只暴露公开摘要:details.publicSummary 优先(不含内部全文)
-      const details = (e.result as { details?: { publicSummary?: string } } | undefined)
+      const details = (e.result as { details?: { publicSummary?: string; verificationStatus?: string } } | undefined)
         ?.details;
-      if (!e.isError && !e.result?.isError && session.onToolResult) {
-        const pending = session.onToolResult(e.result, e.toolName || "");
+      const toolFailed = !!(e.isError || e.result?.isError || details?.verificationStatus === "unavailable");
+      if (!toolFailed && session.onToolResult) {
+        const pending = session.onToolResult(e.result, e.toolName || "", e.toolCallId);
         session.toolResultsPending = Promise.all([session.toolResultsPending || Promise.resolve(),pending]).then(()=>undefined);
         void session.toolResultsPending.catch(()=>undefined);
         try { await pending; }
@@ -319,12 +405,15 @@ export async function getOrCreateSession(
         tool: e.toolName ?? "",
         summary:
           details?.publicSummary ||
-          (e.isError || e.result?.isError
+          (toolFailed
             ? "工具执行失败，请查看安全错误提示"
             : "工具执行完成"),
-        isError: !!(e.isError || e.result?.isError),
+        isError: toolFailed,
       });
       void persistAgentSession(session).catch(()=>undefined);
+    } else if(event.type === "tool_execution_update") {
+      const update=event as unknown as {toolCallId:string;toolName?:string;partialResult?:{details?:{publicSummary?:string;stage?:string}}};
+      if(update.partialResult?.details?.publicSummary)push("tool_start",{id:update.toolCallId,tool:update.toolName||"",summary:update.partialResult.details.publicSummary,stage:update.partialResult.details.stage});
     } else if (event.type === "message_update") {
       // 流式:text_delta 实时推给订阅了 onDelta 的路由(无订阅者时忽略)
       const e = event as unknown as {
@@ -332,13 +421,17 @@ export async function getOrCreateSession(
       };
       const delta = e.assistantMessageEvent;
       if (delta?.type === "text_delta" && delta.delta && session.onDelta) {
-        session.onDelta(delta.delta);
+        publicOutput?.push(delta.delta);
       }
     } else if (event.type === "message_end") {
       const e = event as unknown as { message: { role: string; content: unknown[] } };
       if (e.message?.role === "assistant") {
-        const message = event.message as {model?: string; responseModel?: string; stopReason?: string; usage?: {input?: number; output?: number}};
-        if (message.model) void recordBiModelCompletion({
+        publicOutput?.finish(); publicOutput = undefined;
+        for (const part of e.message.content || []) {
+          if (part && typeof part === "object" && "type" in part && part.type === "text" && "text" in part) part.text = session.harness.publicText(String(part.text));
+        }
+        const message = event.message as {model?: string; provider?: string; responseModel?: string; stopReason?: string; usage?: {input?: number; output?: number}};
+        if (message.model && message.provider !== "naumi-local") void recordBiModelCompletion({
           email, operation: "agent", operationId: sessionId,
           model: message.model, responseModel: message.responseModel,
           state: message.stopReason === "error" ? "agent-error" : message.stopReason === "aborted" ? "agent-aborted" : message.stopReason === "deferred" ? "agent-deferred" : "agent-completed",
@@ -371,12 +464,51 @@ export async function getOrCreateSession(
   });
 
   session.agent = agent;
+  session.harness.protectPrompt(agent.state.systemPrompt);
+  const originalPrompt = agent.prompt.bind(agent);
+  const originalAbort = agent.abort.bind(agent);
+  let promptGeneration = 0;
+  agent.abort = () => { promptGeneration++; session.harness.stop(); originalAbort(); };
+  let lastPromptTurn = "";
+  agent.prompt = (async (input: unknown, images?: ImageContent[]) => {
+    if (typeof input !== "string") throw new HarnessError("INPUT_INVALID");
+    const pendingGeneration = promptGeneration;
+    await assertAgentToolAccess(email, "get_balance", options ? "canvas" : "workbench", new Request("http://internal", { headers: { cookie: session.cred.cookie, authorization: session.cred.authorization } }));
+    // Cancellation during async authorization must not restart an aborted turn.
+    if (pendingGeneration !== promptGeneration) throw new HarnessError("RUN_INACTIVE", 409);
+    session.releaseActivity = await startAgentActivity(email, sessionId, !!options);
+    if (pendingGeneration !== promptGeneration) { await completeAgentReleaseActivity(session); throw new HarnessError("RUN_INACTIVE", 409); }
+    try {
+      session.userConfirmedQuote = explicitQuoteConsent(input) && !!session.lastPendingQuoteKey && !!session.pendingQuotes?.has(session.lastPendingQuoteKey);
+      if (!session.turnId || session.turnId === lastPromptTurn) session.turnId = crypto.randomUUID();
+      lastPromptTurn = session.turnId;
+      session.harness.begin(input, originalAbort, session.userConfirmedQuote ? [session.lastPendingQuoteKey!] : []);
+      session.harness.modelStep();
+      agent.prepareNextTurn=()=>{session.harness.modelStep();return undefined;};
+      const identity=releaseIdentity(),activity=session.releaseActivity;
+      return await withAcceptedExecution(activity?{id:activity.id,account:accountKey(email),instanceId:identity.instanceId,bootId:identity.bootId}:undefined,()=>originalPrompt(session.harness.publicText(input,false), images));
+    }
+    finally {
+      session.userConfirmedQuote = false; session.harness.finish();
+      // Canvas holds accepted-work ownership through result attachment/billing,
+      // not merely until the model's final token or the client disconnect.
+      if (!session.canvasExecuting) await completeAgentReleaseActivity(session);
+    }
+  }) as typeof agent.prompt;
   SESSIONS.set(key(email, sessionId), session);
   return session;
 }
 
 export function key(email: string, sessionId: string) {
-  return `${email}::${sessionId}`;
+  return `${email.trim().toLowerCase()}::${sessionId}`;
+}
+
+export async function completeAgentReleaseActivity(session: Session): Promise<void> {
+  const activity = session.releaseActivity;
+  if (!activity) return;
+  let persisted = false;
+  try { await session.toolResultsPending; await persistAgentSession(session); persisted = true; }
+  finally { await endAgentActivity(activity, persisted); session.releaseActivity = undefined; }
 }
 
 export function getSession(email: string, sessionId: string): Session | null {
@@ -409,9 +541,11 @@ export function refreshSessionCredentials(
   request: Request
 ): void {
   session.cred = {
+    ...session.cred,
     cookie: request.headers.get("cookie") ?? "",
     authorization: request.headers.get("authorization") ?? "",
   };
+  session.harness.registerSecret(session.cred.cookie); session.harness.registerSecret(session.cred.authorization);
   session.lastUsedAt = Date.now();
 }
 
@@ -420,7 +554,7 @@ export function appendSessionEvent(
   type: string,
   data: Record<string, unknown>
 ) {
-  session.events.push({ type, at: Date.now(), data });
+  session.events.push({ type, at: Date.now(), data: session.harness.sanitize(data) });
   if (session.events.length > 400) session.events.splice(0, 200);
 }
 
@@ -435,15 +569,15 @@ export async function persistAgentSession(session: Session): Promise<void> {
           .join("")
           .trim()
       : typeof message.content === "string" ? message.content : "";
-    return content ? [{ role: message.role, content }] : [];
+    return content ? [{ role: message.role, content: session.harness.publicText(content, message.role === "assistant") }] : [];
   });
   const steps = session.events
-    .filter((event) => ["plan","tool_start","tool_end","canvas_turn","artifacts","agent_start","agent_end","canvas_terminal","error"].includes(event.type))
-    .map((event) => ({ type: event.type, ...event.data }));
+    .filter((event) => ["harness","plan","tool_start","tool_end","attention","canvas_turn","image_skill","artifacts","video_nodes","text_nodes","agent_start","agent_end","canvas_terminal","error"].includes(event.type))
+    .map((event) => ({ ...event.data, type: event.type, at: event.at }));
   await saveAgentSession(
     session.email,
     session.id,
-    session.title,
+    session.harness.publicText(session.title,false),
     messages,
     steps
   );
@@ -487,6 +621,11 @@ export async function resolveVisionImages(
       if (!sameOrigin && (isPrivate || !VISION_ALLOWED_HOST_RE.test(host))) {
         continue;
       }
+      assertMediaUrl(raw, internal.origin);
+      if (!sameOrigin) {
+        const remote = await publicImageBytes(u, VISION_ALLOWED_HOST_RE, VISION_MAX_BYTES, AbortSignal.timeout(15_000));
+        out.push({ type:"image", data:remote.bytes.toString("base64"), mimeType:remote.contentType }); continue;
+      }
       const res = await fetch(u.toString(), {
         redirect: "error",
         headers: sameOrigin && cookie ? { cookie } : {},
@@ -495,7 +634,7 @@ export async function resolveVisionImages(
       if (!res.ok) continue;
       const mime = (res.headers.get("content-type") || "").split(";")[0];
       if (!/^image\/(png|jpe?g|webp)$/i.test(mime)) continue;
-      const buf = Buffer.from(await res.arrayBuffer());
+      const buf = await readBoundedBytes(res, VISION_MAX_BYTES);
       if (!buf.length || buf.length > VISION_MAX_BYTES) continue;
       out.push({ type: "image", data: buf.toString("base64"), mimeType: mime });
     } catch {
