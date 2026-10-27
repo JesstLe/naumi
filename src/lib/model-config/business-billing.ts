@@ -71,8 +71,6 @@ export async function freezeBusinessQuote(request: Request, snapshot: ConfigSnap
   const admin = await getModelAdministration();
   const version = currentExecutionBundle()?.modelVersion || currentModelExecution()?.frozen.modelVersion;
   const models = version ? await admin.repo.byVersion(version) : await admin.repo.current();
-  const requested = request.headers.get("x-naumi-model-version");
-  if (requested && Number(requested) !== models.version) throw new ModelConfigError("MODEL_CHANGED", "模型配置已更新，请重新确认报价", 409);
   const scope = currentModelExecution("image");
   const originalFacts = facts;
   // Existing frozen scopes (including old Worker/Agent children) are authoritative.
@@ -82,7 +80,10 @@ export async function freezeBusinessQuote(request: Request, snapshot: ConfigSnap
     : scope || currentExecutionBundle() || options.allowResolutionFallback===false || request.headers.has("x-naumi-accepted-model-context")
       ? {requested:facts.resolution,effective:facts.resolution,changed:false}
       : resolveImageResolution(models.config,facts.modelId,facts.resolution,facts.feature,facts.ratio);
-  const originalResolution=(scope?.frozen.publicModelId===facts.modelId?scope?.frozen.requestedParameters?.resolution:undefined)||originalFacts.resolution;
+  // A planner supplies both its original facts and explicit effective tier.
+  // An unrelated enclosing image scope must not rewrite that selected price.
+  // Legacy/frozen callers without this explicit contract retain old precedence.
+  const originalResolution=options.effectiveResolution ? originalFacts.resolution : (scope?.frozen.publicModelId===facts.modelId?scope?.frozen.requestedParameters?.resolution:undefined)||originalFacts.resolution;
   const adjusted=originalResolution!==choice.effective;
   // User pricing policy: keep the selected/front-end tier and its quote. Only
   // delivery parameters fall back; do not silently reprice the accepted choice.

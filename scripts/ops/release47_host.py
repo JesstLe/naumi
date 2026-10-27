@@ -166,7 +166,9 @@ class HostTransaction:
 
     def clone_web(self, identity, *, name, port, image, commit, memory_mib, cpu, release_secret,
                   state_dir, build_version, admission='draining', reviewed_omitted_mounts=None, media_binding=None,
-                  before_create=None, runtime_recovery=None, reviewed_prior_state_dir=None):
+                  before_create=None, runtime_recovery=None, reviewed_prior_state_dir=None,
+                  reviewed_nas_credentials_sha256=None, reviewed_video_reference_origin=None,
+                  reviewed_combined_media=None, reviewed_memory_environment=None):
         require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,95}', name), 'INVALID_NEW_SLOT_NAME')
         require(type(port) is int and 1024 <= port <= 65535, 'INVALID_LOOPBACK_PORT')
         require(re.fullmatch('sha256:[a-f0-9]{64}', image) and re.fullmatch('[a-f0-9]{40}', commit), 'FIXED_IMAGE_REQUIRED')
@@ -182,11 +184,92 @@ class HostTransaction:
         networks = sorted(old['NetworkSettings']['Networks'])
         require(networks and len(networks) <= 4, 'REVIEW_NETWORKS_REQUIRED')
         env = environment(old)
+        if reviewed_nas_credentials_sha256 is not None:
+            require(self.target == TARGET and re.fullmatch('[a-f0-9]{64}', reviewed_nas_credentials_sha256),
+                    'EXACT_REVIEWED_NAS_BINDING_REQUIRED')
+            credentials = pathlib.Path('/root/.nas47-garage.json')
+            require(not credentials.is_symlink() and credentials.stat().st_uid == 0 and
+                    not credentials.stat().st_mode & 0o077 and file_sha(credentials) == reviewed_nas_credentials_sha256,
+                    'NAS_CREDENTIAL_FILE_CHANGED')
+            nas = json.loads(credentials.read_bytes())
+            require(nas.get('endpointContainersBridge') == 'http://172.18.0.1:13947' and
+                    nas.get('bucket') == 'naumi47-media-20261020' and nas.get('accessKeyId') and nas.get('secretAccessKey'),
+                    'REVIEWED_PRIVATE_NAS_ENDPOINT_REQUIRED')
+            env.update(STORAGE_DRIVER='s3', MEDIA_PRIVATE='1', MEDIA_REMOTE_ACCESS='proxy',
+                       S3_ENDPOINT=nas['endpointContainersBridge'], S3_BUCKET=nas['bucket'],
+                       S3_REGION=nas.get('region') or 'garage', S3_FORCE_PATH_STYLE='true',
+                       S3_ACCESS_KEY_ID=nas['accessKeyId'], S3_SECRET_ACCESS_KEY=nas['secretAccessKey'])
+            self.save('reviewed-nas-binding-'+name+'.json', {'endpoint':nas['endpointContainersBridge'], 'bucket':nas['bucket'],
+                      'credentialFileSha256':reviewed_nas_credentials_sha256, 'privateMedia':True, 'accessMode':'proxy'})
+        if reviewed_video_reference_origin is not None:
+            require(self.target == TARGET and reviewed_video_reference_origin == 'https://47.105.59.142',
+                    'EXACT_REVIEWED_VIDEO_REFERENCE_ORIGIN_REQUIRED')
+            env['VIDEO_REFERENCE_PUBLIC_BASE_URL'] = reviewed_video_reference_origin
+            self.save('reviewed-video-reference-origin-'+name+'.json',
+                      {'origin': reviewed_video_reference_origin, 'existingSlotChanged': False})
+        scratch = None
+        if reviewed_combined_media is not None:
+            require(self.target == TARGET and set(reviewed_combined_media) == {'workerName','secret','scratchSource'},
+                    'EXACT_COMBINED_MEDIA_REVIEW_REQUIRED')
+            media = reviewed_combined_media
+            require(re.fullmatch(r'naumi47-worker-video-family-[a-z0-9-]+', media['workerName']) and
+                    isinstance(media['secret'], str) and 48 <= len(media['secret']) <= 128 and
+                    media['secret'] not in [env.get('SETTINGS_SECRET'), env.get('VIDEO_WORKER_SECRET')],
+                    'INDEPENDENT_COMBINED_MEDIA_SECRET_REQUIRED')
+            scratch = pathlib.Path(media['scratchSource'])
+            require(str(scratch) == '/opt/naumi-staging/data/video-media-jobs' and not scratch.is_symlink(),
+                    'EXACT_COMBINED_MEDIA_SCRATCH_REQUIRED')
+            if not scratch.exists():
+                scratch.mkdir(mode=0o700)
+                os.chown(scratch,1001,1001)
+            require(scratch.is_dir() and scratch.stat().st_uid == 1001 and not scratch.stat().st_mode & 0o077,
+                    'PRIVATE_COMBINED_MEDIA_SCRATCH_REQUIRED')
+            env.update(NAUMI_MEDIA_WORKER='1',MEDIA_WORKER_ORIGIN='http://'+media['workerName']+':3002',
+                       MEDIA_WORKER_SECRET=media['secret'],MEDIA_JOB_DIR='/scratch',
+                       MEDIA_WORKER_START_PAUSED='1',MEDIA_WORKER_CONCURRENCY='1')
+            self.save('reviewed-combined-media-'+name+'.json',{'workerName':media['workerName'],
+                      'scratchSource':str(scratch),'secretSha256':sha(media['secret'].encode()),
+                      'separateSecret':True,'existingSlotChanged':False})
         env.update(SOURCE_COMMIT=commit, BUILD_VERSION=build_version, NAUMI_INSTANCE_ID=name, NAUMI_RELEASE_RUNTIME='1',
                    NAUMI_RELEASE_ADMISSION_START='draining', RELEASE_CONTROL_SECRET=release_secret,
                    INTERNAL_APP_ORIGIN='http://127.0.0.1:3000', NAUMI_VIDEO_WORKER='0',
                    HOSTNAME='0.0.0.0', NAUMI_RELEASE_PEERS='{}',
                    NODE_OPTIONS='--max-old-space-size=' + str(max(256, memory_mib - 384)) + ' --require=/app/scripts/release-http-observer.cjs')
+        if reviewed_memory_environment is not None:
+            # Opt-in, new-slot-only budget. Old callers retain their exact default.
+            review = reviewed_memory_environment
+            require(isinstance(review, dict) and set(review) == {'memoryReview', 'environment'},
+                    'EXPLICIT_REVIEWED_MEMORY_ENVIRONMENT_REQUIRED')
+            budget, overrides = review['memoryReview'], review['environment']
+            allowed = {'NODE_OPTIONS', 'MALLOC_ARENA_MAX', 'VIPS_CONCURRENCY',
+                       'NAUMI_NATIVE_MEMORY_PROFILE', 'UV_THREADPOOL_SIZE',
+                       'NAUMI_IMAGE_JOB_CONCURRENCY_GENERATE', 'NAUMI_IMAGE_JOB_CONCURRENCY_IMAGEGEN',
+                       'NAUMI_IMAGE_JOB_CONCURRENCY_SUITE', 'NAUMI_IMAGE_JOB_CONCURRENCY_APLUS'}
+            require(self.target == TARGET and isinstance(budget, dict) and budget.get('reviewed') is True
+                    and type(budget.get('webHeapMiB')) is int and budget['webHeapMiB'] >= 256
+                    and type(budget.get('nativeReserveMiB')) is int and budget['nativeReserveMiB'] >= 768
+                    and budget['webHeapMiB'] + budget['nativeReserveMiB'] <= memory_mib
+                    and budget.get('webMinMiB', 0) > 2048
+                    and budget['webMinMiB'] <= memory_mib <= budget.get('webMaxMiB', 0)
+                    and budget.get('hostReserveMiB', 0) >= 1024,
+                    'REVIEWED_HEAP_AND_NATIVE_MEMORY_BUDGET_REQUIRED')
+            require(isinstance(overrides, dict) and 'NODE_OPTIONS' in overrides
+                    and set(overrides).issubset(allowed)
+                    and {'NAUMI_IMAGE_JOB_CONCURRENCY_GENERATE', 'NAUMI_IMAGE_JOB_CONCURRENCY_IMAGEGEN',
+                         'NAUMI_IMAGE_JOB_CONCURRENCY_SUITE', 'NAUMI_IMAGE_JOB_CONCURRENCY_APLUS'}.issubset(overrides)
+                    and overrides == budget.get('environment')
+                    and all(isinstance(v, str) and v and '\n' not in v and '\r' not in v for v in overrides.values())
+                    and overrides['NODE_OPTIONS'] == '--max-old-space-size=' + str(budget['webHeapMiB'])
+                        + ' --require=/app/scripts/runtime-memory.cjs --require=/app/scripts/release-http-observer.cjs'
+                    and overrides.get('NAUMI_NATIVE_MEMORY_PROFILE') == 'bounded'
+                    and overrides.get('MALLOC_ARENA_MAX') == '2' and overrides.get('UV_THREADPOOL_SIZE') == '2'
+                    and overrides.get('VIPS_CONCURRENCY') == '1'
+                    and all(k in ('NODE_OPTIONS', 'NAUMI_NATIVE_MEMORY_PROFILE') or re.fullmatch(r'[1-9][0-9]{0,2}', v)
+                            for k, v in overrides.items())
+                    and all(1 <= int(v) <= 256 for k, v in overrides.items()
+                            if k.startswith('NAUMI_IMAGE_JOB_CONCURRENCY_')),
+                    'MEMORY_ENVIRONMENT_NOT_BOUND_OR_ALLOWED')
+            env.update(overrides)
         for key in ['NAUMI_RELEASE_BOOT_ID', 'NAUMI_RELEASE_BOOT_SOURCE', 'NAUMI_RELEASE_INSTANCE_ID', 'NAUMI_RELEASE_COMMIT']:
             env.pop(key, None)
         require(all('\n' not in k + v and '\r' not in k + v for k, v in env.items()), 'MULTILINE_ENV_NOT_SUPPORTED')
@@ -212,9 +295,14 @@ class HostTransaction:
                 continue
             require(mount['Destination'] == '/data' or mount['Destination'].startswith('/data/') or
                     mount['Destination'] == '/scratch', 'LEGACY_PROGRAM_OVERLAY_REQUIRES_REVIEW')
+            if scratch is not None and mount['Destination'] == '/scratch':
+                require(mount['Type'] == 'bind' and mount['Source'] == str(scratch) and mount['RW'],
+                        'COMBINED_MEDIA_SCRATCH_CHANGED')
             source = mount['Source'] if mount['Type'] == 'bind' else mount['Name']
             flag = 'type=' + mount['Type'] + ',src=' + source + ',dst=' + mount['Destination']
             args += ['--mount', flag + (',readonly' if not mount['RW'] else '')]
+        if scratch is not None and not any(m['Destination'] == '/scratch' for m in old['Mounts']):
+            args += ['--mount','type=bind,src='+str(scratch)+',dst=/scratch']
         state = pathlib.Path(state_dir)
         require(state.is_absolute() and not state.is_symlink() and state.resolve().is_relative_to(pathlib.Path('/opt/naumi-staging/releases')),
                 'PRIVATE_SLOT_STATE_REQUIRED')

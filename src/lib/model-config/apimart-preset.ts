@@ -9,13 +9,14 @@ import type { ValidationOptions } from "./schema";
 import { modelEndpointFetch } from "./transport";
 import { effectiveImageParameters } from "./image-preset";
 import { ModelConfigError } from "./types";
-import { currentImageOperationId, currentImageOperationParameters, ImageOperationPending, ImageOperationQueued } from "../image-gateway";
+import { currentImageOperationId, currentImageOperationParameters, ImageOperationPending, ImageOperationDeferred } from "../image-gateway";
 import { supplierContext } from "../supplier-cost/collect";
 import { supplierLedger, accountIdentity } from "../supplier-cost/runtime";
 import { apimartTask, submittedAPIMartTask, genericReceipt } from "../supplier-cost/adapters";
 import { parseReceiptJson } from "../supplier-cost/money";
 import { readBounded, readBoundedBytes } from "../supplier-cost/io";
 import { recordBillingUsage,currentSynchronousBilling } from "../billing/synchronous";
+import { validatedChannelImageResponse } from "./channel-image-response";
 
 /** Actual submission parameters, not the original UI audit request. Old preset
  * and legacy tasks keep their previous precedence when no effective quote or
@@ -128,47 +129,64 @@ export function apimartImagesFetch(scope: ModelExecutionScope, options: Validati
           if(estimate.amountMicros!=null)Object.assign(receipt,{amountMicros:estimate.amountMicros,currency:estimate.currency,status:"estimated",source:"usage-price-snapshot"});
         }
         await ledger.apply(row.id,receipt);
-        if(receipt.actualModel && receipt.actualModel!==c.wireModel) throw new ModelConfigError("MODEL_INCOMPATIBLE","供应商实际返回模型与已冻结模型不符，费用记录保留待核查",422);
+        const deliveryNotices:string[]=[];
+        if(receipt.actualModel && receipt.actualModel!==c.wireModel)deliveryNotices.push("actual-model-differs");
         if(["failed","cancelled","canceled"].includes(receipt.state))return Response.json({error:{message:"APIMart任务失败，费用记录已保留",type:"supplier_failure",billing_status:"task_failed"}},{status:422});
         if(["completed","success","succeeded"].includes(receipt.state)) {
           const urls=raw.data?.result?.images?.flatMap((g:any)=>Array.isArray(g.url)?g.url:[])||[];
-          if(urls.length!==n)throw new Error("APIMart output count mismatch");
-          const data=[];
-          for(const url of urls) {
+          if(!urls.length)throw new Error("APIMart returned no images");
+          if(urls.length!==n)deliveryNotices.push("output-count-differs");
+          const data=[],actualDimensions:{width?:number;height?:number}[]=[];
+          for(const url of urls.slice(0,n)) {
+           try{
             const parsed=new URL(url);
             if(parsed.protocol!=="https:"&&!options.trustedOrigins?.includes(parsed.origin))throw new Error("untrusted image protocol");
             const fetchMedia=overrides?.media||modelEndpointFetch(parsed.origin,options);
-            const response=await fetchMedia(url,{signal:AbortSignal.any([request.signal,AbortSignal.timeout(60000)]),redirect:"error"});
-            if(!response.ok)throw new Error("APIMart image download failed");
-            const bytes=await readBoundedBytes(response,32*1024*1024);
+            let bytes:Buffer|undefined;
+            for(let attempt=0;attempt<2;attempt++)try{
+              const response=await fetchMedia(url,{signal:AbortSignal.any([request.signal,AbortSignal.timeout(30000)]),redirect:"error"});
+              if(!response.ok)throw new Error("APIMart image download failed");
+              bytes=Buffer.from(await readBoundedBytes(response,32*1024*1024));break;
+            }catch(error){if(attempt===1||request.signal.aborted)throw error;}
+            if(!bytes)throw new Error("APIMart image download empty");
             await sharp(bytes,{failOn:"error",limitInputPixels:100_000_000}).resize(1,1).raw().toBuffer();
             const meta=await sharp(bytes).metadata();
             const expected=p?(params.nativeRatio&&params.nativeResolution?p.outputDimensions?.[`${requested.resolution}:${requested.ratio}`]:undefined)
               : "expectedPixels" in params ? params.expectedPixels : undefined;
             if(expected&&(meta.width!==expected.width||meta.height!==expected.height))
-              throw new ModelConfigError("MODEL_INCOMPATIBLE","实际输出像素不符合已核验原生规格，结果需核查",422);
+              deliveryNotices.push("actual-pixels-differ");
+            actualDimensions.push({width:meta.width,height:meta.height});
             data.push({b64_json:bytes.toString("base64")});
+           }catch(error){if(request.signal.aborted)throw error;deliveryNotices.push("output-download-incomplete");}
           }
+          if(!data.length)throw new Error("APIMart no decodable output downloaded");
           // Supplier completion is not yet customer delivery. A polling worker
           // may update the receipt, but only this pixel/download acceptance can
           // authorize billing for the output. No image URLs or prompt persist.
-          await ledger.pool.query("UPDATE app_supplier_calls SET parameters=parameters || $2::jsonb WHERE id=$1",[row.id,JSON.stringify({acceptedOutputs:data.length,preparation:scope.frozen.feature==="image.aplus"&&unit.includes(":source:")})]);
+          await ledger.pool.query("UPDATE app_supplier_calls SET parameters=parameters || $2::jsonb WHERE id=$1",[row.id,JSON.stringify({acceptedOutputs:data.length,actualDimensions,deliveryNotices:[...new Set(deliveryNotices)],preparation:scope.frozen.feature==="image.aplus"&&unit.includes(":source:")})]);
           recordBillingUsage(receipt.usage,files.length>0);
-          return Response.json({created:Math.floor(Date.now()/1000),data,usage:receipt.usage});
+          const payload=JSON.stringify({created:Math.floor(Date.now()/1000),data,usage:receipt.usage});
+          // Preserve the existing whole-response bound without parsing and
+          // decoding images a second time in the outer health/routing layers.
+          if(Buffer.byteLength(payload,"utf8")>48*1024*1024)throw new Error("receipt too large");
+          return validatedChannelImageResponse(new Response(payload,{headers:{"content-type":"application/json"}}));
         }
         await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>{request.signal.removeEventListener("abort",abort);resolve();},overrides?.pollMs??2000);const abort=()=>{clearTimeout(timer);reject(request.signal.reason);};request.signal.addEventListener("abort",abort,{once:true});if(request.signal.aborted)abort();});
       }
       throw new ImageOperationPending(unit,new Error("APIMart任务仍在处理中"));
     }catch(error){
+      if(error instanceof ImageOperationDeferred && !taskId && claimed.rowCount){
+        await ledger.pool.query("UPDATE app_supplier_calls SET parameters=NULL,state='pre-submission-failed' WHERE id=$1 AND task_id IS NULL AND parameters->>'requestHash'=$2",[row.id,requestHash]);
+        throw error;
+      }
       const explicitNotCharged=(error as {notCharged?:boolean})?.notCharged===true;
-      if(!taskId&&(!generationPosted || explicitNotCharged || error instanceof ImageOperationQueued && error.unsubmitted || error instanceof ModelConfigError && error.code==="PROVIDER_BUSY")){
+      if(!taskId&&(!generationPosted || explicitNotCharged || error instanceof ModelConfigError && error.code==="PROVIDER_BUSY")){
         if(explicitNotCharged)await ledger.apply(row.id,{state:"rejected",status:"reported",amountMicros:"0",currency:procurement?.currency||"USD",source:"explicit-not-charged",evidence:{source:"explicit-not-charged"}});
         if(scope.channelGuard?.operationKey)await ledger.pool.query("DELETE FROM app_model_channel_operations WHERE operation_key=$1 AND upstream_id=$2",[scope.channelGuard.operationKey,scope.channelGuard.upstreamId]);
         await ledger.pool.query("UPDATE app_supplier_calls SET parameters=NULL,state='pre-submission-failed' WHERE id=$1 AND task_id IS NULL",[row.id]);
-        if(error instanceof ImageOperationQueued&&error.unsubmitted)throw error;
         const busy=error instanceof ModelConfigError&&error.code==="PROVIDER_BUSY";
         const message=busy?"APIMart通道繁忙，未提交生图":explicitNotCharged?"APIMart明确拒绝受理，未产生生成费用":"APIMart参考图上传或参数校验失败，未提交生图";
-        return Response.json({error:{message,billing_status:"not_charged"}},{status:busy?429:422});
+        return Response.json({error:{message,billing_status:"not_charged"}},{status:busy?429:422,...(busy?{headers:{"x-naumi-local-capacity":"1"}}:{})});
       }
       // Every post-submission error, including invalid output/model, retains the original task and fee evidence.
       throw new ImageOperationPending(unit,error);

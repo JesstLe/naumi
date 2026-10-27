@@ -2,8 +2,10 @@ import { queryableImageScope } from "./model-config/apimart-image-policy";
 import "server-only";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { currentModelExecution } from "./model-config/context";
+import { ModelConfigError } from "./model-config/types";
+import { setTimeout as sleep } from "node:timers/promises";
 
-type ImageOperation = {
+export type ImageOperation = {
   /** Caller trust boundary: arbitrary BYOK endpoints are never durable Router. */
   managedGateway?: boolean;
   durable?: boolean;
@@ -19,6 +21,11 @@ type ImageOperation = {
   textAccuracy?: "auto" | "required" | "best_effort";
 };
 const operations = new AsyncLocalStorage<ImageOperation>();
+export type ImageIndexCheckpoint = <T>(model: string, operation: ImageOperation, run: () => Promise<T>) => Promise<T>;
+const imageIndexCheckpoints = new AsyncLocalStorage<ImageIndexCheckpoint>();
+export function withImageIndexCheckpoint<T>(checkpoint: ImageIndexCheckpoint, run: () => Promise<T>): Promise<T> {
+  return imageIndexCheckpoints.run(checkpoint, run);
+}
 
 export function isImageGatewayModel(model: string) {
   const scope = currentModelExecution("image");
@@ -37,9 +44,26 @@ export function currentImageOperationParameters() { const p=operations.getStore(
 
 export class ImageOperationPending extends Error {
   constructor(readonly operationId: string, readonly cause: unknown) {
-    super("图片任务正在核查或恢复中，请保留当前任务等待结果");
+    super("本次未取得图片，请重试");
     this.name = "ImageOperationPending";
   }
+}
+/** A local capacity claim failed BEFORE this transport dispatched. This is not
+ * supplier acceptance evidence. The shared root dispatch flag still decides
+ * whether the whole paid operation may return to the existing DB queue. */
+export class ImageOperationDeferred extends ImageOperationPending {
+  constructor(readonly operationId: string) {
+    super(operationId, new Error("local-capacity-not-dispatched"));
+    this.name = "ImageOperationDeferred";
+  }
+}
+export function imageCapacityBusy(acceptedOperationId?: string): ModelConfigError | ImageOperationPending {
+  const operation = operations.getStore();
+  if (operation?.durable) return new ImageOperationDeferred(operation.id);
+  // Legacy canvas edits do not own a durable root, but an existing channel pin
+  // is still possible supplier acceptance. Capacity cannot prove rejection.
+  if (acceptedOperationId) return new ImageOperationPending(operation?.id || acceptedOperationId, new Error("original-channel-capacity-busy"));
+  return new ModelConfigError("PROVIDER_BUSY", "当前模型通道繁忙，本次未提交上游", 429);
 }
 /** A supplier explicitly paused for review is not an actively generating task. */
 export class ImageOperationReview extends ImageOperationPending {
@@ -48,32 +72,22 @@ export class ImageOperationReview extends ImageOperationPending {
     super(operationId,Error(`reverse-hub-${reviewCode}`));this.name="ImageOperationReview";
   }
 }
-/** Only emitted by a local capacity gate before any sibling supplier dispatch. */
-export class ImageOperationQueued extends ImageOperationPending {
-  constructor(operationId:string,private readonly dispatchState:{attempted:boolean}) {
-    super(operationId,Error("local-capacity-queue"));this.name="ImageOperationQueued";
-    this.message="任务已排队，等待可用生成通道";
-  }
-  get unsubmitted(){return !this.dispatchState.attempted;}
-}
-export function localImageCapacityQueue() {
-  const operation=operations.getStore();
-  return operation?.durable&&operation.dispatchState&&!operation.dispatchState.attempted
-    ?new ImageOperationQueued(operation.id,operation.dispatchState):undefined;
-}
 export function noteImageSupplierDispatch(){const operation=operations.getStore();if(operation?.dispatchState)operation.dispatchState.attempted=true;}
+export function imageSupplierWasDispatched(){return operations.getStore()?.dispatchState?.attempted === true;}
+/** Only leased, already-started work waits in process. Never retries a POST. */
+export async function waitForImageCapacity(signal:AbortSignal){await sleep(250,undefined,{signal});}
 
 /** SDK fetch failures wrap local adapter signals in APIConnectionError.cause.
  * Recover only our typed signal for this exact paid operation (or its fan-out
  * image); names, supplier JSON and unrelated task IDs are never trusted. */
 function originalImageOperationSignal(error: unknown, operationId: string) {
   const seen = new Set<object>();
-  let value = error, pending: ImageOperationPending | undefined;
+  let value = error, pending: ImageOperationPending | ImageOperationDeferred | undefined;
   for (let depth = 0; depth < 8 && value instanceof Error && !seen.has(value); depth++) {
     seen.add(value);
-    if (value instanceof ImageOperationPending && (value.operationId === operationId ||
+    if ((value instanceof ImageOperationPending || value instanceof ImageOperationDeferred) && (value.operationId === operationId ||
       value.operationId.startsWith(`${operationId}:image:`) && /^\d+$/.test(value.operationId.slice(operationId.length + 7)))) {
-      if (value instanceof ImageOperationReview) return value;
+      if (value instanceof ImageOperationReview || value instanceof ImageOperationDeferred) return value;
       pending ||= value;
     }
     value = value.cause;
@@ -82,11 +96,14 @@ function originalImageOperationSignal(error: unknown, operationId: string) {
 }
 
 export async function withImageOperation<T>(model: string, operation: ImageOperation, run: () => Promise<T>): Promise<T> {
-  return operations.run({...operation,dispatchState:operation.dispatchState||{attempted:false}}, async () => {
+  const dispatchState = operation.dispatchState || operations.getStore()?.dispatchState || {attempted:false};
+  return operations.run({...operation,dispatchState}, async () => {
     try { return await run(); }
     catch (error) {
       const signal = originalImageOperationSignal(error, operation.id);
+      if (signal instanceof ImageOperationDeferred && dispatchState.attempted) throw new ImageOperationPending(operation.id, signal);
       if (signal) throw signal;
+      if (error instanceof ImageOperationDeferred) throw new ImageOperationPending(operation.id,error);
       if (error instanceof ImageOperationPending) throw error;
       const status = (error as { status?: number } | null)?.status;
       // 504 is Router's accepted/uncertain contract; transport failures and
@@ -129,5 +146,8 @@ export function appendImageGatewayFields(form: FormData, model: string) {
 export function withImageIndex<T>(model: string, index: number, run: () => Promise<T>) {
   const operation = operations.getStore();
   if (!operation) return run();
-  return withImageOperation(model, { ...operation, id: `${operation.id}:image:${index}` }, run);
+  const indexedOperation = { ...operation, id: `${operation.id}:image:${index}` };
+  const execute = () => withImageOperation(model, indexedOperation, run);
+  const checkpoint = imageIndexCheckpoints.getStore();
+  return checkpoint ? checkpoint(model, indexedOperation, execute) : execute();
 }

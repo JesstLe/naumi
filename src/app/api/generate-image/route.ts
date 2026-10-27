@@ -1,3 +1,4 @@
+import {taskFailureDiagnostic,type TaskFailureDiagnostic} from "@/lib/imagegen/task-diagnostics";
 import { inheritedImageRatio, imageAspectInstruction } from "@/lib/imagegen/aspect";
 import { normalizeLegacyFrameRequest, LegacyFrameError } from "@/lib/imagegen/legacy-frame-request";
 import { preserveGeneratedFrame, sourceImageDimensions } from "@/lib/imagegen/output-shape";
@@ -5,6 +6,7 @@ import { exactImageRequestSize, imageRatioValidationPolicy, ExactImageSizeError 
 import { imageRatioWarning, imageOutputNotice } from "@/lib/imagegen/output-advisory";
 import { storedImageReview, IMAGE_REVIEW_MESSAGE } from "@/lib/image-job-review";
 import { storedDeliveryCheckpoint } from "@/lib/imagegen/delivery-checkpoint";
+import { imageFailureEvidence, imageFailureFrames } from "@/lib/imagegen/failure-evidence";
 import { unsupportedReverseHubRatio, REVERSE_HUB_RATIO_MESSAGE } from "@/lib/imagegen/ratio-support";
 import {currentImagegenStep,withImagegenStep} from "@/lib/imagegen/context";
 import {legacyImagegenIntent} from "@/lib/imagegen/legacy-intent";
@@ -22,6 +24,7 @@ import {auditSettledImage} from "@/lib/image-quality-request";
 import { resolveConfiguredImageQuality } from "@/lib/model-config/image-quality";
 import { modelAwareOpenAI } from "@/lib/model-config/clients";
 import { observeOpenAI, withBiRequest } from "@/lib/bi/model-observer";
+import {TeamError} from '@/lib/teams/server';
 import { imageQualityCost } from "@/lib/image-quality-request";
 import {quoteForRequest} from "@/lib/billing/server";
 import {assertQuotedVersion,requestQuoteConfirmation,billingErrorResponse} from "@/lib/billing/request";
@@ -46,7 +49,6 @@ import {
   sweepStaleReservations,
 } from "@/lib/db";
 import { clientIp } from "@/lib/ip";
-import { rateLimit } from "@/lib/rate-limit";
 import { resolveUserEmail } from "@/lib/admin-auth";
 import { safeError } from "@/lib/api-error";
 import {
@@ -269,28 +271,13 @@ async function openaiImages(
   async function fanOut(
     worker: (index: number) => Promise<UpstreamImage>
   ): Promise<UpstreamImage[]> {
-    const settled: PromiseSettledResult<UpstreamImage>[] = new Array(p.count);
-    let cursor = 0;
-    // 每个 job 最多只向全局闸门提交 4 个活动 worker，避免一个 8 图任务
-    // 预先占满等待队列，让稍后提交的其他节点长期排在它后面。
-    const workerCount = Math.min(p.count, GEN_MAX_CONCURRENT);
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (cursor < p.count) {
-          const index = cursor++;
-          try {
-            settled[index] = {
-              status: "fulfilled",
-              value: await (async () => {
-                return withImageIndex(model, index, () => withGenSlot(() => worker(index)));
-              })(),
-            };
-          } catch (reason) {
-            settled[index] = { status: "rejected", reason };
-          }
-        }
-      })
-    );
+    const settled: PromiseSettledResult<UpstreamImage>[] = [];
+    // A leased job is one execution unit. Images run in index order; different
+    // jobs run concurrently under the DB lane and explicit provider budgets.
+    for (let index = 0; index < p.count; index++) {
+      try { settled.push({status:"fulfilled",value:await withImageIndex(model,index,()=>worker(index))}); }
+      catch(reason) { settled.push({status:"rejected",reason}); if(reason instanceof ImageOperationPending)break; }
+    }
     const succeeded: UpstreamImage[] = [];
     const failed: unknown[] = [];
     for (const result of settled) {
@@ -321,8 +308,7 @@ async function openaiImages(
   // 不需要用户额外提示词(ratioPrompt 已带固定重构图指令),只生成 1 张。
   if (p.ratiogen && p.images[0] && isOpenAIImagesEditModel(model)) {
     const ref = await normalizeForEdit(Buffer.from(p.images[0].buf));
-    const r = await withGenSlot(async () =>
-      client.images.edit({
+    const r = await client.images.edit({
         ...imageGatewayFields(model, true),
         model,
         image: await toFile(Buffer.from(ref), "ref.png", {
@@ -331,8 +317,7 @@ async function openaiImages(
         prompt,
         n: 1,
         size: size as "1024x1024" | "1536x1024" | "1024x1536",
-      })
-    );
+      });
     const b64 = r.data?.[0]?.b64_json;
     if (!b64) throw new Error("OpenAI 未返回图片");
     const original = Buffer.from(b64, "base64");
@@ -380,7 +365,7 @@ async function openaiImages(
       try {
         r = await editOnce(p.transparent, q);
       } catch (e) {
-        if (!p.imagegen && !p.transparent && q !== qDefault && isQualityUnsupportedError(e)) {
+        if (!currentModelExecution("image") && !p.imagegen && !p.transparent && q !== qDefault && isQualityUnsupportedError(e)) {
           // 上游不识别 quality 参数:同通道退回默认档重试,出图不受影响
           console.error(`[gen-quality-fallback] 同通道退默认档 model=${model} req=${q}`);
           r = await editOnce(p.transparent, qDefault);
@@ -412,7 +397,7 @@ async function openaiImages(
       try {
         r = await generateOnce(p.transparent, q);
       } catch (e) {
-        if (!p.imagegen && !p.transparent && q !== qDefault && isQualityUnsupportedError(e)) {
+        if (!currentModelExecution("image") && !p.imagegen && !p.transparent && q !== qDefault && isQualityUnsupportedError(e)) {
           // 上游不识别 quality 参数:同通道退回默认档重试,出图不受影响
           console.error(`[gen-quality-fallback] 同通道退默认档 model=${model} req=${q}`);
           r = await generateOnce(p.transparent, qDefault);
@@ -456,8 +441,9 @@ async function newApiFlowImages(
     buffer: Buffer.from(image.buf),
     mimeType: image.type || "image/png",
   }));
-  const settled = await Promise.allSettled(
-    Array.from({ length: p.count }, (_, index) => withImageIndex(model, index, () => withGenSlot(async () => {
+  const settled: PromiseSettledResult<GeneratedImage>[] = [];
+  for (let index = 0; index < p.count; index++) {
+    try { settled.push({status:"fulfilled",value:await withImageIndex(model, index, async () => {
       const result = await generateNewApiImage({ model, prompt, images: references, settings });
       return {
         id: `gen-${Date.now()}-${Math.floor(Math.random() * 1e6)}-${index}`,
@@ -465,8 +451,8 @@ async function newApiFlowImages(
         gradient: GRADIENTS[index % GRADIENTS.length], prompt: p.prompt, ratio: p.ratio,
         createdAt: new Date().toISOString(),
       } satisfies GeneratedImage;
-    })))
-  );
+    })}); } catch(reason) { settled.push({status:"rejected",reason}); if(reason instanceof ImageOperationPending)break; }
+  }
   const images: GeneratedImage[] = [];
   const failures: unknown[] = [];
   for (const result of settled) {
@@ -730,39 +716,15 @@ type Job = {
   error?: string;
   imagegenOutputError?:string;
   imagegenOutputWarning?:string;
+  deliveryAttempts?:number;
+  failureDiagnostic?:TaskFailureDiagnostic;
+  deliveryFailure?:{stage:string;name:string;code:string};
   createdAt: number;
   sourceUrl?: string | null;
   /** 质量审计:请求档 vs 实际执行档与回退原因(通道不支持时回退默认档)。 */
   quality?: { requested: string; executed: string; fallbackReason: string | null; executedQualities?: string[] };
 };
 const JOBS = new DurableImageJobs<Job>("generate");
-
-// 生成并发闸:同时最多 GEN_MAX_CONCURRENT 个真实图片请求打上游,超出的排队。
-// 闸门按“单张请求”而不是按 job 计数，因此多个节点并发或单 job 生成 8 张时，
-// 全站总并发仍不会超过该值。单 fork 实例,模块级状态即可。
-const GEN_MAX_CONCURRENT = Math.max(1, Number(process.env.GEN_MAX_CONCURRENT) || 4);
-let genActive = 0;
-const genWaiters: Array<() => void> = [];
-function acquireGenSlot(): Promise<void> {
-  if (genActive < GEN_MAX_CONCURRENT) {
-    genActive++;
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => genWaiters.push(resolve));
-}
-function releaseGenSlot(): void {
-  const next = genWaiters.shift();
-  if (next) next(); // 槽位直接转交给下一个排队者(genActive 不变)
-  else genActive = Math.max(0, genActive - 1);
-}
-async function withGenSlot<T>(work: () => Promise<T>): Promise<T> {
-  await acquireGenSlot();
-  try {
-    return await work();
-  } finally {
-    releaseGenSlot();
-  }
-}
 
 async function runJob(
   jobId: string,
@@ -773,9 +735,11 @@ async function runJob(
   defaultModel: string,
   userProvider: { baseUrl: string; apiKey: string; model: string } | null,
   useDb: boolean,
-  cost: number
+  cost: number,
+  deliveryAttempt = 0
 ) {
   let billingSettled = false;
+  let deliveryStage = "supplier-result";
   try {
     const saved = await JOBS.get(jobId);
     const priorNotice = imageOutputNotice(saved?.imagegenOutputError, saved?.imagegenOutputWarning, !!saved?.images?.length);
@@ -784,7 +748,11 @@ async function runJob(
     let images: GeneratedImage[];
     if (saved?.images?.length) images = saved.images;
     else {
-    if (imageModel.provider === "user-chat-completions" && userProvider) {
+    if(deliveryAttempt>0){
+      const checkpoint=saved&&storedDeliveryCheckpoint(saved);
+      if(!checkpoint?.allDone)throw Error("原结果交付检查点缺失");
+      images=checkpoint.images as GeneratedImage[];
+    } else if (imageModel.provider === "user-chat-completions" && userProvider) {
       images = await JOBS.paidOperation(jobId, "flow:" + userProvider.model, { id: jobId }, () => newApiFlowImages(p, userProvider.model, {
         baseUrl: userProvider.baseUrl,
         apiKey: userProvider.apiKey,
@@ -836,6 +804,7 @@ async function runJob(
         platformFunded: !userProvider,
       } }));
     }
+    deliveryStage = "output-processing";
     const scope = currentModelExecution("image"), post = scope?.businessOption?.postprocess;
     const ratioPolicy = scope ? imageRatioValidationPolicy(scope.supplierRouting ? scope.supplierRouting.targets.map(target => target.scope.connection) : [scope.connection]) : undefined;
     let nativeRatioChecked = false;
@@ -867,9 +836,11 @@ async function runJob(
       imagegenOutputWarning ||= images.map(image => imageRatioWarning(p.ratio, image, ratioPolicy)).find(Boolean);
     }
     images = images.map((image, index) => ({ ...image, id: `art-${jobId}-${index}` }));
+    deliveryStage = "storage";
     images = await persistToStorage(images);
     // Keep quality notices with the original result without rejecting delivery.
     // Recovery must not re-POST a paid image to chase a preferred ratio.
+    deliveryStage = "image-checkpoint";
     await JOBS.patch(jobId, { images, imagegenOutputError, imagegenOutputWarning });
     }
     // Persist the first uploaded source image so "再次生成" can restore it.
@@ -905,6 +876,7 @@ async function runJob(
           title: p.templatePrompt || p.prompt,
         }).catch(() => null);
       }
+        deliveryStage = "artworks";
         await addArtworks(
           p.email,
           images.map((im) => ({
@@ -934,6 +906,7 @@ async function runJob(
         );
       // 按提交时的单张报价结算；部分成功和后续配置变化不会重算价目。
       const actualCost = userProvider ? 0 : images.length * (cost / p.count);
+      deliveryStage = "settlement";
       await JOBS.settleResults(jobId, actualCost, `生成 ${images.length} 张图`,{state:"succeeded",items:images.map(image=>({id:image.id,state:"succeeded",executedQuality:image.execution?.quality||p.quality||"medium",platformFunded:image.execution?.platformFunded}))});
       billingSettled = true;
       user = await getUser(p.email).catch(() => null);
@@ -949,6 +922,7 @@ async function runJob(
     const executedQualities = images.map(image => image.execution?.quality || p.quality || p.qualityDefault || "medium");
     const quality = saved?.quality ? { ...saved.quality, executed: new Set(executedQualities).size > 1 ? "mixed" : executedQualities[0], executedQualities,
       fallbackReason: images.some(image => image.execution?.reason === "provider-fallback") ? "provider-fallback" : images.some(image => image.execution?.reason === "quality-downgrade") ? "upstream-unsupported" : saved.quality.fallbackReason } : undefined;
+    deliveryStage = "final-receipt";
     await JOBS.set(jobId, {
       status: "done",
       images,
@@ -966,15 +940,28 @@ async function runJob(
       imagegenOutputWarning,
     });
   } catch (e) {
+    // Persist only finite diagnostic scalars; a diagnostic write failure must not
+    // change the existing paid-task recovery/settlement path.
+    await JOBS.patch(jobId,{failureDiagnostic:taskFailureDiagnostic(e,deliveryStage)}).catch(()=>{console.error("[generate-image] diagnostic checkpoint unavailable");});
     if (e instanceof ImageOperationPending) { await JOBS.handlePending(jobId, e); return; }
     if (e instanceof PostprocessPending) {
       const exhausted = e instanceof PostprocessPending && (await getPool().query("SELECT 1 FROM app_media_postprocess WHERE operation_id=$1 AND attempts>=3",[e.operationId])).rowCount;
-      await JOBS.patch(jobId, { status: exhausted ? "needs_attention" : "pending", error: e.message });
+      await JOBS.patch(jobId, { status: exhausted ? "error" : "pending", error: e.message });
       return;
     }
     const retained = await JOBS.get(jobId, false);
-    if(retained&&storedDeliveryCheckpoint(retained)){
-      await JOBS.patch(jobId,{status:"needs_attention",error:"图片已生成，结果保存未完成；请检查原任务恢复，不会重新生成或重复扣费"});return;
+    const checkpoint=retained&&storedDeliveryCheckpoint(retained);
+    if(checkpoint){
+      // Do not log raw messages: they may contain prompts, URLs or credentials.
+      const failure={stage:deliveryStage,name:e instanceof Error?e.name:"Error",code:String((e as {code?:unknown})?.code||"DELIVERY_FAILED").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64)};
+      console.error("[generate-image] delivery failed",JSON.stringify({jobId,...failure,attempt:deliveryAttempt+1,...imageFailureEvidence(e),frames:imageFailureFrames(e)}));
+      await JOBS.patch(jobId,{deliveryAttempts:deliveryAttempt+1,deliveryFailure:failure});
+      if(deliveryAttempt<2&&checkpoint.allDone){
+        await new Promise(resolve=>setTimeout(resolve,250*(deliveryAttempt+1)));
+        // The retry branch reads only stored bytes, bypassing every supplier call.
+        return runJob(jobId,p,apiKey,imageModel,cutoutModel,defaultModel,userProvider,useDb,cost,deliveryAttempt+1);
+      }
+      await JOBS.patch(jobId,{status:"error",error:"图片已生成，正在恢复交付"});return;
     }
     if (useDb && !billingSettled) await JOBS.settleResults(jobId, 0, "图片生成失败",{state:"failed",items:[]});
     // 原始上游 message 可能含 openai/gpt/quota 等字样,经 safeError 净化后再落库,
@@ -1069,13 +1056,6 @@ async function handleObservedPost(request: Request) {
   const { apiKey, model: defaultModel, cutoutModel } = await getOpenAISettings();
   const ip = clientIp(request);
 
-  // 按 IP 限流:防脚本化刷接口烧 token。生图较重,30 次/10 分钟足够真实用户。
-  if (!currentImagegenStep() && !rateLimit(`gen:${ip}`, 30, 600_000)) {
-    return NextResponse.json(
-      { error: "请求过于频繁，请稍后再试" },
-      { status: 429 }
-    );
-  }
 
   // 先解析真实登录账号，再生成该账号专属模型目录；不能让客户端用 email 指向他人配置。
   let actorEmail: string | null = null;
@@ -1197,6 +1177,7 @@ async function handleObservedPost(request: Request) {
   try {
   await JOBS.create(jobId, p.email, { status: "pending", createdAt: Date.now(), quality: qualityAudit }, { p, cost, byok: !!userProvider, byokSnapshot }, cost, true,billingQuote);
   } catch(error) {
+    if(error instanceof TeamError)return NextResponse.json({error:error.message},{status:error.status});
     const message=error instanceof Error ? error.message : "";
     return NextResponse.json({error:safeError(error,"任务保存失败，请稍后重试")},{status:message.includes("积分不足") ? 402 : 503});
   }
@@ -1213,7 +1194,7 @@ async function handleObservedPost(request: Request) {
   }
 }
 
-export async function GET(request: Request) {
+async function handleGet(request: Request) {
   if (new URL(request.url).searchParams.has("active")) {
     const email = await resolveUserEmail(request);
     if (!email) return NextResponse.json({ error: "请先登录" }, { status: 401 });
@@ -1267,6 +1248,14 @@ export async function GET(request: Request) {
     db: dbEnabled,
     storage: storageEnabled,
   });
+}
+
+export async function GET(request:Request){
+  if(new URL(request.url).searchParams.get("job")?.startsWith("imagegen-")){
+    const {withCreationReceiptRoute}=await import("@/lib/saas/creation-context");
+    return withCreationReceiptRoute(request,()=>handleGet(request));
+  }
+  return handleGet(request);
 }
 
 async function createSubmission(request: Request) {

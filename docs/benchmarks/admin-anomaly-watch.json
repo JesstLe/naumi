@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "frozenProductCommit": "af22c6e5f149215cfd5bf862f781e95e67c88987",
+  "employeeExactRequestsReplayed": 0,
+  "countingPolicy": "Group by same-owner root operation; keep different observations as evidence, never add parent, child and provider rows as requests.",
+  "scenarios": [
+    {
+      "id": "AW01",
+      "origin": "live-admin-read-20261026",
+      "behavior": "一次协调扫描异常将固定扫描键永久锁在UNKNOWN，后续整个恢复扫描停止",
+      "suite": "admin-anomalies",
+      "replayFidelity": "real-local-pg-activity-store-with-stubbed-internal-dispatch",
+      "historyClosure": "OPEN",
+      "localStatus": "FIXED_LOCAL_REGRESSION_PASS_NOT_DEPLOYED",
+      "limitation": "保留原UNKNOWN；新协调扫描使用独立身份，原付费任务的稳定身份继续阻断重放。未部署。"
+    },
+    {
+      "id": "AW02",
+      "origin": "live-admin-read-20261026",
+      "behavior": "后台历史列表和详情状态不一致；统一状态筛选遗漏pending/failed/completed等源状态",
+      "suite": "admin-anomalies",
+      "replayFidelity": "real-local-pg-and-real-readers",
+      "historyClosure": "OPEN",
+      "localStatus": "FIXED_LOCAL_REGRESSION_PASS_NOT_DEPLOYED",
+      "limitation": "只修读取投影与筛选，不写任务状态；采样时间跨请求漂移单独考虑。未部署。"
+    },
+    {
+      "id": "AW03",
+      "origin": "live-admin-read-20261026",
+      "behavior": "父回执排队而子图与作品已存在",
+      "suite": "admin-anomalies",
+      "replayFidelity": "observed-not-exact-replayed",
+      "historyClosure": "OPEN",
+      "localStatus": "SCANNER_FIX_RELATED_NOT_PROVEN_PER_INCIDENT",
+      "limitation": "不能仅凭作品存在直接把父任务标成功，仍须完成原合同与账务收尾。"
+    },
+    {
+      "id": "AW04",
+      "origin": "live-admin-read-20261026",
+      "behavior": "生成失败、长时间排队、结果未知、checkpoint未交付",
+      "suite": "admin-anomalies",
+      "replayFidelity": "observed-not-exact-replayed",
+      "historyClosure": "OPEN",
+      "localStatus": "TRIAGE_BACKLOG",
+      "limitation": "每案需保留原版本、租约、供应商和账务证据；外部故障及历史保全不计为已修复代码bug。"
+    },
+    {
+      "id": "AW05",
+      "origin": "live-admin-triage-20261026",
+      "behavior": "完成回执和历史记录清理共用事务，清理错误把已完成动作重新变成UNKNOWN并挡住后续收尾",
+      "suite": "admin-anomalies",
+      "replayFidelity": "real-local-pg-real-finish-and-background-wrapper-with-cleanup-faults",
+      "historyClosure": "OPEN",
+      "localStatus": "FIXED_LOCAL_REGRESSION_PASS_NOT_DEPLOYED",
+      "limitation": "本地复现清理故障链；现场已确认release连接池超时和任务UNKNOWN，但不将每条UNKNOWN的原始异常猜为清理错误。原UNKNOWN不自动清除。"
+    },
+    {
+      "id": "AW06",
+      "origin": "live-admin-triage-20261026",
+      "behavior": "业务lease领取后，绑定release活动异常发生在执行finally之前，自己领取的lease未释放",
+      "suite": "admin-anomalies",
+      "replayFidelity": "whole-source-VM-original-lease-and-competing-owner-fault-fixtures",
+      "historyClosure": "OPEN",
+      "localStatus": "FIXED_LOCAL_REGRESSION_PASS_NOT_DEPLOYED",
+      "limitation": "仅按自己的原token释放未开始执行的lease；不同owner的lease与原任务UNKNOWN均保留，不自动重放生成。"
+    },
+    {
+      "id": "AW07",
+      "origin": "live-admin-read-20261026",
+      "behavior": "巡检硬编码旧Web与OFFSET并发分页导致读错入口或重复/漏行，超时缺完整失败回执",
+      "suite": "admin-anomalies",
+      "replayFidelity": "actual-live-read-plus-native-python-collector-contract-tests",
+      "historyClosure": "OPEN",
+      "localStatus": "COLLECTOR_FIXED_AND_MANUAL_LIVE_READ_PASS",
+      "limitation": "固定nginx当前入口与选定主键分页，失败不报健康；逐页只读并非全局业务快照，人工首轮通过不冒充计划触发历史。"
+    }
+  ],
+  "triageBaselineCommit": "368c93e2343c57a330a0db6831ccbef01283ed6d"
+}

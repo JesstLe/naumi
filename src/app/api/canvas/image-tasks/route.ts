@@ -1,11 +1,10 @@
 import { canvasParameterError } from "@/lib/canvas/generation-parameters";
+import {withCreationRoute} from '@/lib/saas/creation-context';
 import {withBillingIntent} from "@/lib/billing/intent";
 import { NextResponse } from "next/server";
 
 import { authenticatedEmail } from "@/lib/request-auth";
 import { enqueueTextEditTask, listCanvasImageTasks, publicCanvasImageTask } from "@/lib/canvas-image-tasks";
-import { clientIp } from "@/lib/ip";
-import { rateLimit } from "@/lib/rate-limit";
 import { safeError } from "@/lib/api-error";
 import {billingErrorResponse} from "@/lib/billing/request";
 import {BillingError} from "@/lib/billing/types";
@@ -16,9 +15,6 @@ export const dynamic = "force-dynamic";
 async function createSubmission(request: Request) {
   const email = await authenticatedEmail(request);
   if (!email) return NextResponse.json({ error: "请先登录" }, { status: 401 });
-  if (!rateLimit(`canvas-image-task:${clientIp(request) || "0.0.0.0"}`, 20, 10 * 60 * 1000)) {
-    return NextResponse.json({ error: "图片编辑操作过于频繁，请稍后再试" }, { status: 429 });
-  }
   try {
     const body = await request.json();
     if (String(body?.kind || "text-edit") !== "text-edit") {
@@ -48,4 +44,4 @@ export async function GET(request: Request) {
   return NextResponse.json({ ok: true, tasks: tasks.map(publicCanvasImageTask) });
 }
 
-export async function POST(request:Request){const invalid = await canvasParameterError(request); if (invalid) return invalid; return withBillingIntent(request,()=>createSubmission(request));}
+export async function POST(request:Request){const invalid = await canvasParameterError(request); if (invalid) return invalid; return withCreationRoute(request,()=>withBillingIntent(request,()=>createSubmission(request)));}

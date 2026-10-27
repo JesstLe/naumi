@@ -97,7 +97,7 @@ PROOF_FIELDS = ['id', 'tick_id', 'call_id', 'output_index', 'run_id', 'node_id',
 
 def sql_frozen():
     fields = ','.join(literal(v) for v in FROZEN_FIELDS)
-    expression = f"COALESCE((SELECT jsonb_object_agg(k,v) FROM jsonb_each(j) e(k,v) WHERE k IN ({fields})),'{{}}'::jsonb)"
+    expression = f"COALESCE((SELECT jsonb_object_agg(k,j->k) FROM unnest(ARRAY[{fields}]::text[]) e(k) WHERE j ? k),'{{}}'::jsonb)"
     for field, excluded in [('payload', PAYLOAD_PROGRESS_FIELDS), ('parameters', PARAMETER_PROGRESS_FIELDS)]:
         drop = 'ARRAY[' + ','.join(literal(v) for v in excluded) + ']::text[]'
         value = f"CASE WHEN jsonb_typeof(j->{literal(field)})='object' THEN (j->{literal(field)}) - {drop} ELSE j->{literal(field)} END"
@@ -157,6 +157,89 @@ def selected_predicate(name, key, prior, roots=None):
     return selected
 
 
+# Discover the graph using narrow IDs/state, not base64 payloads or full receipts.
+# Catalog projection tolerates additive/older schemas; selected rows are still
+# read in full for their original immutable-field hashes in the same snapshot.
+GRAPH_FIELDS = ['id','key','tick_id','call_id','output_index','node_id','job_id','session_id','kind',
+    'account_key','state','status','phase','operation_id','upstream_id','task_id','run_id',
+    'ledger_id','batch_id','child_operation_id','account_id','parent_call_id','snapshot','payload']
+
+
+def graph_projection_sql(reg):
+    fields=','.join(literal(v) for v in GRAPH_FIELDS)
+    snapshot="jsonb_build_object('status',snapshot->'status','paidOperations',CASE WHEN jsonb_typeof(snapshot->'paidOperations')='object' THEN (SELECT COALESCE(jsonb_object_agg(k,null),'{}'::jsonb) FROM jsonb_object_keys(snapshot->'paidOperations') k) ELSE '{}'::jsonb END) AS snapshot"
+    payload="jsonb_build_object('callId',payload->'callId','operation',payload->'operation','context',jsonb_build_object('operationId',payload#>'{context,operationId}')) AS payload"
+    # Final selection only reads status and direct links. Paid-operation keys and
+    # payload links are needed by graph expansion, never by its final predicate.
+    selection_snapshot="jsonb_build_object('status',snapshot->'status') AS snapshot"
+    return f"SELECT string_agg(CASE WHEN attname='snapshot' THEN {literal(snapshot)} WHEN attname='payload' THEN {literal(payload)} ELSE quote_ident(attname) END,',' ORDER BY attnum) AS projection, string_agg(CASE WHEN attname='snapshot' THEN {literal(selection_snapshot)} WHEN attname='payload' THEN NULL ELSE quote_ident(attname) END,',' ORDER BY attnum) AS selection_projection FROM pg_attribute WHERE attrelid=to_regclass({literal(reg)}) AND attnum>0 AND NOT attisdropped AND attname IN ({fields})"
+
+
+def direct_key(key):
+    if key.startswith('composite:'):
+        return 'jsonb_build_array(' + ','.join('t.'+field+'::text' for field in key[10:].split(',')) + ')::text'
+    return 't.'+key+'::text'
+
+
+def image_job_native_proof_projection_sql(reg):
+    """Hash native frozen columns before constructing the small proof row.
+
+    A wide materialized row JSON makes every j->field copy/detoast its payload.
+    Catalog-selected native expressions preserve missing versus SQL-null fields
+    and exactly the sql_frozen normalization, without carrying payload into j.
+    """
+    frozen_fields = ','.join(literal(v) for v in set(FROZEN_FIELDS + ['parameters', 'plans']))
+    proof_fields = ','.join(literal(v) for v in PROOF_FIELDS)
+    cases = []
+    for name, excluded in [('payload', PAYLOAD_PROGRESS_FIELDS), ('parameters', PARAMETER_PROGRESS_FIELDS)]:
+        drop = 'ARRAY[' + ','.join(literal(v) for v in excluded) + ']::text[]'
+        value = f'COALESCE(to_jsonb("{name}"),\'null\'::jsonb)'
+        normalized = f"CASE WHEN jsonb_typeof({value})='object' THEN {value} - {drop} ELSE {value} END"
+        cases.append(f"WHEN attname={literal(name)} THEN {literal(normalized)}")
+    drop = 'ARRAY[' + ','.join(literal(v) for v in PLAN_PROGRESS_FIELDS) + ']::text[]'
+    value = 'COALESCE(to_jsonb("plans"),\'null\'::jsonb)'
+    plans = f"CASE WHEN jsonb_typeof({value})='array' THEN COALESCE((SELECT jsonb_agg(CASE WHEN jsonb_typeof(v)='object' THEN v - {drop} ELSE v END ORDER BY ordinal) FROM jsonb_array_elements({value}) WITH ORDINALITY e(v,ordinal)),'[]'::jsonb) ELSE {value} END"
+    cases.append(f"WHEN attname='plans' THEN {literal(plans)}")
+    snapshot = "jsonb_build_object('status',snapshot->'status','paidOperations',COALESCE((SELECT jsonb_object_agg(k,jsonb_build_object('model',v->'model','replayable',v->'replayable','gatewayIdentity',v->'gatewayIdentity')) FROM jsonb_each(CASE WHEN jsonb_typeof(snapshot->'paidOperations')='object' THEN snapshot->'paidOperations' ELSE '{}'::jsonb END)e(k,v)),'{}'::jsonb)) AS snapshot"
+    missing_snapshot = "jsonb_build_object('status',null,'paidOperations','{}'::jsonb) AS snapshot"
+    prefix = 'true AS "_preservationProof",encode(sha256(convert_to(jsonb_build_object('
+    suffix = ')::text,\'UTF8\')),\'hex\') AS "_frozenDigest",'
+    return (f"WITH cols AS (SELECT attname,attnum FROM pg_attribute WHERE attrelid=to_regclass({literal(reg)}) AND attnum>0 AND NOT attisdropped) "
+            f"SELECT COALESCE(string_agg(quote_ident(attname),',' ORDER BY attnum) FILTER (WHERE attname IN ({proof_fields})) || ',','') || {literal(prefix)} || "
+            f"COALESCE(string_agg(quote_literal(attname)||','||(CASE {' '.join(cases)} ELSE 'to_jsonb('||quote_ident(attname)||')' END),',' ORDER BY attnum) FILTER (WHERE attname IN ({frozen_fields})), '') || {literal(suffix)} || "
+            f"COALESCE(max(CASE WHEN attname='snapshot' THEN {literal(snapshot)} END),{literal(missing_snapshot)}) AS proof_projection FROM cols")
+
+
+def proof_projection_sql(reg):
+    if reg.rsplit('.', 1)[-1] == 'app_image_jobs':
+        return image_job_native_proof_projection_sql(reg)
+    fields=','.join(literal(v) for v in set(PROOF_FIELDS+FROZEN_FIELDS+['parameters','plans','snapshot']))
+    # The existing proof never retained output images or raw supplier receipts.
+    # Project its exact paid binding fields before row JSON construction so those
+    # large values are not copied into every proof-field lookup.
+    snapshot="jsonb_build_object('status',snapshot->'status','paidOperations',COALESCE((SELECT jsonb_object_agg(k,jsonb_build_object('model',v->'model','replayable',v->'replayable','gatewayIdentity',v->'gatewayIdentity')) FROM jsonb_each(CASE WHEN jsonb_typeof(snapshot->'paidOperations')='object' THEN snapshot->'paidOperations' ELSE '{}'::jsonb END)e(k,v)),'{}'::jsonb)) AS snapshot"
+    return f"SELECT string_agg(CASE WHEN attname='snapshot' THEN {literal(snapshot)} ELSE quote_ident(attname) END,',' ORDER BY attnum) AS proof_projection FROM pg_attribute WHERE attrelid=to_regclass({literal(reg)}) AND attnum>0 AND NOT attisdropped AND attname IN ({fields})"
+
+
+def image_job_chunked_proof_sql(index, reg, key, selected, active, row_limit):
+    """Bound hashing work per statement, not the total preservation coverage.
+
+    psql holds only bounded keys and small proof rows; every SELECT still uses
+    the caller's one read-only REPEATABLE READ transaction and timeout.
+    """
+    cap = 8 * 1024 * 1024
+    lines = [
+        f"WITH roots AS MATERIALIZED (SELECT jsonb_array_elements_text(:'materialized_roots_values'::jsonb) AS value), source AS MATERIALIZED (SELECT to_jsonb(t) AS j FROM (SELECT :table_{index}_selection_projection FROM {reg}) t), selected_keys AS MATERIALIZED (SELECT {sql_key(key)} AS key FROM source WHERE {selected}), matched_keys AS MATERIALIZED (SELECT {direct_key(key)} AS key FROM {reg} t WHERE {direct_key(key)} IN (SELECT key FROM selected_keys)), bounded_keys AS (SELECT DISTINCT key FROM matched_keys ORDER BY key LIMIT {row_limit + 1}) SELECT COALESCE((SELECT jsonb_agg(key ORDER BY key) FROM bounded_keys),'[]'::jsonb)::text AS keys, (SELECT count(*) FROM matched_keys) AS selected_count, (SELECT count(*) FROM source WHERE {active}) AS active_count \\gset image_proof_",
+        "\\set image_proof_rows '[]'", "\\set image_proof_bytes 0", "\\set image_proof_within_limit true",
+    ]
+    for offset in range(0, row_limit + 1, 256):
+        lines += ["\\if :image_proof_within_limit",
+            f"WITH chunk_keys AS MATERIALIZED (SELECT value FROM jsonb_array_elements_text(:'image_proof_keys'::jsonb) WITH ORDINALITY e(value,ordinal) WHERE ordinal>{offset} AND ordinal<={offset + 256}), chunk AS MATERIALIZED (SELECT to_jsonb(t) AS j FROM (SELECT :table_{index}_proof_projection FROM {reg}) t WHERE {direct_key(key)} IN (SELECT value FROM chunk_keys)), combined AS MATERIALIZED (SELECT j FROM jsonb_array_elements(:'image_proof_rows'::jsonb) e(j) UNION ALL SELECT j FROM chunk), bounded AS MATERIALIZED (SELECT j FROM combined ORDER BY {sql_key(key)} LIMIT {row_limit + 1}), measured AS (SELECT COALESCE(sum(octet_length(j::text)),0) AS bytes FROM bounded) SELECT CASE WHEN bytes<={cap} THEN COALESCE((SELECT jsonb_agg(j ORDER BY {sql_key(key)}) FROM bounded),'[]'::jsonb)::text ELSE '[]' END AS rows, bytes AS bytes, bytes<={cap} AS within_limit FROM measured \\gset image_proof_",
+            '\\endif']
+    lines.append(f"SELECT jsonb_build_object('kind','table','table','app_image_jobs','status',CASE WHEN NOT :'materialized_roots_within_limit'::boolean THEN 'unknown-root-limit' WHEN :'image_proof_within_limit'::boolean THEN 'observed' ELSE 'unknown-byte-limit' END,'selectedCount',:'image_proof_selected_count'::bigint,'activeCount',:'image_proof_active_count'::bigint,'rows',:'image_proof_rows'::jsonb,'allSummary',null::jsonb);")
+    return lines
+
+
 def build_sql(*, previous=None, schema='public', row_limit=1000, projection='full', statement_timeout_ms=5000):
     if not re.fullmatch('[a-z_][a-z0-9_]{0,62}', schema) or type(row_limit) is not int or not 1 <= row_limit <= 5000:
         raise ValueError('BOUNDED_SQL_SCOPE_REQUIRED')
@@ -177,33 +260,41 @@ def build_sql(*, previous=None, schema='public', row_limit=1000, projection='ful
     lines += ["\\set materialized_roots_values '[]'", "\\set materialized_roots_within_limit true"]
     for index, name in enumerate(KEYS):
         lines += [f"SELECT (to_regclass({literal(schema + '.' + name)}) IS NOT NULL) AS exists \\gset table_{index}_"]
+        lines += [f'\\if :table_{index}_exists', graph_projection_sql(schema+'.'+name)+f' \\gset table_{index}_', '\\endif']
+        if projection == 'proof' and name != 'app_ledger':
+            lines += [f'\\if :table_{index}_exists', proof_projection_sql(schema+'.'+name)+f' \\gset table_{index}_', '\\endif']
     for depth in range(4):
         for index, (name, (key, _)) in enumerate(SPECS.items()):
             selected = selected_predicate(name, key, prior, 'SELECT value FROM roots')
             ids = f"{sql_key(key)},j->>'operation_id',j->>'upstream_id',j->>'task_id',j->>'run_id',j->>'ledger_id',j->>'batch_id',j->>'child_operation_id',j->>'account_id',j->>'parent_call_id',j#>>'{{payload,callId}}',j#>>'{{payload,operation}}',j#>>'{{payload,context,operationId}}',regexp_replace(COALESCE(j->>'id',''),'^(imagegen-|gen-|suite-|aplus-)','')"
             paid_ids = "COALESCE((SELECT jsonb_agg(k) FROM jsonb_object_keys(CASE WHEN jsonb_typeof(j#>'{snapshot,paidOperations}')='object' THEN j#>'{snapshot,paidOperations}' ELSE '{}'::jsonb END) k),'[]'::jsonb)"
-            expansion = f"SELECT value FROM {schema}.{name} t CROSS JOIN LATERAL (SELECT to_jsonb(t) j) x CROSS JOIN LATERAL jsonb_array_elements_text(jsonb_build_array({ids}) || {paid_ids}) q(value) WHERE ({selected}) AND value IS NOT NULL AND value<>''"
+            expansion = f"SELECT value FROM source CROSS JOIN LATERAL jsonb_array_elements_text(jsonb_build_array({ids}) || {paid_ids}) q(value) WHERE ({selected}) AND value IS NOT NULL AND value<>''"
             lines += [f'\\if :table_{index}_exists', '\\if :materialized_roots_within_limit',
-                      f"WITH roots AS MATERIALIZED (SELECT jsonb_array_elements_text(:'materialized_roots_values'::jsonb) AS value), expanded AS MATERIALIZED ({expansion}), bounded_roots AS (SELECT value FROM roots UNION SELECT value FROM expanded LIMIT {root_limit + 1}) SELECT COALESCE(jsonb_agg(value ORDER BY value),'[]'::jsonb)::text AS values, count(*)<={root_limit} AS within_limit FROM bounded_roots \\gset materialized_roots_",
+                      f"WITH roots AS MATERIALIZED (SELECT jsonb_array_elements_text(:'materialized_roots_values'::jsonb) AS value), source AS MATERIALIZED (SELECT to_jsonb(t) AS j FROM (SELECT :table_{index}_projection FROM {schema}.{name}) t), expanded AS MATERIALIZED ({expansion}), bounded_roots AS (SELECT value FROM roots UNION SELECT value FROM expanded LIMIT {root_limit + 1}) SELECT COALESCE(jsonb_agg(value ORDER BY value),'[]'::jsonb)::text AS values, count(*)<={root_limit} AS within_limit FROM bounded_roots \\gset materialized_roots_",
                       '\\endif', '\\endif']
     for index, (name, key) in enumerate(KEYS.items()):
         reg = schema + '.' + name
         lines += [f"SELECT (to_regclass({literal(reg)}) IS NOT NULL) AS exists \\gset table_{index}_", f'\\if :table_{index}_exists']
         active = SPECS[name][1] if name in SPECS else 'false'
         selected = selected_predicate(name, key, prior, 'SELECT value FROM roots')
+        if projection == 'proof' and name == 'app_image_jobs':
+            lines += image_job_chunked_proof_sql(index, reg, key, selected, active, row_limit)
+            lines += ['\\else', "SELECT jsonb_build_object('kind','table','table','app_image_jobs','status','unknown-table-missing','rows','[]'::jsonb);", '\\endif']
+            continue
         leaf = "encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')"
         summary = "(SELECT jsonb_build_object('count',count(*),'sumA',COALESCE(sum(('x'||substr(" + leaf + ",1,16))::bit(64)::bigint::numeric),0)::text,'sumB',COALESCE(sum(('x'||substr(" + leaf + ",17,16))::bit(64)::bigint::numeric),0)::text,'algorithm','sha256-leaf-two-64bit-sums') FROM " + reg + " t)" if name in ['app_ledger', 'app_billing_operations'] else 'null::jsonb'
         output_row = 'j'
-        if projection == 'proof':
+        selected_table = f'(SELECT :table_{index}_proof_projection FROM {reg})' if projection == 'proof' and name != 'app_ledger' else reg
+        if projection == 'proof' and name != 'app_image_jobs':
             # Full immutable originals stay in the readable database backup.
             # This is bounded comparison evidence, not a restore/recovery payload.
             fields = ','.join(literal(v) for v in PROOF_FIELDS)
             frozen_part = sql_frozen()
-            output_row = f"COALESCE((SELECT jsonb_object_agg(k,v) FROM jsonb_each(j) e(k,v) WHERE k IN ({fields})),'{{}}'::jsonb) || jsonb_build_object('_preservationProof',true,'_frozenDigest',encode(sha256(convert_to(({frozen_part})::text,'UTF8')),'hex'),'snapshot',jsonb_build_object('status',j#>'{{snapshot,status}}','paidOperations',COALESCE((SELECT jsonb_object_agg(k,jsonb_build_object('model',v->'model','replayable',v->'replayable','gatewayIdentity',v->'gatewayIdentity')) FROM jsonb_each(CASE WHEN jsonb_typeof(j#>'{{snapshot,paidOperations}}')='object' THEN j#>'{{snapshot,paidOperations}}' ELSE '{{}}'::jsonb END) e(k,v)),'{{}}'::jsonb)))"
+            output_row = f"COALESCE((SELECT jsonb_object_agg(k,j->k) FROM unnest(ARRAY[{fields}]::text[]) e(k) WHERE j ? k),'{{}}'::jsonb) || jsonb_build_object('_preservationProof',true,'_frozenDigest',encode(sha256(convert_to(({frozen_part})::text,'UTF8')),'hex'),'snapshot',jsonb_build_object('status',j#>'{{snapshot,status}}','paidOperations',COALESCE((SELECT jsonb_object_agg(k,jsonb_build_object('model',v->'model','replayable',v->'replayable','gatewayIdentity',v->'gatewayIdentity')) FROM jsonb_each(CASE WHEN jsonb_typeof(j#>'{{snapshot,paidOperations}}')='object' THEN j#>'{{snapshot,paidOperations}}' ELSE '{{}}'::jsonb END) e(k,v)),'{{}}'::jsonb)))"
             if name == 'app_ledger':
                 output_row += " || jsonb_build_object('_ledgerRowSha256',encode(sha256(convert_to(j::text,'UTF8')),'hex'))"
         within = 'COALESCE((SELECT sum(octet_length(j::text)) FROM bounded),0)<=' + str(8*1024*1024 if projection == 'proof' else 524288)
-        lines += [f"WITH roots AS MATERIALIZED (SELECT jsonb_array_elements_text(:'materialized_roots_values'::jsonb) AS value), selected AS MATERIALIZED (SELECT {output_row} AS j FROM {reg} t CROSS JOIN LATERAL (SELECT to_jsonb(t) j) x WHERE {selected}), bounded AS (SELECT j FROM selected ORDER BY {sql_key(key)} LIMIT {row_limit + 1}) SELECT jsonb_build_object('kind','table','table',{literal(name)},'status',CASE WHEN NOT :'materialized_roots_within_limit'::boolean THEN 'unknown-root-limit' WHEN {within} THEN 'observed' ELSE 'unknown-byte-limit' END,'selectedCount',(SELECT count(*) FROM selected),'activeCount',(SELECT count(*) FROM {reg} t CROSS JOIN LATERAL (SELECT to_jsonb(t) j) x WHERE {active}),'rows',CASE WHEN {within} THEN COALESCE((SELECT jsonb_agg(j) FROM bounded),'[]'::jsonb) ELSE '[]'::jsonb END,'allSummary',{summary});",
+        lines += [f"WITH roots AS MATERIALIZED (SELECT jsonb_array_elements_text(:'materialized_roots_values'::jsonb) AS value), source AS MATERIALIZED (SELECT to_jsonb(t) AS j FROM (SELECT :table_{index}_selection_projection FROM {reg}) t), selected_keys AS MATERIALIZED (SELECT {sql_key(key)} AS key FROM source WHERE {selected}), selected_full AS MATERIALIZED (SELECT to_jsonb(t) AS j FROM {selected_table} t WHERE {direct_key(key)} IN (SELECT key FROM selected_keys)), selected AS MATERIALIZED (SELECT {output_row} AS j FROM selected_full), bounded AS (SELECT j FROM selected ORDER BY {sql_key(key)} LIMIT {row_limit + 1}) SELECT jsonb_build_object('kind','table','table',{literal(name)},'status',CASE WHEN NOT :'materialized_roots_within_limit'::boolean THEN 'unknown-root-limit' WHEN {within} THEN 'observed' ELSE 'unknown-byte-limit' END,'selectedCount',(SELECT count(*) FROM selected),'activeCount',(SELECT count(*) FROM source WHERE {active}),'rows',CASE WHEN {within} THEN COALESCE((SELECT jsonb_agg(j) FROM bounded),'[]'::jsonb) ELSE '[]'::jsonb END,'allSummary',{summary});",
                   '\\else', f"SELECT jsonb_build_object('kind','table','table',{literal(name)},'status','unknown-table-missing','rows','[]'::jsonb);", '\\endif']
     lines += ["SELECT jsonb_build_object('kind','end','database',current_database(),'readOnly',current_setting('transaction_read_only'),'snapshot',txid_current_snapshot()::text);", 'COMMIT;']
     return ('\n'.join(lines) + '\n').encode()

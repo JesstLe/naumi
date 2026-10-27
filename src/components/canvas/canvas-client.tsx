@@ -1,4 +1,5 @@
 "use client";
+import { updateAssistantTimeline, restoreAssistantTimeline, type AssistantTimelineTurn } from "@/lib/canvas/assistant-timeline";
 import { CachedImage } from "@/components/cached-image";
 import { browserImageArchive } from '@/lib/browser-image-archive';
 import { cachedImageBlob, imageCacheSource, ImageCacheDenied, readBrowserImage } from '@/lib/browser-image-cache';
@@ -25,13 +26,14 @@ import { stableArtworkPositions, canvasNodePosition, readPlacementCache, type Ca
 import { canvasTextEditPatch } from "@/lib/canvas/text-edit-history";
 import { smartLayout } from "@/lib/canvas/smart-layout";
 import { CanvasComposerShell, CanvasComposerFooter, CanvasComposerOptions } from "./composer-shell";
+import { CanvasPromptOptimizer } from "./prompt-optimizer";
 import { CanvasParameterPopover } from "./parameter-popover";
-import {submitCanvasImagegen} from "@/lib/imagegen/canvas-client";
+import {submitCanvasImagegen,resolveCanvasDetailFrame,completeCanvasImagegen} from "@/lib/imagegen/canvas-client";
+import {ImagegenPendingRecovery} from "./imagegen-pending-recovery";
 import {FrameRatioDialog,useCanvasFrameChoice} from "./frame-ratio-dialog";
-import {canvasReceipts,clearCanvasReceipt,moveCanvasReceipt} from "@/lib/imagegen/canvas-receipts";
-import {pollImagegen} from "@/lib/imagegen/client";
 import {imageOutputWarningText} from "@/lib/imagegen/output-advisory";
 import {VideoGenerationNode} from "./video/generation-node";
+import {generateCanvasVideoBatch,hasCanvasVideoBatch} from "@/lib/video/canvas-batch-client";
 import {VideoSettingsDialog,type VideoNodeDraft} from "./video/settings-dialog";
 import {VideoNodeToolbar} from "./video/node-toolbar";
 import {VideoResultDock} from "./video/result-dock";
@@ -45,15 +47,18 @@ import {videoHistoryDraft} from "@/lib/video/client-history";
 import {useVideoAssets,VideoAssetImportError} from "./video/use-video-assets";
 import {VideoHistoryPicker} from "./video/history-picker";
 import type {CanvasVideoNode} from "@/lib/canvas/video-node-schema";
-import {catalogCapability,reconcileVideoSettings,videoModeRoles,type VideoCatalogModel,type VideoInputChoice} from "@/lib/video/client-settings";
+import {catalogCapability,videoNodeCreationDefaults,videoModeRoles,type VideoCatalogModel,type VideoInputChoice} from "@/lib/video/client-settings";
 import {readVideoReceipt,prepareVideoReceipt,saveVideoReceipt,clearVideoReceipt} from "@/lib/video/canvas-receipts";
 import type {PublicVideoTaskView} from "@/lib/video/service";
 import type {PublicQuote} from "@/lib/billing/client";
 import { CanvasPerformanceProbe, recordCanvasNativeMove } from "./canvas-performance-probe";
 import {CanvasImage} from './canvas-image';
-import { classifyGenerationFailure, generationFailureBlocks, generationFailureMessage, generationFailureTitle, assertGenerationResultsPresent, type GenerationFailure } from '@/lib/canvas/generation-failure';
+import { classifyGenerationFailure, generationFailureMessage, generationFailureTitle, assertGenerationResultsPresent, type GenerationFailure } from '@/lib/canvas/generation-failure';
 import { ImagegenHttpError, ImagegenPreparationCancelled } from '@/lib/imagegen/http';
 import { useImageNodeDraft } from './use-image-node-draft';
+import { ImageReferenceComposer } from './image-reference-composer';
+import { resolveCanvasImageReferences, changeImageReferenceRole, imageReferenceManifest, inheritableImagePrompt, type CanvasImageReference, type ImageReferenceCandidate } from '@/lib/canvas/image-references';
+import { canvasReferenceManifestSchema, compileReferenceInstructions, referenceManifestError } from '@/lib/imagegen/reference-labels';
 import { imageDraftScope } from '@/lib/canvas/image-node-drafts';
 import { CanvasRenderLayerGuard } from './canvas-render-layer-guard';
 import { CanvasEdgeHoverHint, type CanvasEdgeHoverHandle } from './canvas-edge-hover-hint';
@@ -65,6 +70,8 @@ import { CanvasHelpDialog } from "./canvas-help-dialog";
 import { ContextMenuSurface, ContextMenuItem as Item } from "./context-menu-surface";
 import { selectionRunTargets, runSelectionBatch } from "@/lib/canvas/selection-run";
 import { BatchSelectionToolbar } from "./batch-selection-toolbar";
+import { TextImageGenerationDialog } from "./text-image-generation-dialog";
+import { buildTextImageRequests, type TextImageMode } from "@/lib/canvas/text-image-inputs";
 import { GenerationPlaceholder } from "./generation-placeholder";
 import { GenerationSubmitAction } from "./generation-submit-action";
 import { generationPlaceholderSize, generationPositionForTask, placeGenerationPreview, type GenerationStage } from "@/lib/canvas/generation-feedback";
@@ -183,13 +190,14 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { authHeader } from "@/lib/supabase";
+import {currentWorkspace,currentWorkspaceRevision} from '@/lib/saas/workspace-client';
 import { useAuth } from "@/lib/auth-context";
 import { useCanvasCredits } from "./use-canvas-credits";
 import { useAuthModal } from "@/lib/auth-modal-context";
 import { useI18n } from "@/lib/i18n/locale-context";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { cdnUrl, cdnThumb, onImgError } from "@/lib/cdn";
+import { cdnUrl, cdnThumb } from "@/lib/cdn";
 import { ImageLightbox } from "@/components/image-lightbox";
 import type { ComfyRunPayload, ComfyRunResult } from "@/components/canvas/canvas-comfy-dialog";
 import { BRAND, BRAND_CANVAS_LOGO } from "@/lib/brand";
@@ -235,9 +243,21 @@ import { useTextModel } from "@/lib/text-model-context";
 /** Supabase 模式补 Authorization；原生账号模式依靠同源 HttpOnly cookie。 */
 async function privateFetchRaw(input: RequestInfo | URL, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
+  const workspace=headers.get('x-naumi-workspace');
   const auth = await authHeader();
   for (const [key, value] of Object.entries(auth)) headers.set(key, value);
+  if(workspace)headers.set('x-naumi-workspace',workspace);
   return fetch(input, { ...init, headers });
+}
+async function optimizeCanvasPrompt(tool: "canvas-image" | "canvas-text", prompt: string, signal: AbortSignal) {
+  const workspace = currentWorkspace(), revision = currentWorkspaceRevision();
+  const auth = await authHeader();
+  signal.throwIfAborted();
+  if (currentWorkspaceRevision() !== revision) throw new Error("工作空间已切换，请重新优化");
+  const response = await fetch("/api/prompt-assist", { method: "POST", headers: { ...auth, "content-type": "application/json", "x-naumi-workspace": workspace }, body: JSON.stringify({ idea: prompt, mode: "optimize", tool }), signal });
+  const data = await readJsonSafe(response);
+  if (!response.ok || typeof data?.prompt !== "string") throw new Error(data?.error || "提示词优化失败，原文已保留");
+  return data.prompt as string;
 }
 // 横向链路布局(对齐原型 node-canvas-preview):深度→x 向右展开,同层兄弟→y 竖排。
 // 图片节点使用更清晰的工作尺寸，并按图片比例自适应；高分屏上保持可辨识。
@@ -255,7 +275,7 @@ const MAX_TOTAL_IMAGES = 16; // 节点图 + 追加参考图 合计上限
 const MAX_UPLOAD = 64 * 1024 * 1024;
 const MAX_GENERATION_COUNT = CANVAS_MAX_COUNT;
 type CanvasPrimaryTool = "move" | "marquee" | "hand";
-// 扩图可选目标比例(ratioTilesC 同款,去掉 auto 与极端档 2:1/1:2)
+// 扩图使用同一组比例选项，不包含自适应（必须指定外扩目标）。
 const EXPAND_RATIOS = CANVAS_RATIO_OPTIONS.filter(r => r.id !== "auto").map(r => r.id);
 // 扩图锚点九宫格(原图贴哪一侧,新内容补其余方向) + 提示文案
 const ANCHOR_GRID = ["nw", "n", "ne", "w", "center", "e", "sw", "s", "se"] as const;
@@ -387,7 +407,7 @@ const DETAIL_MODULE_ORDER = [
 
 type CanvasGenerationTask = {
   failure?: GenerationFailure;
-  onCheck?: () => Promise<void>;
+  onRetry?: () => unknown;
   stage?: GenerationStage;
   startedAt?: number;
   previewSize?: { width: number; height: number };
@@ -973,7 +993,7 @@ function PendNode({ data, selected }: NodeProps) {
     fileInfo?: string;
     generating?: boolean;
     generationFailure?: GenerationFailure;
-    onGenerationCheck?: () => Promise<void>;
+    onGenerationRetry?: () => unknown;
     generationStage?: GenerationStage;
     generationStartedAt?: number;
     generationSize?: { width: number; height: number };
@@ -1006,7 +1026,7 @@ function PendNode({ data, selected }: NodeProps) {
         )}
       >
         {d.generationFailure ? (
-          <GenerationPlaceholder failure={d.generationFailure} onCheck={d.onGenerationCheck} />
+          <GenerationPlaceholder failure={d.generationFailure} onRetry={d.onGenerationRetry} />
         ) : d.needsAttention ? (
           <div className="flex w-full flex-col items-center gap-2.5">
             <AlertTriangle className="h-6 w-6 text-[#b7791f]" />
@@ -1155,7 +1175,7 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
     date?: string;
     pending?: boolean;
     generationFailure?: GenerationFailure;
-    onGenerationCheck?: () => Promise<void>;
+    onGenerationRetry?: () => unknown;
     generationStage?: GenerationStage;
     generationStartedAt?: number;
     generationCount?: number;
@@ -1294,7 +1314,7 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
         )}
       >
         {d.pending ? (
-          <GenerationPlaceholder stage={d.generationStage} startedAt={d.generationStartedAt} count={d.generationCount} completed={d.generationCompleted} failure={d.generationFailure} onCheck={d.onGenerationCheck} />
+          <GenerationPlaceholder stage={d.generationStage} startedAt={d.generationStartedAt} count={d.generationCount} completed={d.generationCompleted} failure={d.generationFailure} onRetry={d.onGenerationRetry} />
         ) : d.videoUrl && d.category==="media" ? (
           <div className="flex h-full items-center justify-center p-3"><a className="nodrag nowheel nokey rounded-lg bg-current/5 px-3 py-2 text-xs" href={mediaDownloadHref(d.videoUrl,d.label)} download>下载 {d.label}</a></div>
         ) : d.videoUrl ? (
@@ -1308,7 +1328,7 @@ function ArtNode({ data, selected, id: nodeId }: NodeProps) {
               forceOriginal={forceOriginal || !!d.inspectOriginal}
               hasDimensions={!!d.intrinsicWidth && !!d.intrinsicHeight}
               decoding="async"
-              onError={event => { if(event.currentTarget.dataset.mediaVariant!=='original')setForceOriginal(true);else onImgError(event,d.image as string); }}
+              onError={event => { if(event.currentTarget.dataset.mediaVariant!=='original')setForceOriginal(true); }}
               alt={d.label}
               draggable={false}
               width={imageWidth}
@@ -1443,7 +1463,7 @@ function lineageChain(
 }
 
 // 画布助手的一轮对话(user/assistant 纯文本;assistant 内容可含 [[GEN]]…[[/GEN]] 生图块)
-type AssistantTurn = { id: string; role: "user" | "assistant"; content: string; artifacts?: {id:string;image:string;title:string}[] };
+type AssistantTurn = AssistantTimelineTurn;
 
 // 画布助手上下文:锚定节点 + 上游祖先(BFS 近者优先),最多 5 张(与后端 MAX_CONTEXT_IMAGES 对齐)
 function assistantContext(members: Artwork[], anchorId: string): Artwork[] {
@@ -1568,10 +1588,18 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const { can: canFeature } = useFeatureAccess();
   const billing=useBilling();
   async function privateFetch(input:RequestInfo|URL,init:RequestInit & { isCurrent?: () => boolean }={}){
+    const workspace=currentWorkspace(),projectContext=activeProjectRef.current?.key;
+    const capturedHeaders=new Headers(init.headers);capturedHeaders.set('x-naumi-workspace',workspace);if(projectContext&&projectContext!=='workspace')capturedHeaders.set('x-naumi-project-context',projectContext);init={...init,headers:capturedHeaders};
+    const assertCurrent=()=>{if(currentWorkspace()!==workspace||init.isCurrent&&!init.isCurrent())throw new ImagegenPreparationCancelled();};
+    assertCurrent();
     const path=String(input).split('?')[0];
     const features:Record<string,FeatureId>={"/api/generate-image":"canvas.image","/api/aplus":"image.aplus","/api/suite":"image.suite","/api/cutout":"tool.cutout","/api/canvas/image-tasks":"canvas.image","/api/canvas/expand":"canvas.expand","/api/canvas/text-edit":"canvas.text-edit","/api/canvas/annotate":"canvas.annotate","/api/canvas/text-generate":"canvas.text-generate","/api/canvas/assistant":"canvas.assistant","/api/canvas/ocr":"canvas.ocr","/api/video/generate":"video.generate"};
     if(init.method!=="POST"||!features[path])return privateFetchRaw(input,init);
     const form=init.body instanceof FormData?init.body:null;
+    if(path==="/api/aplus"&&form){
+      const account=canvasAccountRef.current,project=activeProjectRef.current?.key||null,epoch=canvasContextEpochRef.current;
+      await resolveCanvasDetailFrame(form,frameChoice.chooseFrame,()=>account===canvasAccountRef.current&&project===(activeProjectRef.current?.key||null)&&epoch===canvasContextEpochRef.current&&(init.isCurrent?.()??true));
+    }
     const body=form?Object.fromEntries(Array.from(form.entries()).filter((entry)=>typeof entry[1]==="string")):typeof init.body==="string"?JSON.parse(init.body):{};
     if(path==="/api/generate-image"&&form&&user&&body.ratiogen!=="1"&&(!body.userPrompt||String(body.userPrompt).trim()===String(body.prompt).trim())){
       const account=canvasAccountRef.current,project=activeProjectRef.current?.key||null,epoch=canvasContextEpochRef.current;
@@ -1579,6 +1607,16 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         isCurrent:()=>account===canvasAccountRef.current&&project===(activeProjectRef.current?.key||null)&&epoch===canvasContextEpochRef.current&&(init.isCurrent?.()??true)});
     }
     if (path === "/api/generate-image") {
+      if(form?.has("canvasReferences")) {
+        try {
+          const manifest=canvasReferenceManifestSchema.parse(JSON.parse(String(form.get("canvasReferences"))));
+          if(manifest.length!==form.getAll("image").length)throw new Error("参考图片顺序不一致，请重新选择");
+          body.prompt=compileReferenceInstructions(String(body.prompt||""),manifest);
+          form.set("prompt",body.prompt as string);form.delete("canvasReferences");delete body.canvasReferences;
+        } catch(error) {
+          throw new ImagegenHttpError(error instanceof Error?error.message:"参考图片信息无效",400,false);
+        }
+      }
       body.ratio = normalizeCanvasRatio(body.ratio);
       body.resolution = normalizeCanvasResolution(body.resolution);
       body.count = String(normalizeCanvasCount(body.count));
@@ -1593,10 +1631,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     const source=active?.members.find(art=>art.id===body.artworkId);
     const quantity=path==="/api/aplus"?Math.max(1,form?.getAll("module").length||body.modules?.length||1):path==="/api/suite"?(body.structure==="custom"?JSON.parse(String(body.shots||"[]")).length:13):Number(body.count||1);
     const headers=new Headers(init.headers);for(const [key,value] of Object.entries(await authHeader()))headers.set(key,value);
+    headers.set('x-naumi-workspace',workspace);
     if (body.quality) headers.set("x-naumi-image-quality", String(body.quality));
     headers.set("x-naumi-canvas","1");
     const feature=features[path],modelId=["/api/aplus","/api/suite"].includes(path)?body.modelId||body.model||genModel:adminConfiguredFeature(feature) ? undefined : featureModelManaged(feature) && !["image.generate","video.generate"].includes(feature) ? chosenFeatureModel(feature) : body.modelId||body.model||undefined;
-    return billing.quoteAndSubmit(path,{...init,headers},{canvas:true,feature,quantity,quality:String(body.quality||genQuality),resolution:String(body.resolution||source?.resolution||"1K"),modelId,providerId:body.providerId,ratio:body.ratio});
+    return billing.quoteAndSubmit(path,{...init,headers},{canvas:true,feature,quantity,quality:String(body.quality||genQuality),resolution:String(body.resolution||source?.resolution||"1K"),modelId,providerId:body.providerId,ratio:body.ratio},assertCurrent);
   }
   const { model: textModel, setModel: setTextModel } = useTextModel();
   const { user, ready, remaining, persistMode, applyServerUser, signOut } = useAuth();
@@ -1660,7 +1699,6 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     Record<string, { x: number; y: number }>
   >({});
   const generationOperationRef = useRef(new Set<string>());
-  const generationChecksRef = useRef(new Set<string>());
   const generationTaskSizeRef = useRef<Record<string, { width: number; height: number }>>({});
   // 仅"后台深链 ?node="进入时才自动平移聚焦;日常新建/上传/生成节点都不动画布
   const deepFocusRef = useRef(false);
@@ -1680,7 +1718,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const imageDraftArtwork = selectedPendId ? undefined : works?.find(art => art.id === selectedId);
   const imageDraft = useImageNodeDraft(
     imageDraftScope(user?.email, targetEmail, activeKey), imageDraftNodeId,
-    { prompt: imageDraftArtwork?.prompt || "", ratio: normalizeCanvasRatio(imageDraftArtwork?.ratio) }, readOnly
+    { prompt: inheritableImagePrompt(imageDraftArtwork?.prompt), ratio: "auto" }, readOnly
   );
   const { prompt: editPrompt, setPrompt: setEditPrompt, ratio: genRatio, setRatio: setGenRatio } = imageDraft;
   const [genModel, setGenModel] = useState("");
@@ -1759,7 +1797,10 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   }, [editPrompt]);
   // 追加参考图(与节点图一起参与图生图)
   const [extraFiles, setExtraFiles] = useState<File[]>([]);
+  const extraReferenceKeys = useRef(new WeakMap<File,string>());
+  const extraReferenceOwner = useRef<string | null>(null);
   const [extraPreviews, setExtraPreviews] = useState<string[]>([]);
+  const extraPreviewUrls = useRef(extraPreviews); extraPreviewUrls.current = extraPreviews;
   const extraInputRef = useRef<HTMLInputElement>(null);
   // 节点剪贴板(复制/粘贴节点)+ 上传作根节点的文件 input
   const nodeClipRef = useRef<Artwork | null>(null);
@@ -1918,7 +1959,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     fileInfo?: string;
     inputs: string[]; // 多输入:连进这个空白节点的源节点 id(生成时作参考图)
     generationFailure?: GenerationFailure;
-    onGenerationCheck?: () => Promise<void>;
+    onGenerationRetry?: () => unknown;
     generationStage?: GenerationStage;
     generationStartedAt?: number;
     generationSize?: { width: number; height: number };
@@ -2000,6 +2041,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const expandButtonRef = useRef<HTMLButtonElement>(null);
   const videoModelCatalog=useVideoCatalog({email:user?.email,ready,request:privateFetchRaw});
   const videoCatalog=videoModelCatalog.models;
+  const videoCreationCatalogRef=useRef(videoModelCatalog);videoCreationCatalogRef.current=videoModelCatalog;
+  const videoNodeCreatePending=useRef(false),[videoNodeCreateBusy,setVideoNodeCreateBusy]=useState(false);
+  const videoNodeCreationReady=!!videoNodeCreationDefaults(videoModelCatalog);
+  const videoNodeCreateDisabled=videoModelCatalog.loading||videoNodeCreateBusy;
+  const videoNodeCreateLabel=videoModelCatalog.loading?L("视频模型加载中…","Loading video models…"):videoNodeCreationReady?L("新增视频节点","Add video node"):L("重试视频模型","Retry video models");
   const [annotateArtwork, setAnnotateArtwork] = useState<Artwork | null>(null);
   // 画布助手:围绕选中节点+上游链的多轮对话,[[GEN]] 提示词可一键生图回画布
   const [assistantArtworkId, setAssistantArtworkId] = useState<string | null>(null);
@@ -2022,6 +2068,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const assistantSessionId = useRef(browserRandomUUID());
   const assistantLiveSessionId = useRef("");
   const [assistantError, setAssistantError] = useState<string | null>(null);
+  const [assistantContinueTurn, setAssistantContinueTurn] = useState<string | null>(null);
   const assistantRetry = useRef<{ input: string; anchorId: string; referencesKey: string; history: AssistantTurn[]; body: string } | null>(null);
   const assistantRequestEpoch = useRef(0);
   const { open: assistantOpen, focusInput: assistantFocusInput, disclose: discloseAssistant, suspend: suspendAssistant } = useCanvasAssistantDisclosure(user?.email);
@@ -2040,6 +2087,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     assistantUploadToken.current = null;
     setAssistantAttachments([]); setAssistantExcludedReferences([]); setAssistantUploading(false); setAssistantUploadError(null);
     setAssistantError(null);
+    setAssistantContinueTurn(null);
     setAssistantBusy(false);
     assistantRetry.current = null;
   }, [activeKey, user?.email]);
@@ -2385,7 +2433,17 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const [batchRunProgress, setBatchRunProgress] = useState({ completed: 0, total: 0 });
   const [assistBusy, setAssistBusy] = useState(false);
   const [productPicker, setProductPicker] = useState<{ textNodeIds: string[] } | null>(null);
-  const [genImageMenu, setGenImageMenu] = useState<{ textNodeIds: string[] } | null>(null);
+  const [genImageMenu, setGenImageMenu] = useState<{
+    textNodeIds: string[]; imageIds: string[]; drafts: Record<string, string>;
+    account: string; project: string; workspace: string; epoch: number; revision: number;
+  } | null>(null);
+  const textImageContextKey = JSON.stringify([canvasAccountRef.current, activeKey, currentWorkspace()]);
+  const textImageContextRef = useRef({key: textImageContextKey, revision: 0});
+  if (textImageContextRef.current.key !== textImageContextKey) {
+    textImageContextRef.current = {key: textImageContextKey, revision: textImageContextRef.current.revision + 1};
+  }
+  const textImageSubmittingRef = useRef(false);
+  const [textImageSubmitting, setTextImageSubmitting] = useState(false);
   // 居中确认弹框(替代浏览器原生 confirm,贴合站点配色)
   const [confirmModal, setConfirmModal] = useState<{
     title: string;
@@ -2395,12 +2453,12 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   } | null>(null);
 
   useEffect(() => {
-    return () => extraPreviews.forEach((u) => URL.revokeObjectURL(u));
-  }, [extraPreviews]);
+    return () => extraPreviewUrls.current.forEach((u) => URL.revokeObjectURL(u));
+  }, []);
 
   function pickExtra(list: FileList | null) {
     if (!list) return;
-    const room = MAX_TOTAL_IMAGES - 1 - extraFiles.length; // 减去节点图本身占 1
+    const room = MAX_TOTAL_IMAGES - visibleDockRefs.length - extraFiles.length;
     if (room <= 0) return;
     const nf: File[] = [];
     const np: string[] = [];
@@ -2409,9 +2467,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       if (!/^image\/(png|jpe?g|webp)$/.test(f.type)) continue;
       if (f.size > MAX_UPLOAD) continue;
       nf.push(f);
+      extraReferenceKeys.current.set(f, `upload:${browserRandomUUID()}`);
       np.push(URL.createObjectURL(f));
     }
     if (nf.length === 0) return;
+    extraReferenceOwner.current = imageDraft.key;
     setExtraFiles((prev) => [...prev, ...nf]);
     setExtraPreviews((prev) => [...prev, ...np]);
     if (extraInputRef.current) extraInputRef.current.value = "";
@@ -3097,30 +3157,6 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     [active, selectedId]
   );
 
-  // Restore only receipts present when this project opens; ordinary live submissions keep their existing placement flow.
-  useEffect(()=>{
-    if(!user||readOnly||works===null)return;
-    const owner=user.email,project=active?.key||"workspace",pending=canvasReceipts(sessionStorage,owner,project);
-    if(!pending.length)return;
-    let stopped=false,timer:ReturnType<typeof setTimeout>;
-    const sync=async()=>{for(const item of [...pending]){if(stopped)return;try{
-      if(generationOperationRef.current.has(item.receipt.nodeId))continue;
-      const result=await pollImagegen(item.receipt.id);if(stopped)return;
-      if(!["succeeded","failed","cancelled","needs_attention"].includes(result.status))continue;
-      if(result.status==="succeeded"&&!result.artifacts.length)throw new Error("结果暂未返回，请检查原任务");
-      let y=item.receipt.y;const fresh=result.artifacts.filter(a=>!worksRef.current?.some(w=>w.id===a.artworkId&&w.canvasX!=null&&w.canvasY!=null));
-      for(const a of fresh){const response=await privateFetchRaw("/api/artworks/position",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:a.artworkId,x:Math.round(item.receipt.x),y:Math.round(y)})});if(!response.ok)throw new Error("恢复结果位置保存失败");y+=a.height+NODE_LABEL_H+24;}
-      if(result.artifacts.length){const ids=result.artifacts.map(a=>a.artworkId),merged=await mergeWorks(ids);if(stopped)return;assertGenerationResultsPresent(ids,merged);if(fresh.length)pushAddUndoMany(fresh.map(a=>a.artworkId),merged);}
-      if(result.error)flashTip(result.error.message);
-      else {const warning=imageOutputWarningText(result.warnings);if(warning)flashTip(warning);}
-      if(result.status!=="needs_attention")clearCanvasReceipt(sessionStorage,item.key,item.receipt.id);
-      pending.splice(pending.indexOf(item),1);
-    }catch{/* Retain the ID across transient read failures; no POST is issued by recovery. */}}
-    if(!stopped&&pending.length)timer=setTimeout(sync,3000);};void sync();return()=>{stopped=true;clearTimeout(timer);};
-  },[user?.email,active?.key,readOnly,works===null]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  function completeCanvasReceipt(jobId:string){if(!user||!jobId.startsWith("imagegen-"))return;for(const item of canvasReceipts(sessionStorage,user.email,active?.key||"workspace"))if(`imagegen-${item.receipt.id}`===jobId)clearCanvasReceipt(sessionStorage,item.key,item.receipt.id);}
-
   // 页面刷新/关闭后恢复画布视频任务：运行中恢复占位节点，后台完成后自动并回作品树。
   useEffect(() => {
     if (!user || !active) return;
@@ -3441,18 +3477,15 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
 
   const selectedGenerating = !!selectedId &&
     generationTasks.some(
-      (task) => (!task.failure || generationFailureBlocks(task.failure)) && (
+      (task) => !task.failure && (
         task.sourceId === selectedId ||
         task.operationKey === `node:${selectedId}` ||
         task.operationKey === `retry:${selectedId}`)
-    ) || (!!selectedId && pendNodes.some(node => (node.generating || generationFailureBlocks(node.generationFailure)) && node.operationKey === `node:${selectedId}`));
-  const selectedGenerationReview = generationTasks.find(task => generationFailureBlocks(task.failure) &&
-    (task.sourceId === selectedId || task.operationKey === `node:${selectedId}` || task.operationKey === `retry:${selectedId}`));
-  const selectedGenerationPendReview = pendNodes.find(node => generationFailureBlocks(node.generationFailure) && node.operationKey === `node:${selectedId}`);
-  const selectedGenerationFailure = selectedGenerationReview?.failure || selectedGenerationPendReview?.generationFailure;
-  const selectedGenerationCheck = selectedGenerationReview?.onCheck || selectedGenerationPendReview?.onGenerationCheck;
-  // dock 的默认引用图就是当前节点本身：节点链表达真实执行顺序，下一节点应基于当前结果继续。
-  // 若要否定当前结果并从原输入重做，使用显式“重做此图”动作生成同级新版本。
+    ) || (!!selectedId && pendNodes.some(node => node.generating && !node.generationFailure && node.parentId === selectedId));
+  const selectedGenerationFailure = generationTasks.find(task => task.failure && task.sourceId === selectedId)?.failure
+    || pendNodes.find(node => node.generationFailure && node.parentId === selectedId)?.generationFailure;
+  // dock 显示显式连线输入和当前节点；隐藏的项目父节点不自动成为参考图。
+  // “重做”生成同级新版本，但仍只使用创作栏中当前可见的图片，不暗加历史输入。
   const dockReferenceState = useMemo(() => {
     try { return { references: canvasGenerationReferences(selected, active?.members ?? []), error: "" }; }
     catch(error) { return { references: selected ? [selected] : [], error: error instanceof Error ? error.message : "参考图尚未同步" }; }
@@ -3460,9 +3493,10 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const dockRefs = dockReferenceState.references;
   // 用户可在 dock 里"×"掉自动引用图(改用自己上传的);hiddenRefIds 随选中切换清空
   const [hiddenRefIds, setHiddenRefIds] = useState<string[]>([]);
+  const hiddenReferenceOwner = useRef<string | null>(null);
   const visibleDockRefs = useMemo(
-    () => dockRefs.filter((r) => !hiddenRefIds.includes(r.id)),
-    [dockRefs, hiddenRefIds]
+    () => dockRefs.filter((r) => hiddenReferenceOwner.current !== imageDraft.key || !hiddenRefIds.includes(r.id)),
+    [dockRefs, hiddenRefIds, imageDraft.key]
   );
   const selectedPend = useMemo(
     () => pendNodes.find((p) => p.id === selectedPendId) ?? null,
@@ -3542,6 +3576,39 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     [selectedPend, active]
   );
 
+  const imageReferenceState = useMemo(() => {
+    const arts = selectedPend ? pendInputArts : visibleDockRefs;
+    const candidates: ImageReferenceCandidate[] = arts.map(art => ({ key: `node:${art.id}`, sourceNodeId: art.id, title: art.title || L("图片节点", "Image node"), url: art.image }));
+    if (!selectedPend && extraReferenceOwner.current === imageDraft.key) extraFiles.forEach((file, index) => {
+      const key = extraReferenceKeys.current.get(file);
+      if (key) candidates.push({ key, title: file.name, url: extraPreviews[index] || "", file });
+    });
+    return resolveCanvasImageReferences(candidates, imageDraft.referenceBindings);
+  }, [selectedPend, pendInputArts, visibleDockRefs, extraFiles, extraPreviews, imageDraft.referenceBindings, imageDraft.key]);
+  const composerReferences = imageReferenceState.references;
+  useEffect(() => {
+    if (JSON.stringify(imageReferenceState.bindings) !== JSON.stringify(imageDraft.referenceBindings || [])) imageDraft.setReferenceBindings(imageReferenceState.bindings);
+  }, [imageDraft.key, imageReferenceState.bindings, imageDraft.referenceBindings]);
+  const referenceError = referenceManifestError(editPrompt, imageReferenceManifest(composerReferences));
+  function removeComposerReference(ref: CanvasImageReference) {
+    if (selectedPend) setPendNodes(nodes => nodes.map(node => node.id === selectedPend.id ? { ...node, inputs: node.inputs.filter(id => id !== ref.sourceNodeId) } : node));
+    else if (ref.file) removeExtra(extraFiles.indexOf(ref.file));
+    else if (ref.sourceNodeId) { hiddenReferenceOwner.current=imageDraft.key; setHiddenRefIds(ids => [...ids, ref.sourceNodeId!]); }
+  }
+  function locateComposerReference(id: string) {
+    void rfRef.current?.fitView({ nodes: [{ id }], padding: 0.8, duration: 240, maxZoom: 1 });
+  }
+  async function appendComposerReferences(form: FormData, refs: CanvasImageReference[]) {
+    for (const ref of refs) {
+      if (ref.file) form.append("image", ref.file);
+      else {
+        const blob = await readBrowserImage(ref.url);
+        form.append("image", new File([blob], `ref-${ref.number}.png`, { type: blob.type || "image/png" }));
+      }
+    }
+    form.set("canvasReferences", JSON.stringify(imageReferenceManifest(refs)));
+  }
+
   // 生成中:在选中节点下方临时插入"生成中"占位节点;
   // 选中时:整条血缘链路点亮(蓝色流光),其余节点/连线变暗。
   const { displayNodes, displayEdges } = useMemo<{
@@ -3564,7 +3631,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           style: previewSize,
           data: { id: task.id, pending: true, label: task.failure ? generationFailureTitle(task.failure, locale === "en") : task.label, lightCanvas, ...previewSize,
             generationStage: task.stage, generationStartedAt: task.startedAt,
-            generationCount: task.count, generationCompleted: task.completed, generationFailure: task.failure, onGenerationCheck: task.onCheck },
+            generationCount: task.count, generationCompleted: task.completed, generationFailure: task.failure, onGenerationRetry: task.onRetry },
           selectable: false,
           draggable: true,
         },
@@ -3634,7 +3701,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           fileInfo: p.fileInfo,
           generating: p.generating,
           generationFailure: p.generationFailure,
-          onGenerationCheck: p.onGenerationCheck,
+          onGenerationRetry: p.onGenerationRetry || (() => void generatePend({pend:p})),
           generationStage: p.generationStage,
           generationStartedAt: p.generationStartedAt,
           generationSize: p.generationSize,
@@ -3794,7 +3861,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     const finalNodes = displayNodes.map(node => node.type === "art" && !node.data.videoUrl && !node.data.pending ? {
       ...node, data: { ...node.data, onCutout: (id: string) => { const art = worksRef.current?.find(item => item.id === id); if(art)void runCutout(art); },
         cutoutBusy: pendNodes.some(pend => pend.operationKey === `node:${node.id}` && pend.generating && !pend.generationFailure) || generationTasks.some(task => task.sourceId === node.id && !task.failure),
-        cutoutBlocked: !cutoutCatalog || !!cutoutCatalogError || cutoutCatalog.available === false || generationOperationRef.current.has(`node:${node.id}`) || pendNodes.some(pend => pend.operationKey === `node:${node.id}` && generationFailureBlocks(pend.generationFailure)) || generationTasks.some(task => task.sourceId === node.id && generationFailureBlocks(task.failure)) }
+        cutoutBlocked: !cutoutCatalog || !!cutoutCatalogError || cutoutCatalog.available === false || generationOperationRef.current.has(`node:${node.id}`) }
     } : node).filter((n) =>
       nSeen.has(n.id) ? false : (nSeen.add(n.id), true)
     );
@@ -4209,7 +4276,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     setRatioMenuOpen(false);
     setGenError(null);
     setExtraFiles([]);
-    setExtraPreviews([]);
+    setExtraPreviews(urls => { urls.forEach(url => URL.revokeObjectURL(url)); return []; });
     setHiddenRefIds([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imageDraft.key, selected?.id, selectedPendId, activeKey, readOnly]);
@@ -4229,8 +4296,10 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   }, [selectedText?.id]);
 
   // 整表重拉(仅初次加载 / 兜底用)。日常增删改用下面的局部更新,省 egress。
-  async function refetchWorks(): Promise<Artwork[]> {
+  async function refetchWorks(isCurrent:()=>boolean=()=>true): Promise<Artwork[]> {
     const account=canvasAccountRef.current;
+    const current=()=>account===canvasAccountRef.current&&isCurrent();
+    if(!current())return [];
     const em = targetEmail || user?.email;
     if (!em) return works ?? [];
     try {
@@ -4238,19 +4307,21 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         headers: await authHeader(), cache: "no-store",
       });
       const d = await expectJsonOk(r, t("canvas.importSyncFailed"));
-      if(account!==canvasAccountRef.current)return [];
+      if(!current())return [];
       const arr = (d?.artworks ?? []) as Artwork[];
-      setWorks(arr);
-      return arr;
+      setWorks(previous=>current()?arr:previous);
+      return current()?arr:[];
     } catch {
-      return works ?? [];
+      return current()?works??[]:[];
     }
   }
 
   // 只补指定 id 的几行(创建/连线后):取代整表重拉。返回更新后的 works(供调用方用)。
   // 失败时兜底走整表重拉,保证数据最终一致。
-  async function mergeWorks(ids: string[]): Promise<Artwork[]> {
+  async function mergeWorks(ids: string[],isCurrent:()=>boolean=()=>true): Promise<Artwork[]> {
     const account=canvasAccountRef.current;
+    const currentScope=()=>account===canvasAccountRef.current&&isCurrent();
+    if(!currentScope())return [];
     const em = targetEmail || user?.email;
     const valid = ids.filter(Boolean);
     if (!em || valid.length === 0) return works ?? [];
@@ -4263,24 +4334,25 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         { cache: "no-store" }
       );
       const d = await expectJsonOk(r, t("canvas.genFail"));
-      if(account!==canvasAccountRef.current)return [];
+      if(!currentScope())return [];
       const fetched = (d?.artworks ?? []) as Artwork[];
-      if (fetched.length === 0) return refetchWorks();
+      if (fetched.length === 0) return refetchWorks(currentScope);
       const snapshot = new Map((worksRef.current ?? []).map(art => [art.id, art]));
       for (const art of fetched) snapshot.set(art.id, art);
       const merged = Array.from(snapshot.values()).sort((a,b)=>(b.createdAt||"").localeCompare(a.createdAt||""));
       setWorks((current) => {
+        if(!currentScope())return current;
         const map = new Map((current ?? []).map((w) => [w.id, w]));
         for (const a of fetched) map.set(a.id, a);
         return Array.from(map.values()).sort((a, b) =>
           (b.createdAt || "").localeCompare(a.createdAt || "")
         );
       });
-      return merged;
+      return currentScope()?merged:[];
     } catch {
       // 单行补取失败 → 兜底整表重拉,确保不漏数据
-      if(account!==canvasAccountRef.current)return [];
-      return refetchWorks();
+      if(!currentScope())return [];
+      return refetchWorks(currentScope);
     }
   }
 
@@ -4369,78 +4441,6 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     else if (id.startsWith("pend-")) pendNodesRef.current = pendNodesRef.current.map(node => node.id === id ? { ...node, ...position } : node);
     const retained = editTaskStateRef.current.get(id);
     if (retained) editTaskStateRef.current.set(id, { ...retained, node: { ...retained.node, ...position } });
-    if (!saveReceipt || !user) return;
-    try { moveCanvasReceipt(sessionStorage, user.email, active?.key || "workspace", operationKey || task?.operationKey || `pend:${id}`, position); } catch { /* best effort, no resubmission */ }
-  }
-
-  async function checkGenerationReceipt(context: {
-    jobId: string; taskId?: string; pendId?: string; sourceId?: string; operationKey: string;
-    position: { x: number; y: number }; account: string; project: string | null; endpoint?: "aplus";
-  }) {
-    const current = () => context.account === canvasAccountRef.current && context.project === (activeProjectRef.current?.key || null);
-    if (!current() || generationChecksRef.current.has(context.jobId)) return;
-    generationChecksRef.current.add(context.jobId);
-    const show = (failure: GenerationFailure) => {
-      if (!current()) return;
-      if (context.pendId ? selectedPendIdRef.current === context.pendId : selectedIdRef.current === context.sourceId) setGenError(generationFailureMessage(failure));
-      setGenerationTasks(tasks => tasks.map(task => task.id === context.taskId ? { ...task, failure } : task));
-      setPendNodes(nodes => nodes.map(node => node.id === context.pendId ? { ...node, generationFailure: failure, generating: false } : node));
-      if (!generationFailureBlocks(failure)) generationOperationRef.current.delete(context.operationKey);
-    };
-    try {
-      const response = await fetch(`/api/${context.endpoint || "generate-image"}?job=${encodeURIComponent(context.jobId)}`, { cache: "no-store", headers: await authHeader(), signal: AbortSignal.timeout(20_000) });
-      let result = await readJsonSafe(response);
-      if (context.endpoint === "aplus") result.images = (result.shots || []).filter((shot: {status?: string;id?: string;url?: string}) => shot.status === "done" && shot.id && shot.url);
-      if (!current()) return;
-      if (!response.ok) throw new Error(result.error || "任务状态暂未读取到，请稍后检查");
-      if(result.recoveryAvailable&&context.jobId.startsWith("imagegen-")&&current()){
-        const restored=await privateFetchRaw("/api/imagegen/recover-delivery",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({operationId:context.jobId.slice(9)}),signal:AbortSignal.timeout(30_000)});
-        await expectJsonOk(restored,"原结果恢复未完成，请稍后检查");
-        if(!current())return;
-        const refreshed=await fetch(`/api/generate-image?job=${encodeURIComponent(context.jobId)}`,{cache:"no-store",headers:await authHeader(),signal:AbortSignal.timeout(20_000)});
-        result=await readJsonSafe(refreshed);if(!refreshed.ok)throw new Error("原任务状态暂未读取到，请稍后检查");
-        if(!current())return;
-      }
-      if (result.user) applyServerUser(result.user);
-      if (result.status === "done" || result.status === "error" && result.images?.some((image: {id?: string;url?: string}) => image.id && image.url)) {
-        const images = (result.images || []).filter((image: {id?: string;url?: string}) => image.id && image.url) as GeneratedResult[];
-        const live = context.pendId ? rfRef.current?.getNode(context.pendId)?.position : context.taskId ? generationTaskPosRef.current[context.taskId] : undefined;
-        const position = live || context.position;
-        let y = position.y;
-        for (const image of images) {
-          if (!current()) return;
-          const save = await privateFetchRaw("/api/artworks/position", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: image.id, x: Math.round(position.x), y: Math.round(y) }) });
-          await expectJsonOk(save, t("canvas.saveFailed")); y += (image.height || 110) + NODE_LABEL_H + 24;
-        }
-        if (!current()) return;
-        const ids = images.map(image => image.id), fresh = await mergeWorks(ids);
-        if (!current()) return;
-        assertGenerationResultsPresent(ids, fresh);
-        if (context.pendId && !context.project && selectedPendIdRef.current === context.pendId) pendingNodeRef.current = ids[0];
-        const newlyLoaded = ids.filter(id => !worksRef.current?.some(art => art.id === id));
-        if (newlyLoaded.length) pushAddUndoMany(newlyLoaded, fresh);
-        if (result.status === "error") {
-          const uncertain = result.reviewRequired || result.operationStatus === "needs_attention";
-          show({ kind: uncertain ? "uncertain" : "failed", message: result.error || "部分结果已保留，请检查本次任务", jobId: context.jobId });
-          if (!uncertain) completeCanvasReceipt(context.jobId);
-          return;
-        }
-        completeCanvasReceipt(context.jobId);
-        const warning=imageOutputWarningText(result.warnings);if(warning)flashTip(warning);
-        if (context.pendId ? selectedPendIdRef.current === context.pendId : selectedIdRef.current === context.sourceId) setGenError(null);
-        setGenerationTasks(tasks => tasks.filter(task => task.id !== context.taskId));
-        setPendNodes(nodes => nodes.filter(node => node.id !== context.pendId));
-        setSelectedPendId(id => id === context.pendId ? null : id);
-        generationOperationRef.current.delete(context.operationKey);
-        if (context.taskId) { delete generationTaskPosRef.current[context.taskId]; delete generationTaskSizeRef.current[context.taskId]; }
-      } else if (result.status === "error" && !result.reviewRequired && result.operationStatus !== "needs_attention") {
-        show({ kind: "failed", message: result.error || "本次生成未完成，提示词已保留", jobId: context.jobId });
-        completeCanvasReceipt(context.jobId);
-      } else show({ kind: "uncertain", message: result.error || "原任务仍在处理中，请稍后再次检查", jobId: context.jobId });
-    } catch (error) {
-      show({ kind: "uncertain", message: error instanceof Error && ["TimeoutError","AbortError"].includes(error.name)
-        ? "检查超时，原任务已保留，可稍后再次检查" : error instanceof Error ? error.message : "任务状态暂未读取到，请稍后检查", jobId: context.jobId });
-    } finally { generationChecksRef.current.delete(context.jobId); }
   }
 
   async function runGen(
@@ -4457,6 +4457,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       baseFile?: File; // 指定底图(用户在 dock 删掉自动引用图、改用自己上传的)
       // dock 里的全部引用图 URL(多图合成时一起送;第一张=主底图,其余=附加参考图)。
       refUrls?: string[];
+      referenceInputs?: CanvasImageReference[];
       // 血缘父覆盖:默认挂在 source 下;多图引用时把它设成"选中节点",新图落在选中节点下方。
       parentId?: string;
       parentIds?: string[];
@@ -4489,13 +4490,13 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
             (opts?.taskOffset ?? siblingTaskCount) * (previewSize.height + NODE_LABEL_H + 24),
         }
       : { x: 0, y: 0 };
-    const replacedFailures = generationTasks.filter(task => task.operationKey === operationKey && task.failure && !generationFailureBlocks(task.failure));
+    const replacedFailures = generationTasks.filter(task => task.operationKey === operationKey && task.failure);
     const lastFailure = replacedFailures[replacedFailures.length - 1];
     const retryPosition = lastFailure ? generationTaskPosRef.current[lastFailure.id] || lastFailure.position : undefined;
     for (const failed of replacedFailures) { delete generationTaskPosRef.current[failed.id]; delete generationTaskSizeRef.current[failed.id]; }
     const taskPosition = reserveGenerationPosition(taskId, preferredPosition, previewSize, retryPosition);
     setGenerationTasks((current) => [
-      ...current.filter(task => !(task.operationKey === operationKey && task.failure && !generationFailureBlocks(task.failure))),
+      ...current.filter(task => !(task.operationKey === operationKey && task.failure)),
       {
         id: taskId,
         operationKey,
@@ -4509,6 +4510,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     let attempted = false, terminal = false, jobId: string | undefined, resultIds: string[] = [];
     let failure: GenerationFailure | undefined;
     const requestAccount = canvasAccountRef.current, requestProject = activeProjectRef.current?.key || null;
+    const requestWorkspace = currentWorkspace(), requestOwner = user.email.toLowerCase();
+    const requestEpoch = canvasContextEpochRef.current;
+    const current = () => requestAccount === canvasAccountRef.current && requestProject === (activeProjectRef.current?.key || null) && requestEpoch === canvasContextEpochRef.current && currentWorkspace() === requestWorkspace && (opts?.isCurrent?.() ?? true);
     try {
       // 下载一张图为 File(底图/参考图统一走 /api/download 代理)
       const dlFile = async (url: string, name: string): Promise<File> => {
@@ -4520,7 +4524,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       // 这样从"多图合成节点"再生成时,两张原始输入都会被引用,不会丢图。
       const refUrls = (opts?.refUrls ?? []).filter(Boolean);
       const refFiles: File[] = [];
-      if (opts?.baseFile) {
+      if (opts?.referenceInputs) {
+        // Explicit references are appended below in their displayed order.
+      } else if (opts?.baseFile) {
         refFiles.push(opts.baseFile);
       } else if (refUrls.length) {
         for (let i = 0; i < refUrls.length; i++) {
@@ -4534,7 +4540,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       fd.set("imagegenNodeId",operationKey);fd.set("imagegenNodeX",String(taskPosition.x));fd.set("imagegenNodeY",String(taskPosition.y));
       if (opts?.userPrompt?.trim()) fd.append("userPrompt", opts.userPrompt.trim());
       fd.append("category", source.category || "main");
-      const requestedRatio = normalizeCanvasRatio(opts?.ratio || source.ratio);
+      const requestedRatio = normalizeCanvasRatio(opts?.ratio || "auto");
       fd.append("ratio", requestedRatio);
 
       fd.append("resolution", normalizeCanvasResolution(opts?.resolution || source.resolution));
@@ -4554,37 +4560,43 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       fd.append("parentIds", JSON.stringify(opts?.parentIds ?? []));
       fd.append("origin", "canvas"); // 画布里产出 → 永远留画布(见 projects 过滤)
       // 第一张=主底图,其后是其余引用图 + 用户追加的参考图
-      refFiles.forEach((f) => fd.append("image", f));
-      (opts?.extra ?? []).forEach((f) => fd.append("image", f));
-      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      if (opts?.referenceInputs) await appendComposerReferences(fd, opts.referenceInputs);
+      else {
+        refFiles.forEach((f) => fd.append("image", f));
+        (opts?.extra ?? []).forEach((f) => fd.append("image", f));
+      }
+      if (!current()) return [];
       attempted = true;
       const startRes = await privateFetch("/api/generate-image", {
         method: "POST",
         headers: await authHeader(),
-        body: fd, isCurrent: opts?.isCurrent,
+        body: fd, isCurrent: current,
       });
       const start = await readJsonSafe(startRes);
       if (!startRes.ok) throw new ImagegenHttpError(start.error || t("canvas.genFail"), startRes.status, start.accepted === false || [400,401,403,409,413,422,429].includes(startRes.status) ? false : undefined);
       jobId = start.jobId;
       if (!jobId) throw new Error(t("canvas.genFail"));
-      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      if (!current()) return [];
       rememberGenerationDrag(taskId, generationTaskPosRef.current[taskId] ?? taskPosition, true, operationKey);
       setGenerationTasks(current => current.map(task => task.id === taskId ? { ...task, stage: "generating" } : task));
-      let deadline = Date.now() + 6 * 60 * 1000;
+      const deadline = Date.now() + 6 * 60 * 1000;
       let newIds: string[] = [];
       let generated: GeneratedResult[] = [];
       for (;;) {
         await new Promise((r) => setTimeout(r, 2500));
         if (Date.now() > deadline) throw new Error(t("canvas.genFail"));
+        const pollHeaders = new Headers(await authHeader());pollHeaders.set('x-naumi-workspace',requestWorkspace);
+        if(requestProject&&requestProject!=="workspace")pollHeaders.set('x-naumi-project-context',requestProject);else pollHeaders.delete('x-naumi-project-context');
+        if (!current()) return [];
         const pr = await fetch(
           `/api/generate-image?job=${encodeURIComponent(jobId)}`,
-          { cache: "no-store", headers: await authHeader() }
+          { cache: "no-store", headers: pollHeaders }
         );
         const pj = await readJsonSafe(pr);
-        if (opts?.isCurrent && !opts.isCurrent()) return [];
+        if (!current()) return [];
         if (pr.ok && pj.user) applyServerUser(pj.user);
         if (!pr.ok) throw new Error(pj.error || t("canvas.genFail"));
-        if(pj.status==="pending"){const queued=pj.operationStatus==="queued";if(queued)deadline=Date.now()+6*60*1000;setGenerationTasks(current=>current.map(task=>task.id===taskId?{...task,stage:queued?"queued":"generating"}:task));}
+        if(pj.status==="pending")setGenerationTasks(current=>current.map(task=>task.id===taskId?{...task,stage:"generating"}:task));
         if (pj.status === "done") {
           const warning=imageOutputWarningText(pj.warnings);if(warning)flashTip(warning);
           setGenerationTasks(current => current.map(task => task.id === taskId ? { ...task, stage: "saving" } : task));
@@ -4603,14 +4615,13 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         if (pj.status === "error") {
           terminal = !pj.reviewRequired && pj.operationStatus !== "needs_attention";
           resultIds = (pj.images || []).filter((image: { id?: string; url?: string }) => image.id && image.url).map((image: { id: string }) => image.id);
-          if((pj.operationStatus==="failed"||pj.operationStatus==="cancelled")&&!resultIds.length)completeCanvasReceipt(jobId);
           throw new Error(pj.error || t("canvas.genFail"));
         }
       }
       // 引用和提示词属于当前草稿，后台任务完成不清理它们。
       // 把新节点落到"生成中占位"所在的位置(源节点右侧,或用户拖动后的位置),
       // 这样生成完成后不会跳到自动布局的位置 —— 与图1的占位位置一致。
-      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      if (!current()) return [];
       const basePos = generationTaskPosRef.current[taskId] ?? taskPosition;
       if (basePos && newIds.length) {
         let resultY = basePos.y;
@@ -4631,19 +4642,20 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           })
         );
       }
-      if (opts?.isCurrent && !opts.isCurrent()) return [];
-      const fresh = await mergeWorks(newIds); // 补这次新生成的几张(已带上面保存的坐标),不整表重拉
-      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      if (!current()) return [];
+      const fresh = await mergeWorks(newIds,current); // 补这次新生成的几张(已带上面保存的坐标),不整表重拉
+      if (!current()) return [];
       assertGenerationResultsPresent(newIds, fresh);
+      if(jobId&&newIds.every(id=>worksRef.current?.some(art=>art.id===id&&!!art.image)))completeCanvasImagegen(jobId,{owner:requestOwner,project:requestProject||"workspace",workspace:requestWorkspace});
       pushAddUndoMany(newIds, fresh); // 面板生成/三视图/改比例/重做/快捷动作可撤销
-      completeCanvasReceipt(jobId);
+
       if (newIds.length > 0 && newIds.length < requestedCount) {
         flashTip(`请求 ${requestedCount} 张，成功 ${newIds.length} 张；未成功部分已退回积分`);
       }
       // 新结果保留在任务占位位置，用户主动点击才切换选中节点。
       return generated;
     } catch (e) {
-      if (opts?.isCurrent && !opts.isCurrent()) return [];
+      if (!current()) return [];
       if (requestAccount !== canvasAccountRef.current || requestProject !== (activeProjectRef.current?.key || null)) return [];
       if (e instanceof ImagegenPreparationCancelled) return [];
       failure = classifyGenerationFailure(e, { attempted, jobId, terminal, hasResults: resultIds.length > 0 });
@@ -4652,10 +4664,15 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       else flashTip(`${source.title}：${message}`);
       const retainedFailure = failure;
       setGenerationTasks(tasks => tasks.map(task => task.id === taskId ? { ...task, failure: retainedFailure,
-        onCheck: jobId ? () => checkGenerationReceipt({ jobId: jobId!, taskId, sourceId: source.id, operationKey, position: taskPosition, account: requestAccount, project: requestProject }) : undefined } : task));
+        onRetry: resultIds.length ? async () => {
+          if(!current())return;
+          const fresh=await mergeWorks(resultIds,current);if(!current())return;assertGenerationResultsPresent(resultIds,fresh);
+          if(jobId&&resultIds.every(id=>worksRef.current?.some(art=>art.id===id&&!!art.image)))completeCanvasImagegen(jobId,{owner:requestOwner,project:requestProject||"workspace",workspace:requestWorkspace});
+          setGenerationTasks(tasks=>tasks.filter(task=>task.id!==taskId));setGenError(null);
+        } : () => runGen(source,prompt,opts) } : task));
       return [];
     } finally {
-      if (!generationFailureBlocks(failure)) generationOperationRef.current.delete(operationKey);
+      generationOperationRef.current.delete(operationKey);
       // A failure is a visible outcome, not permission to erase the node.
       if (!failure) {
         delete generationTaskPosRef.current[taskId];
@@ -4665,9 +4682,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     }
   }
 
-  // 抠图:不走生成(不重绘主体),调自托管 rembg 服务把主体原样抠出、背景置透明。
+  // 抠图使用管理员配置的处理器；旧 fast/fine 不是图片模型的质量档位。
   // 同步返回,新节点落在生成占位处,挂在源节点下。
-  async function runCutout(source: Artwork, quality: "fast" | "fine" = "fine") {
+  async function runCutout(source: Artwork, _quality: "fast" | "fine" = "fine") {
     if (readOnly || !user || !canFeature("cutout") || isNodeLocked(source.id)) return;
     if (!cutoutCatalog || cutoutCatalogError || cutoutCatalog.available === false || cutoutCatalog.supported === false) { setGenError(cutoutCatalogError || "抠图执行配置尚未就绪，请稍后再试"); return; }
     const response = await landEditResult(source, async () => {
@@ -4680,7 +4697,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       fd.append("title", `${source.title || "作品"} · 抠图`);
       fd.append("category", source.category || "main");
       fd.append("ratio", source.ratio || "auto");
-      fd.append("resolution", source.resolution || "1K"); fd.append("quality", quality);
+      fd.append("resolution", source.resolution || "1K"); fd.append("quality", "medium");
       return privateFetch("/api/cutout", { method: "POST", headers: await authHeader(), body: fd });
     }, "抠图");
     return response;
@@ -4690,10 +4707,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   async function generateChild() {
     if (!selected) return;
     if (dockReferenceState.error) { setGenError(dockReferenceState.error); return; }
+    if (referenceError) { setGenError(referenceError); return; }
     if (visibleDockRefs.length + extraFiles.length > MAX_TOTAL_IMAGES) { setGenError(`一次最多使用 ${MAX_TOTAL_IMAGES} 张图片，请移除多余引用`); return; }
     if (generationMode === "detail") {
       const references = visibleDockRefs.length ? visibleDockRefs : [selected];
-      await generateDetailSequence(selected, references, editPrompt.trim(), extraFiles);
+      await generateDetailSequence(selected, references, editPrompt.trim(), extraFiles, undefined, composerReferences);
       return;
     }
     if (generationMode === "triptych") {
@@ -4710,6 +4728,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           resolution: genResolution,
           parentId: selected.id,
           refUrls: [selected.image],
+          referenceInputs: composerReferences,
           taskLabel: "三视图合成中…",
           userPrompt: feedback || "生成正侧背三视图",
         }
@@ -4718,11 +4737,13 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       return;
     }
     if (generationMode === "split") {
-      await generateSplitViews(selected, editPrompt.trim());
+      if(!composerReferences.length){setGenError("请先选择一张编辑目标，再生成三视图");return;}
+      if(composerReferences.length>=MAX_TOTAL_IMAGES){setGenError("分图需要为生成的正面锚点预留一张参考图位置");return;}
+      await generateSplitViews(selected, editPrompt.trim(), composerReferences);
       return;
     }
     const text =
-      editPrompt.trim() || selected.prompt || FAITHFUL_REGEN_PROMPT;
+      editPrompt.trim() || inheritableImagePrompt(selected.prompt) || FAITHFUL_REGEN_PROMPT;
     // 新图 = 选中节点的子节点(落在它下方,血缘父=选中节点)。
     // 参考图 = dock 里可见的全部引用图(用户所见即所用,多图全送、不丢图)。
     // 若用户在 dock 删掉了自动引用图、改上传了自己的图:用上传图作参考。
@@ -4738,6 +4759,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       extra: useUploadAsBase ? extraFiles.slice(1) : extraFiles,
       refUrls: useUploadAsBase ? [] : visibleDockRefs.map((r) => r.image),
       userPrompt: editPrompt.trim(),
+      referenceInputs: composerReferences,
     });
   }
 
@@ -4913,7 +4935,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     const previewSize = generationPlaceholderSize(source.ratio);
     const pendingId = `pend-edit-${browserRandomUUID()}`;
     for (const [id, task] of editTaskStateRef.current) {
-      if (task.account === account && task.project === contextProjectKey && task.node.operationKey === operationKey && task.node.generationFailure && !generationFailureBlocks(task.node.generationFailure)) editTaskStateRef.current.delete(id);
+      if (task.account === account && task.project === contextProjectKey && task.node.operationKey === operationKey && task.node.generationFailure) editTaskStateRef.current.delete(id);
     }
     const occupied = (rfRef.current?.getNodes() ?? rfNodes).map(node => ({ ...node.position, ...flowNodeSize(node) }));
     for (const saved of editTaskStateRef.current.values()) if (saved.account === account && saved.project === contextProjectKey) {
@@ -4924,7 +4946,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       label: `${label}结果`, uploading: false, progress: 8, inputs: [source.id], generating: true,
       generationSize: previewSize, generationStage: "generating", generationStartedAt: Date.now() };
     editTaskStateRef.current.set(pendingId, { account, project: contextProjectKey, node });
-    setPendNodes(nodes => [...nodes.filter(item => !(item.operationKey === operationKey && item.generationFailure && !generationFailureBlocks(item.generationFailure))), node]);
+    setPendNodes(nodes => [...nodes.filter(item => !(item.operationKey === operationKey && item.generationFailure)), node]);
     const updateTask = (patch: Partial<Pend>) => {
       const stored = editTaskStateRef.current.get(pendingId);
       if (!stored) return;
@@ -4941,8 +4963,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     let failure: GenerationFailure | undefined;
     const showFailure = (value: GenerationFailure) => {
       failure = value;
-      if (!generationFailureBlocks(value)) generationOperationRef.current.delete(operationKey);
-      updateTask({ generating: false, generationFailure: value, onGenerationCheck: resultId ? checkResult : undefined });
+      generationOperationRef.current.delete(operationKey);
+      updateTask({ generating: false, generationFailure: value, onGenerationRetry: resultId ? loadResult : () => landEditResult(source,run,label) });
       if (current()) flashTip(generationFailureMessage(value));
     };
     const loadResult = async () => {
@@ -4964,13 +4986,6 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       flashTip(`${label}完成，结果已载入画布`);
       return true;
     };
-    const checkResult = async () => {
-      if (!current() || !resultId || generationChecksRef.current.has(pendingId)) return;
-      generationChecksRef.current.add(pendingId);
-      try { await loadResult(); }
-      catch (error) { showFailure(classifyGenerationFailure(error, {attempted:true,hasResults:true,jobId:`result:${resultId}`})); }
-      finally { generationChecksRef.current.delete(pendingId); }
-    };
     try {
       const response = await run();
       const data = await readJsonSafe(response);
@@ -4983,14 +4998,14 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       }
       if (current() && data.user) applyServerUser(data.user);
       const loaded = await loadResult();
-      if (!loaded) showFailure({ kind: "sync", jobId: `result:${resultId}`, message: "结果已生成，回到原项目后检查已有结果，请勿重复生成" });
+      if (!loaded) showFailure({ kind: "sync", jobId: `result:${resultId}`, message: "结果未能载入画布，请重试" });
       return loaded;
     } catch (error) {
       showFailure(classifyGenerationFailure(error, {attempted:true,hasResults:!!resultId,jobId:resultId ? `result:${resultId}` : operationId}));
       return false;
     } finally {
       window.clearInterval(timer);
-      // Unknown acceptance keeps its lock and visible outcome; never auto-resubmit.
+      generationOperationRef.current.delete(operationKey);
       if (!failure) {
         editTaskStateRef.current.delete(pendingId);
         setPendNodes(nodes => nodes.filter(node => node.id !== pendingId));
@@ -5000,16 +5015,22 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   }
 
   async function openVideoNodeFromSelection(blank=false, at?: { x: number; y: number }){
-    if(!user||readOnly||!canFeature("video"))return;
+    if(!user||readOnly||!canFeature("video")||videoNodeCreatePending.current)return;
+    videoNodeCreatePending.current=true;setVideoNodeCreateBusy(true);
     try{
       const id=`vnode-${browserRandomUUID()}`,project=active?.key||`tree:${id}`,center=at??centerScreen();
       const box=canvasAreaRef.current?.getBoundingClientRect();
       const point=rfRef.current?.screenToFlowPosition({x:center.x+(box?.left??0),y:center.y+(box?.top??0)})||{x:0,y:0};
-      const model=videoCatalog.find(item=>item.isDefault)||videoCatalog[0];
       const selectedIds=blank?new Set<string>():new Set([...multiSel,...(selectedId?[selectedId]:[]),...(selectedTextId?[selectedTextId]:[])]);
       const choices=videoInputChoices.filter(choice=>selectedIds.has(choice.nodeId));
-      const raw={modelId:model?.modelId,providerId:model?.providerId,prompt:blank?"":selected?.prompt||""};
-      const config=reconcileVideoSettings(raw,catalogCapability(model)).config;
+      // Recheck the current catalog at the write boundary; retrying a catalog never queues creation.
+      const catalog=videoCreationCatalogRef.current,creation=videoNodeCreationDefaults(catalog);
+      if(!creation){
+        if(catalog.loading)flashTip(L("视频模型加载中…","Loading video models…"));
+        else await catalog.refresh();
+        return;
+      }
+      const {model}=creation,config={...creation.config,prompt:blank?"":selected?.prompt||""};
       const images=choices.filter(choice=>choice.kind==="image").length;
       const proposed=choices.length===0?"text":choices.length===1&&images===1?"single_image":"reference";
       if(catalogCapability(model).modes?.includes(proposed))config.mode=proposed;
@@ -5018,6 +5039,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       const created=await videoNodesStore.save(id,{projectKey:project,title:"视频",x:point.x,y:point.y,width:384,height:Math.max(160,Math.min(680,Math.round(384/aspect))),config,inputs});pushUndo({kind:"video-add",records:[created]});
       setCreatingNew(false);setActiveKey(project);setBrowsing(false);setSelectedId(id);setSelectedTextId(null);setSelectedPendId(null);setMultiSel([]);setVideoDockAdvancedId(null);
     }catch(error){flashTip(error instanceof Error?error.message:"新增视频节点失败");}
+    finally{videoNodeCreatePending.current=false;setVideoNodeCreateBusy(false);}
   }
   function openVideoEditor(id:string){
     setSelectedId(id);setSelectedPendId(null);setSelectedTextId(null);setMultiSel([]);setPropertiesOpen(false);setVideoDockAdvancedId(null);
@@ -5029,7 +5051,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     if(JSON.stringify(from)!==JSON.stringify(fields))pushUndo({kind:"video-patch",id,from,to:fields});return result;
   }
   async function saveVideoDraft(id:string,draft:VideoNodeDraft){return patchVideoNode(id,{title:draft.title,config:draft.config,inputs:draft.inputs,expectedRevision:draft.expectedRevision});}
-  async function generateVideoDraft(id:string,draft:VideoNodeDraft,quote:PublicQuote|null,onPersisted?:(revision:number)=>void){
+  async function generateVideoDraft(id:string,draft:VideoNodeDraft,quote:PublicQuote|null,onPersisted?: (revision:number)=>void,count=1){
     if(!user||readOnly)throw new Error("无法修改此画布");
     let previous=readVideoReceipt(localStorage,user.email,id);
     if(previous){const response=await privateFetchRaw(previous.taskId?`/api/video/tasks?id=${encodeURIComponent(previous.taskId)}`:`/api/video/tasks?idempotencyKey=${encodeURIComponent(previous.idempotencyKey)}`),data=await response.json();
@@ -5037,6 +5059,17 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       else if(response.status!==404)throw new Error(data.error||"上次视频提交尚未核实");
       else if(previous.expectedRevision!==draft.expectedRevision)throw new Error("上次提交尚未核实，节点已更新，请先查看任务历史");
       else {const current=videoNodesStore.nodes.find(node=>node.id===id);if(!current||JSON.stringify({title:current.title,config:current.config,inputs:current.inputs})!==JSON.stringify({title:draft.title,config:draft.config,inputs:draft.inputs}))throw new Error("上次提交尚未核实，请先恢复原设置或查看任务历史");}
+    }
+    if(count>1||hasCanvasVideoBatch(localStorage,user.email,id)){
+      if(previous)throw new Error("上次单个视频提交尚未核实，请先查看任务历史");
+      const account=canvasAccountRef.current,project=activeProjectRef.current?.key;
+      try{
+        const run=await generateCanvasVideoBatch({email:user.email,nodeId:id,draft,count,quote,storage:localStorage,request:privateFetchRaw,submit:billing.submit,
+          save:()=>saveVideoDraft(id,draft),onPersisted:revision=>onPersisted?.(revision),assertCurrent:()=>{if(account!==canvasAccountRef.current||project!==activeProjectRef.current?.key)throw new Error("账号或项目已切换，返回原画布查看批次");}});
+        const failures=run.nodes.filter(node=>['blocked','needs_confirmation','needs_attention','cancelled'].includes(node.status));
+        if(failures.length)throw new Error(`批次已保留，${failures.length}/${run.nodes.length} 个任务需要处理：${failures[0].error||"请查看视频历史"}`);
+      }finally{if(account===canvasAccountRef.current){await Promise.allSettled([videoNodesStore.refresh(),videoTaskStore.refresh(),refreshCredits()]);}}
+      return;
     }
     const saved=previous&&previous.expectedRevision===draft.expectedRevision?videoNodesStore.nodes.find(node=>node.id===id):await saveVideoDraft(id,draft);
     if(!saved)throw new Error("视频节点不存在");
@@ -5207,7 +5240,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     assistantUploadToken.current=null;setAssistantUploading(false);setAssistantUploadError(null);setAssistantAttachments([]);setAssistantExcludedReferences([]);
     const controller=new AbortController();assistantController.current?.abort();assistantController.current=controller;
     assistantLiveSessionId.current=id;
-    assistantSessionId.current=id;setAssistantSteps([]);setAssistantOutcome("running");setAssistantBusy(true);setAssistantResponding(false);setAssistantActivity({phase:"connecting"});setAssistantInput("");setAssistantError(null);assistantRetry.current=null;
+    setAssistantContinueTurn(null);
+    assistantSessionId.current=id;setAssistantSteps([]);setAssistantOutcome("running");setAssistantBusy(true);setAssistantResponding(false);setAssistantActivity({phase:"connecting"});setAssistantInput("");setAssistantError(null);setAssistantContinueTurn(null);assistantRetry.current=null;
     let recalled = false;
     try{
       for(;;){
@@ -5222,7 +5256,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           setAssistantAttachments(data.session.referenceIds.map((refId:string)=>restored.find(art=>art.id===refId)).filter((art:Artwork|undefined):art is Artwork=>!!art));
           setAssistantExcludedReferences(assistantContext(restored,data.session.anchorId||"").filter(art=>!data.session.referenceIds.includes(art.id)).map(art=>art.id));
         }
-        setAssistantTurns(data.session.turns);
+        setAssistantTurns(restoreAssistantTimeline(data.session.turns, data.session.steps || [], locale === "en"));
         let steps: AgentOrbStep[] = [];
         const historySteps=data.session.steps||[], currentTurn=historySteps.findLastIndex((step:{type:string})=>step.type==="canvas_turn");
         for (const step of historySteps.slice(Math.max(0,currentTurn))) steps = reduceAgentProgress(steps, step, locale === "en", !!data.session.running);
@@ -5232,7 +5266,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           orbCue({ type: "restore", recall: !recalled, running: !!data.session.running, outcome: restoredOrbOutcome(data.session), attention: data.session.attention, phase: agentOrbState(!!data.session.running, restoredOrbOutcome(data.session), steps) });
           recalled = true;
         }
-        if(!data.session.running){if(data.session.error)setAssistantError(data.session.error);const ids=data.session.turns.flatMap((turn:AssistantTurn)=>(turn.artifacts||[]).map(art=>art.id));if(ids.length)await mergeWorks(ids);break;}
+        if(!data.session.running){setAssistantContinueTurn(data.session.continueFromTurnId||null);if(data.session.error)setAssistantError(data.session.error);const ids=data.session.turns.flatMap((turn:AssistantTurn)=>(turn.artifacts||[]).map(art=>art.id));if(ids.length)await mergeWorks(ids);break;}
         await new Promise(resolve=>window.setTimeout(resolve,1000));
       }
     }catch(error){if(assistantController.current===controller){orbCue(controller.signal.aborted?{type:"stop"}:{type:"failure",code:classifyAgentFailure(error).code});setAssistantOutcome(controller.signal.aborted?"stopped":"error");setAssistantError(controller.signal.aborted?"已停止跟随任务，请在历史中核对已有结果":error instanceof Error?error.message:"历史对话读取失败");}}
@@ -5267,7 +5301,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   }
 
   async function uploadAssistantImages(files:File[]) {
-    if(assistantBusy||assistantUploadToken.current||readOnly||!user||!files.length)return;
+    // Attachments belong to the next turn; the in-flight request body is already frozen.
+    if(assistantUploadToken.current||readOnly||!user||!files.length)return;
     const token={},account=canvasAccountRef.current,project=activeKey,session=assistantSessionId.current;
     const isCurrent=()=>assistantUploadToken.current===token&&account===canvasAccountRef.current&&project===(activeProjectRef.current?.key??null)&&session===assistantSessionId.current;
     const capacity=assistantAttachmentCapacity(currentAssistantReferences().map(art=>art.id));
@@ -5289,22 +5324,24 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     finally{if(assistantUploadToken.current===token){assistantUploadToken.current=null;setAssistantUploading(false);}}
   }
 
-  async function sendAssistantMessage() {
-    const text = assistantInput.trim();
+  async function sendAssistantMessage(continueText = false) {
+    const continueFromTurnId = continueText ? assistantContinueTurn : null;
+    if (continueText && !continueFromTurnId) return;
+    const text = continueText ? "继续输出" : assistantInput.trim();
     if (assistantBusy || assistantUploadToken.current || !text) return;
     const references=currentAssistantReferences();
     const source = references[0];
     const anchorId=source?.id||"";
     const referencesKey=JSON.stringify(references.map(art=>art.id));
     const previousAttempt = assistantRetry.current;
-    const reuseAttempt=previousAttempt?.input===text&&previousAttempt.anchorId===anchorId&&previousAttempt.referencesKey===referencesKey;
+    const reuseAttempt=!continueText&&previousAttempt?.input===text&&previousAttempt.anchorId===anchorId&&previousAttempt.referencesKey===referencesKey;
     const history = reuseAttempt ? previousAttempt.history : [
       ...assistantTurns,
       { id: `as-u-${Date.now()}`, role: "user" as const, content: text },
     ];
     const attempt = reuseAttempt ? previousAttempt : {
       input: text, anchorId, referencesKey, history,
-      body: JSON.stringify({ mode: "agent", skill: assistantSkill ? { id: assistantSkill.id, revision: assistantSkill.revision } : null, sessionId: assistantSessionId.current, turnId: browserRandomUUID(), anchorId, videoNodeId:videoNodesStore.getNode(assistantArtworkId||selectedId||"")?.id,textNodeId:textNodes.find(node=>node.id===(assistantArtworkId||selectedId))?.id, projectKey: activeKey||"workspace", contextIds: references.map(artwork=>artwork.id), messages: history.map(({ role, content }) => ({ role, content })), imageModelId: chosenFeatureModel("canvas.image") || genModel, ratio: genRatio === "auto" ? source?.ratio || "1:1" : genRatio, resolution: genResolution, quality: genQuality }),
+      body: JSON.stringify({ mode: "agent", continueText, continueFromTurnId, skill: assistantSkill ? { id: assistantSkill.id, revision: assistantSkill.revision } : null, sessionId: assistantSessionId.current, turnId: browserRandomUUID(), anchorId, videoNodeId:videoNodesStore.getNode(assistantArtworkId||selectedId||"")?.id,textNodeId:textNodes.find(node=>node.id===(assistantArtworkId||selectedId))?.id, projectKey: activeKey||"workspace", contextIds: references.map(artwork=>artwork.id), messages: continueText ? [] : history.slice(-12).map(({ role, content }) => ({ role, content: content.slice(0, 4000) })), imageModelId: chosenFeatureModel("canvas.image") || genModel, ratio: genRatio, resolution: genResolution, quality: genQuality }),
     };
     assistantRetry.current = attempt;
     const epoch = ++assistantRequestEpoch.current;
@@ -5319,6 +5356,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     assistantLiveSessionId.current=acceptedSession;
     let serverSessionId = acceptedSession;
     assistantController.current = controller;
+    let receivedText = "";
+    let recoveryTurn: string | null = null;
+    setAssistantContinueTurn(null);
     const artifactIds = new Set<string>();
     let videoProjectResult:{key:string;nodeId:string}|undefined;
     const acceptedVideoProject=activeKey;
@@ -5364,6 +5404,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           const type = evLine.slice(7).trim();
           const data = JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
           setAssistantActivity(current=>receiveAssistantActivity(current,type,data,Date.now()));
+          if (["delta", "assistant", "tool_start", "tool_end", "attention", "artifacts", "final"].includes(type)) setAssistantTurns(current => updateAssistantTimeline(current, { ...data, type }, locale === "en"));
           if(type==="open"){serverSessionId=String(data.sessionId||acceptedSession);assistantLiveSessionId.current=serverSessionId;}
           if(type==="done" && data.ok===true)completed=true;
           if (type === "attention") {
@@ -5376,12 +5417,14 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
             if (Date.now() - lastOrbDelta > 650) { lastOrbDelta = Date.now(); orbCue({ type: "delta" }); }
             setAssistantResponding(true);
             text += (data.text as string) || "";
+            receivedText = text;
             setAssistantTurns((current) => {
               const copy = [...current];
               copy[copy.length - 1] = { ...copy[copy.length - 1], content: text };
               return copy;
             });
           } else if (type === "error") {
+            if (data.canContinue === true && typeof data.continueFromTurnId === "string") recoveryTurn = data.continueFromTurnId;
             if (typeof data.code === "string") orbFailureCode = data.code;
             streamError = (data.error as string) || (data.message as string) || "画布助手暂时不可用";
           } else if (type === "tool_start" || type === "tool_end") {
@@ -5432,7 +5475,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     } catch (error) {
       if (epoch !== assistantRequestEpoch.current) return;
       if(acceptedSession!==assistantSessionId.current)return;
-      if (assistantRetry.current === attempt) setAssistantInput(text);
+      if (assistantRetry.current === attempt && !recoveryTurn && !receivedText) setAssistantInput(continueText ? "" : text);
+      setAssistantContinueTurn(controller.signal.aborted ? null : recoveryTurn);
       assistantSessionId.current=serverSessionId;
       const failureCode = orbFailureCode || classifyAgentFailure(error).code;
       const aborted = controller.signal.aborted || failureCode === "ABORTED";
@@ -5472,7 +5516,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     return <AssistantRichText content={content} light={lightCanvas} english={locale === "en"} onCopy={copyAssistantText} onGenerate={genFromAssistant} />;
   }
 
-  async function generateSplitViews(source: Artwork, feedback: string) {
+  async function generateSplitViews(source: Artwork, feedback: string, referenceInputs?: CanvasImageReference[]) {
     const viewSet = `views:${source.id}:${Date.now()}`;
     const front = await runGen(source, viewPrompt("正面", feedback), {
       ratio: genRatio,
@@ -5482,6 +5526,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       parentId: source.id,
       refUrls: [source.image],
       operationKey: `${viewSet}:front`,
+      referenceInputs,
       taskLabel: "生成正面锚点…",
       userPrompt: feedback ? `正面视图：${feedback}` : "生成正面视图",
       taskOffset: 0,
@@ -5490,8 +5535,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     if (!anchor) return;
     await renameGeneratedArtwork(anchor.id, "正面视图");
     const shared = [source.image, anchor.url];
+    const anchoredReferences = referenceInputs ? [...referenceInputs, { key: `node:${anchor.id}`, sourceNodeId: anchor.id, title: "正面锚点", url: anchor.url, number: Math.max(0,...referenceInputs.map(ref=>ref.number))+1, role: "reference" as const }] : undefined;
     const [side, back] = await Promise.all([
-      runGen(source, viewPrompt("侧面", feedback, true), {
+      runGen(source, viewPrompt("侧面", feedback, true).replace("第二张参考图", "最后一张参考图"), {
         ratio: genRatio,
         style: genStyle,
         count: 1,
@@ -5500,11 +5546,12 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         parentIds: [anchor.id],
         refUrls: shared,
         operationKey: `${viewSet}:side`,
+        referenceInputs: anchoredReferences,
         taskLabel: "生成侧面视图…",
         userPrompt: feedback ? `侧面视图：${feedback}` : "生成侧面视图",
         taskOffset: 1,
       }),
-      runGen(source, viewPrompt("背面", feedback, true), {
+      runGen(source, viewPrompt("背面", feedback, true).replace("第二张参考图", "最后一张参考图"), {
         ratio: genRatio,
         style: genStyle,
         count: 1,
@@ -5513,6 +5560,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         parentIds: [anchor.id],
         refUrls: shared,
         operationKey: `${viewSet}:back`,
+        referenceInputs: anchoredReferences,
         taskLabel: "生成背面视图…",
         userPrompt: feedback ? `背面视图：${feedback}` : "生成背面视图",
         taskOffset: 2,
@@ -5530,7 +5578,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     referenceArts: Artwork[],
     feedback: string,
     uploadedRefs: File[] = [],
-    pend?: Pend
+    pend?: Pend,
+    referenceInputs?: CanvasImageReference[]
   ) {
     if (!user || readOnly) return;
     const operationKey = pend ? `pend:${pend.id}` : `node:${source.id}`;
@@ -5545,7 +5594,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         ? { x: sourceNode.position.x + sourceSize.width + X_GAP, y: sourceNode.position.y }
         : { x: 0, y: 0 };
     const taskId = `task-detail-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const replacedFailures = generationTasks.filter(task => task.operationKey === operationKey && task.failure && !generationFailureBlocks(task.failure));
+    const replacedFailures = generationTasks.filter(task => task.operationKey === operationKey && task.failure);
     const previous = replacedFailures[replacedFailures.length - 1];
     const retryPosition = previous ? generationTaskPosRef.current[previous.id] || previous.position : undefined;
     for (const failed of replacedFailures) { delete generationTaskPosRef.current[failed.id]; delete generationTaskSizeRef.current[failed.id]; }
@@ -5563,7 +5612,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     ]);
     if (pend) {
       setPendNodes((current) =>
-        current.map((node) => (node.id === pend.id ? { ...node, generating: true, generationFailure: undefined, onGenerationCheck: undefined } : node))
+        current.map((node) => (node.id === pend.id ? { ...node, generating: true, generationFailure: undefined, onGenerationRetry: undefined } : node))
       );
     }
     setGenError(null);
@@ -5571,12 +5620,13 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     let failure: GenerationFailure | undefined, resultIds: string[] = [], resultsLoaded = false;
     let terminalMessage: string | undefined;
     const requestAccount = canvasAccountRef.current, requestProject = activeProjectRef.current?.key || null;
-    const current = () => requestAccount === canvasAccountRef.current && requestProject === (activeProjectRef.current?.key || null);
+    const requestEpoch = canvasContextEpochRef.current;
+    const current = () => requestAccount === canvasAccountRef.current && requestProject === (activeProjectRef.current?.key || null) && requestEpoch === canvasContextEpochRef.current;
     try {
       const form = new FormData();
       const maxArtworkRefs = Math.max(0, MAX_TOTAL_IMAGES - uploadedRefs.length);
       const arts = referenceArts.slice(0, maxArtworkRefs);
-      for (let index = 0; index < arts.length; index++) {
+      for (let index = 0; !referenceInputs && index < arts.length; index++) {
         const artwork = arts[index];
         const blob = await readBrowserImage(artwork.image);
         form.append(
@@ -5586,15 +5636,17 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           })
         );
       }
-      uploadedRefs.slice(0, MAX_TOTAL_IMAGES - arts.length).forEach((file) =>
+      if(!referenceInputs) uploadedRefs.slice(0, MAX_TOTAL_IMAGES - arts.length).forEach((file) =>
         form.append("image", file)
       );
+      if(referenceInputs)await appendComposerReferences(form,referenceInputs);
       if (form.getAll("image").length === 0) {
         throw new Error(t("canvas.detailNeedRefs"));
       }
       form.append("prepared", "1");
       if (genModel) form.append("model", genModel);
-      form.append("text", feedback);
+      form.append("text", referenceInputs ? compileReferenceInstructions(feedback,imageReferenceManifest(referenceInputs)) : feedback);
+      form.delete("canvasReferences");
       form.append("platform", "taobao");
       form.append("lang", "zh");
       form.append(
@@ -5613,7 +5665,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       const startedResponse = await privateFetch("/api/aplus", {
         method: "POST",
         headers: await authHeader(),
-        body: form,
+        body: form, isCurrent: current,
       });
       const started = await readJsonSafe(startedResponse);
       if (!startedResponse.ok || !started.jobId) {
@@ -5696,12 +5748,12 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       const message = generationFailureMessage(failure);
       if (pend ? selectedPendIdRef.current === pend.id : selectedIdRef.current === source.id) setGenError(message);
       else flashTip(`${source.title}：${message}`);
-      const onCheck = jobId ? () => checkGenerationReceipt({ jobId: jobId!, taskId, pendId: pend?.id, sourceId: source.id, operationKey, position: reservedPosition, account: requestAccount, project: requestProject, endpoint: "aplus" }) : undefined;
+      const onRetry = () => generateDetailSequence(source,referenceArts,feedback,uploadedRefs,pend ? {...pend,generating:false,generationFailure:undefined} : undefined,referenceInputs);
       const retainedFailure = failure;
-      setGenerationTasks(tasks => pend ? tasks.filter(task => task.id !== taskId) : tasks.map(task => task.id === taskId ? { ...task, failure: retainedFailure, onCheck } : task));
-      if (pend) setPendNodes(nodes => nodes.map(node => node.id === pend.id ? { ...node, generating: false, generationFailure: retainedFailure, onGenerationCheck: onCheck } : node));
+      setGenerationTasks(tasks => pend ? tasks.filter(task => task.id !== taskId) : tasks.map(task => task.id === taskId ? { ...task, failure: retainedFailure, onRetry } : task));
+      if (pend) setPendNodes(nodes => nodes.map(node => node.id === pend.id ? { ...node, generating: false, generationFailure: retainedFailure, onGenerationRetry: onRetry } : node));
     } finally {
-      if (!failure || !generationFailureBlocks(failure)) generationOperationRef.current.delete(operationKey);
+      generationOperationRef.current.delete(operationKey);
       if (!failure) {
         delete generationTaskPosRef.current[taskId];
         delete generationTaskSizeRef.current[taskId];
@@ -5712,8 +5764,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
 
   async function retrySelected() {
     if (!selected) return;
+    if (dockReferenceState.error || referenceError) { setGenError(dockReferenceState.error || referenceError); return; }
     const feedback = editPrompt.trim();
-    const originalPrompt = selected.prompt || FAITHFUL_REGEN_PROMPT;
+    const originalPrompt = inheritableImagePrompt(selected.prompt) || FAITHFUL_REGEN_PROMPT;
     const prompt = `${originalPrompt}${
       feedback && feedback !== originalPrompt
         ? `\n本次重做要求：${feedback}`
@@ -5723,16 +5776,17 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       ? active?.members.find((item) => item.id === selected.parentId) ?? selected
       : selected;
     const retried = await runGen(parent, prompt, {
-      ratio: selected.ratio || genRatio,
+      ratio: genRatio,
       style: selected.style || genStyle,
       count: 1,
       resolution: selected.resolution || genResolution,
       parentId: selected.parentId || selected.id,
       parentIds: selected.parentIds ?? [],
       refUrls: [selected.image, ...(parent.id === selected.id ? [] : [parent.image])],
+      referenceInputs: composerReferences,
       operationKey: `retry:${selected.id}`,
       taskLabel: "按要求重做中…",
-      userPrompt: feedback || selected.prompt || "重做当前图片",
+      userPrompt: feedback || inheritableImagePrompt(selected.prompt) || "重做当前图片",
     });
     if (retried[0]) {
       await renameGeneratedArtwork(retried[0].id, `${selected.title} · 重做`);
@@ -5823,7 +5877,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   // 新图作为当前节点的子节点;只引用当前节点自己的图。
   function onRatioGen(ratio: string) {
     if (readOnly || !selected || selectedGenerating) return;
-    void runGen(selected, selected.prompt || "", {
+    void runGen(selected, inheritableImagePrompt(selected.prompt), {
       ratio,
       count: 1,
       resolution: selected.resolution || "1K",
@@ -7682,7 +7736,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     if (!ids.length) return [];
     const selectedIds = new Set(ids);
     const positions = new Map((rfRef.current?.getNodes() ?? []).map(node => [node.id, node.position]));
-    const busyIds = new Set(generationTasks.filter(task => !task.failure || generationFailureBlocks(task.failure)).map(task => task.sourceId));
+    const busyIds = new Set(generationTasks.filter(task => !task.failure).map(task => task.sourceId));
     const point = (id: string, x = 0, y = 0) => positions.get(id) || { x, y };
     const busy = (id: string) => busyIds.has(id) || generationOperationRef.current.has(`node:${id}`) || generationOperationRef.current.has(`retry:${id}`) || pendNodesRef.current.some(node => node.generating && node.operationKey === `node:${id}`);
     return selectionRunTargets(ids, [
@@ -7721,7 +7775,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           if (!art) return false;
           // Artwork persists prompt/ratio/resolution/style, not an individual
           // model/quality/count recipe. Those retain the current canvas defaults.
-          const results = await runGen(art, art.prompt?.trim() || FAITHFUL_REGEN_PROMPT, {
+          const results = await runGen(art, inheritableImagePrompt(art.prompt) || FAITHFUL_REGEN_PROMPT, {
             ratio: art.ratio || "1:1", resolution: art.resolution || genResolution,
             style: art.style || "", count: 1, parentId: art.id, refUrls: [art.image],
             isCurrent, operationKey: `node:${art.id}`, taskLabel: L("批量运行中…", "Running selection…"),
@@ -7853,67 +7907,88 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     }
   }
 
-  // 由帮写节点生成自己产品的图:纯产品(仅产品图作参考) / 复刻(附带竞品图+防抄袭约束)
-  async function generateImagesFromTextNodes(
-    textNodeIds: string[],
-    mode: "pure" | "replicate"
-  ) {
-    setGenImageMenu(null);
-    if (readOnly || !user || !active) return;
-    const byId = new Map(textNodes.map((node) => [node.id, node]));
-    const targets = textNodeIds
-      .map((id) => byId.get(id))
-      .filter((node): node is CanvasTextNode => !!node && node.projectKey === activeKey);
-    if (!targets.length) return;
-    const rfNow = rfRef.current?.getNodes() ?? [];
-    await Promise.all(
-      targets.map(async (node) => {
-        const productId = (node.productIds ?? [])[0];
-        const product = active.members.find((member) => member.id === productId);
-        const body = stripMentionLines(node.content || "");
-        if (!product) {
-          flashTip(`${node.title}：${t("canvas.textNoProduct")}`);
-          return;
-        }
-        if (!body) {
-          flashTip(`${node.title}：${t("canvas.textNoContent")}`);
-          return;
-        }
-        const competitors =
-          mode === "replicate"
-            ? (node.sourceIds ?? [])
-                .filter(
-                  (id) =>
-                    id !== productId &&
-                    active.members.some((member) => member.id === id)
-                )
-                .slice(0, MAX_TOTAL_IMAGES - 2)
-            : [];
-        // 输入顺序:产品图第一(=edit 主底图/血缘主父) → 复刻模式的竞品图 → 本文字节点
-        const inputs = [productId, ...competitors, node.id];
+  // Text is a universal image prompt; product recipes remain explicit optional modes.
+  function textImageScopeCurrent(menu: NonNullable<typeof genImageMenu>) {
+    return batchRunMountedRef.current && !readOnly && !!user &&
+      menu.account === canvasAccountRef.current && menu.project === activeProjectRef.current?.key &&
+      menu.workspace === currentWorkspace() && menu.epoch === canvasContextEpochRef.current && menu.revision === textImageContextRef.current.revision;
+  }
+  function openTextImageMenu(textNodeIds: string[], imageIds: string[] = []) {
+    const project = activeProjectRef.current;
+    if (!user || readOnly || !project || !canFeature("generate") || !nodeSettingsReady || textImageSubmittingRef.current) return;
+    const ids = Array.from(new Set(textNodeIds)).filter(id => textNodesRef.current.some(node => node.id === id && node.projectKey === project.key));
+    if (!ids.length || ids.some(id => isNodeLocked(id) || textNodesRef.current.find(node => node.id === id)?.status === "generating")) return;
+    setGenImageMenu({textNodeIds: ids, imageIds: Array.from(new Set(imageIds)),
+      drafts: selectedTextId && ids.includes(selectedTextId) ? {[selectedTextId]: textPrompt} : {},
+      account: canvasAccountRef.current, project: project.key, workspace: currentWorkspace(), epoch: canvasContextEpochRef.current, revision: textImageContextRef.current.revision});
+  }
+  function textImageRequests(menu: NonNullable<typeof genImageMenu>, mode: TextImageMode, options: {combine: boolean; useReferences: boolean}) {
+    const project = activeProjectRef.current;
+    if (!project || !textImageScopeCurrent(menu)) return [];
+    return buildTextImageRequests({projectKey: project.key, nodes: textNodesRef.current, textNodeIds: menu.textNodeIds,
+      imageIds: project.members.filter(art => !art.videoUrl && !["workflow-decoration", "workflow-placeholder"].includes(art.source || "") && hasRenderableImage(art.image)).map(art => art.id),
+      selectedImageIds: menu.imageIds, drafts: menu.drafts, mode, combine: options.combine, useReferences: options.useReferences, maxImages: MAX_TOTAL_IMAGES});
+  }
+  function textImageReferenceCount(menu: NonNullable<typeof genImageMenu>) {
+    const project = activeProjectRef.current;
+    if (!project || !textImageScopeCurrent(menu)) return 0;
+    const byId = new Map(textNodesRef.current.filter(node => node.projectKey === menu.project).map(node => [node.id, node]));
+    const images = new Set(menu.imageIds), visited = new Set<string>(), queue = [...menu.textNodeIds];
+    for (let index = 0; index < queue.length; index++) {
+      const id = queue[index]; if (visited.has(id)) continue; visited.add(id);
+      const node = byId.get(id); if (!node) continue;
+      for (const source of node.sourceIds || []) {
+        if (byId.has(source)) queue.push(source);
+        else if (!source.startsWith("text-")) images.add(source);
+      }
+      for (const product of node.productIds || []) images.add(product);
+    }
+    return images.size;
+  }
+  async function generateImagesFromTextNodes(mode: TextImageMode, options: {combine: boolean; useReferences: boolean}) {
+    const menu = genImageMenu;
+    if (!menu || !textImageScopeCurrent(menu) || !canFeature("generate") || !nodeSettingsReady || textImageSubmittingRef.current) return;
+    const current = () => textImageScopeCurrent(menu);
+    textImageSubmittingRef.current = true; setTextImageSubmitting(true);
+    try {
+      const requests = textImageRequests(menu, mode, options);
+      if (!requests.length) return;
+      if (requests.some(request => request.textNodeIds.some(isNodeLocked))) {setGenImageMenu(null);flashTip(L("引用的文字节点已锁定", "A referenced text node is locked"));return;}
+      // Validate every input before adding any placeholders or starting a billable request.
+      setGenImageMenu(null);
+      const graph = rfRef.current?.getNodes() || [];
+      for (const request of requests) {
+        if (!current()) return;
+        const node = textNodesRef.current.find(item => item.id === request.anchorTextId && item.projectKey === menu.project);
+        if (!node) return;
+        const position = graph.find(item => item.id === node.id)?.position || {x: node.canvasX, y: node.canvasY};
         const seq = pendSeqRef.current++;
-        const rf = rfNow.find((n) => n.id === node.id);
-        const x =
-          (rf ? rf.position.x : node.canvasX) +
-          (node.width || TEXT_NODE_DEFAULT_W) +
-          X_GAP;
-        const y = rf ? rf.position.y : node.canvasY;
-        const pend: Pend = {
-          id: `pend-${Date.now()}-${seq}`,
-          x: Math.round(x),
-          y: Math.round(y),
-          parentId: productId,
-          linked: true,
-          label: `${t("canvas.imageNode")} ${seq}`,
-          uploading: false,
-          progress: 0,
-          inputs,
-        };
-        setPendNodes((current) => [...current, pend]);
-        const prompt = mode === "replicate" ? `${body}${REPLICATE_GUARD}` : body;
-        await generatePend({ pend, prompt, forceStandard: true });
-      })
-    );
+        const pend: Pend = {id: `pend-${Date.now()}-${seq}`, x: Math.round(position.x + (node.width || TEXT_NODE_DEFAULT_W) + X_GAP),
+          y: Math.round(position.y), parentId: request.imageIds[0] || node.id, linked: true,
+          label: `${t("canvas.imageNode")} ${seq}`, uploading: false, progress: 0,
+          inputs: [...request.imageIds, ...request.textNodeIds]};
+        setPendNodes(previous => current() ? [...previous, pend] : previous);
+        const succeeded = await generatePend({pend, prompt: request.prompt, forceStandard: true, isCurrent: current});
+        // A cancellation, pending/unknown receipt or failure never starts the next purchase.
+        if (!succeeded || !current()) return;
+      }
+    } catch (error) {
+      if (!current()) return;
+      setGenImageMenu(null);
+      const code = (error as {code?: string})?.code;
+      const messages: Record<string, string> = {
+        EMPTY_TEXT: L("先输入提示词或填写文字节点内容", "Enter a prompt or add text content first"),
+        TEXT_BUSY: L("引用的文字仍在生成，请完成后再试", "Referenced text is still generating"),
+        MISSING_PRODUCT: t("canvas.textNoProduct"),
+        MISSING_REFERENCE: L("引用图片已失效，请重新选择或移除连线", "A reference is unavailable; select it again or remove its link"),
+        TOO_MANY_IMAGES: L(`一次最多使用 ${MAX_TOTAL_IMAGES} 张参考图片，请减少引用`, `Use at most ${MAX_TOTAL_IMAGES} reference images`),
+        PROMPT_TOO_LONG: L("组合提示词超过 6000 字，请精简或选择逐条创作", "Combined prompt exceeds 6,000 characters; shorten it or create separately"),
+      };
+      flashTip(messages[code || ""] || (error instanceof Error ? error.message : t("canvas.genFail")));
+    } finally {
+      textImageSubmittingRef.current = false;
+      if (batchRunMountedRef.current) setTextImageSubmitting(false);
+    }
   }
   // 底部工具条:从生成历史选择(画布中心)
   function toolHistory() {
@@ -7929,8 +8004,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     const retained = editTaskStateRef.current.get(id);
     if (retained) {
       if (retained.account !== canvasAccountRef.current || retained.project !== (activeProjectRef.current?.key || null)) return;
-      if (retained.node.generating || generationFailureBlocks(retained.node.generationFailure)) {
-        flashTip("原任务仍在处理或待核查，请保留任务状态，不要重复生成");
+      if (retained.node.generating) {
+        flashTip("正在执行操作，请稍后再删除");
         return;
       }
       editTaskStateRef.current.delete(id);
@@ -7944,16 +8019,23 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     prompt?: string;
     ratio?: string;
     forceStandard?: boolean;
+    referenceInputs?: CanvasImageReference[];
     isCurrent?: () => boolean;
   }): Promise<boolean> {
     if (readOnly || !user) return false;
     // 可传入指定的空白节点(拉线「生成衍生图」用,避免依赖尚未刷新的 state)
     const pend = opts?.pend ?? pendNodes.find((p) => p.id === selectedPendId);
-    if (!pend || pend.generating || pend.uploading || pend.needsAttention || generationFailureBlocks(pend.generationFailure)) return false;
+    if (!pend || pend.generating || pend.uploading || pend.needsAttention) return false;
     const text = (opts?.prompt ?? editPrompt).trim();
     const inputArts = pend.inputs
       .map((id) => active?.members.find((m) => m.id === id))
       .filter(Boolean) as Artwork[];
+    const referenceInputs = opts?.referenceInputs || (!opts?.forceStandard && pend.id === selectedPendId ? composerReferences : undefined);
+    if(referenceInputs){
+      const issue=referenceManifestError(text,imageReferenceManifest(referenceInputs));
+      if(issue){setGenError(issue);return false;}
+      if(pend.inputs.some(id=>!id.startsWith("text-")&&!inputArts.some(art=>art.id===id&&art.image&&!art.videoUrl))){setGenError("已连接的参考图片尚未载入，请同步图片后重试");return false;}
+    }
     const inputTextNodeIds = Array.from(
       new Set(
         [pend.parentId, ...pend.inputs].filter(
@@ -7969,7 +8051,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         flashTip(t("canvas.detailNeedRefs"));
         return false;
       }
-      await generateDetailSequence(inputArts[0], inputArts, text, [], pend);
+      await generateDetailSequence(inputArts[0], inputArts, text, [], pend, referenceInputs);
       return false;
     }
     if (!text && !pend.inputs.length) {
@@ -7988,19 +8070,22 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         .map((node) => node.content.trim() || node.prompt.trim())
         .filter(Boolean)
         .join("\n\n") ||
-      inputArts[0]?.prompt?.trim() ||
+      inheritableImagePrompt(inputArts[0]?.prompt) ||
       FAITHFUL_REGEN_PROMPT;
     setGenError(null);
     const generationSize = generationPlaceholderSize(opts?.ratio || genRatio);
     const livePend = rfRef.current?.getNode(pend.id)?.position ?? pendNodesRef.current.find(node => node.id === pend.id) ?? pend;
     const generationPosition = generationPositionForTask(livePend, livePend, generationSize, []);
     setPendNodes((prev) =>
-      prev.map((p) => (p.id === pend.id ? { ...p, generationFailure: undefined, onGenerationCheck: undefined, generating: true, generationStage: "preparing", generationStartedAt: Date.now(),
+      prev.map((p) => (p.id === pend.id ? { ...p, generationFailure: undefined, onGenerationRetry: undefined, generating: true, generationStage: "preparing", generationStartedAt: Date.now(),
         ...generationPosition, generationSize, generationCount: normalizeCanvasCount(genCount) } : p))
     );
     let attempted = false, terminal = false, jobId: string | undefined, resultIds: string[] = [];
     let failure: GenerationFailure | undefined;
     const requestAccount = canvasAccountRef.current, requestProject = activeProjectRef.current?.key || null;
+    const requestWorkspace = currentWorkspace(), requestOwner = user.email.toLowerCase();
+    const requestEpoch = canvasContextEpochRef.current;
+    const current = () => requestAccount === canvasAccountRef.current && requestProject === (activeProjectRef.current?.key || null) && requestEpoch === canvasContextEpochRef.current && currentWorkspace() === requestWorkspace && (opts?.isCurrent?.() ?? true);
     try {
       const fd = new FormData();
       fd.append("prompt", promptToUse);
@@ -8027,8 +8112,10 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           JSON.stringify(inputArts.slice(1).map((a) => a.id))
         );
       }
+      // A text-only creation anchors its original text project, never an unrelated image.
+      if (!inputArts.length && pend.parentId?.startsWith("text-") && inputTextNodes.some(node => node.id === pend.parentId)) fd.set("parentId", pend.parentId);
       // 把每个输入图下载后作为参考图一起送(图生图/合并);无输入=纯文生图
-      for (const a of inputArts) {
+      for (const a of referenceInputs ? [] : inputArts) {
         try {
           const blob = await readBrowserImage(a.image);
           fd.append(
@@ -8037,35 +8124,39 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           );
         } catch { throw new ImagegenHttpError("参考图片加载失败，请重新选择或上传后再试", 0, false); }
       }
-      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if(referenceInputs)await appendComposerReferences(fd,referenceInputs);
+      if (!current()) return false;
       attempted = true;
       const startRes = await privateFetch("/api/generate-image", {
         method: "POST",
         headers: await authHeader(),
-        body: fd, isCurrent: opts?.isCurrent,
+        body: fd, isCurrent: current,
       });
       const start = await readJsonSafe(startRes);
       if (!startRes.ok) throw new ImagegenHttpError(start.error || t("canvas.genFail"), startRes.status, start.accepted === false || [400,401,403,409,413,422,429].includes(startRes.status) ? false : undefined);
       jobId = start.jobId;
       if (!jobId) throw new Error(t("canvas.genFail"));
-      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if (!current()) return false;
       rememberGenerationDrag(pend.id, rfRef.current?.getNode(pend.id)?.position ?? generationPosition, true);
       setPendNodes(current => current.map(p => p.id === pend.id ? { ...p, generationStage: "generating" } : p));
-      let deadline = Date.now() + 6 * 60 * 1000;
+      const deadline = Date.now() + 6 * 60 * 1000;
       let newIds: string[] = [];
       let generatedSizes: { id: string; width?: number; height?: number }[] = [];
       for (;;) {
         await new Promise((r) => setTimeout(r, 2500));
         if (Date.now() > deadline) throw new Error(t("canvas.genFail"));
+        const pollHeaders = new Headers(await authHeader());pollHeaders.set('x-naumi-workspace',requestWorkspace);
+        if(requestProject&&requestProject!=="workspace")pollHeaders.set('x-naumi-project-context',requestProject);else pollHeaders.delete('x-naumi-project-context');
+        if (!current()) return false;
         const pr = await fetch(
           `/api/generate-image?job=${encodeURIComponent(jobId)}`,
-          { cache: "no-store", headers: await authHeader() }
+          { cache: "no-store", headers: pollHeaders }
         );
         const pj = await readJsonSafe(pr);
-        if (opts?.isCurrent && !opts.isCurrent()) return false;
+        if (!current()) return false;
         if (pr.ok && pj.user) applyServerUser(pj.user);
         if (!pr.ok) throw new Error(pj.error || t("canvas.genFail"));
-        if(pj.status==="pending"){const queued=pj.operationStatus==="queued";if(queued)deadline=Date.now()+6*60*1000;setPendNodes(current=>current.map(p=>p.id===pend.id?{...p,generationStage:queued?"queued":"generating"}:p));}
+        if(pj.status==="pending")setPendNodes(current=>current.map(p=>p.id===pend.id?{...p,generationStage:"generating"}:p));
         if (pj.status === "done") {
           const warning=imageOutputWarningText(pj.warnings);if(warning)flashTip(warning);
           setPendNodes(current => current.map(p => p.id === pend.id ? { ...p, generationStage: "saving" } : p));
@@ -8081,11 +8172,10 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         if (pj.status === "error") {
           terminal = !pj.reviewRequired && pj.operationStatus !== "needs_attention";
           resultIds = (pj.images || []).filter((image: { id?: string; url?: string }) => image.id && image.url).map((image: { id: string }) => image.id);
-          if((pj.operationStatus==="failed"||pj.operationStatus==="cancelled")&&!resultIds.length)completeCanvasReceipt(jobId);
           throw new Error(pj.error || t("canvas.genFail"));
         }
       }
-      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if (!current()) return false;
       // 把生成结果落到空白节点的位置
       if (newIds.length) {
         const livePosition = rfRef.current?.getNode(pend.id)?.position ?? pendNodesRef.current.find(node => node.id === pend.id) ?? generationPosition;
@@ -8107,16 +8197,18 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           })
         );
         // 已有项目不跳转；新画布仅在用户仍选中本占位时打开首个结果项目。
+        if (!current()) return false;
         if (selectedPendIdRef.current === pend.id) {
           if (!activeKey) pendingNodeRef.current = newIds[0];
         }
       }
-      if (opts?.isCurrent && !opts.isCurrent()) return false;
-      const fresh = await mergeWorks(newIds);
-      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if (!current()) return false;
+      const fresh = await mergeWorks(newIds,current);
+      if (!current()) return false;
       assertGenerationResultsPresent(newIds, fresh);
+      if(jobId&&newIds.every(id=>worksRef.current?.some(art=>art.id===id&&!!art.image)))completeCanvasImagegen(jobId,{owner:requestOwner,project:requestProject||"workspace",workspace:requestWorkspace});
       setPendNodes((prev) => prev.filter((p) => p.id !== pend.id));
-      completeCanvasReceipt(jobId);
+
       setSelectedPendId((current) => (current === pend.id ? null : current));
       pushAddUndo(newIds[0] ?? null, fresh);
       if (newIds.length && inputTextNodes.length) {
@@ -8137,7 +8229,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       }
       return true;
     } catch (e) {
-      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if (!current()) return false;
       if (requestAccount !== canvasAccountRef.current || requestProject !== (activeProjectRef.current?.key || null)) return false;
       if (e instanceof ImagegenPreparationCancelled) {
         setPendNodes(nodes=>nodes.map(node=>node.id===pend.id?{...node,generating:false,generationFailure:undefined}:node));
@@ -8149,10 +8241,15 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       else flashTip(`${pend.label}：${message}`);
       const retainedFailure = failure;
       setPendNodes((prev) => prev.map((p) => p.id === pend.id ? { ...p, generating: false, generationFailure: retainedFailure,
-        onGenerationCheck: jobId ? () => checkGenerationReceipt({ jobId: jobId!, pendId: pend.id, operationKey, position: generationPosition, account: requestAccount, project: requestProject }) : undefined } : p));
+        onGenerationRetry: resultIds.length ? async () => {
+          if(!current())return;
+          const fresh=await mergeWorks(resultIds,current);if(!current())return;assertGenerationResultsPresent(resultIds,fresh);
+          if(jobId&&resultIds.every(id=>worksRef.current?.some(art=>art.id===id&&!!art.image)))completeCanvasImagegen(jobId,{owner:requestOwner,project:requestProject||"workspace",workspace:requestWorkspace});
+          setPendNodes(nodes=>nodes.filter(node=>node.id!==pend.id));setSelectedPendId(id=>id===pend.id?null:id);setGenError(null);
+        } : () => generatePend({pend:{...pend,generating:false,generationFailure:undefined},prompt:text,referenceInputs}) } : p));
       return false;
     } finally {
-      if (!generationFailureBlocks(failure)) generationOperationRef.current.delete(operationKey);
+      generationOperationRef.current.delete(operationKey);
     }
   }
   // 占位节点里选了图片 → 带进度上传 → 完成后移除占位、刷新出真节点
@@ -8740,7 +8837,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                 {t("canvas.ratio")}
               </p>
               <div className="grid grid-cols-4 gap-2">
-                {CANVAS_RATIOS.filter(r => generationParameters.ratios.includes(r.id)).map((r) => (
+                {generationParameters.ratios.map(id => CANVAS_RATIOS.find(r => r.id === id) || { id, w: Number(id.split(":")[0]), h: Number(id.split(":")[1]) }).map((r) => (
                   <button
                     key={r.id}
                     type="button"
@@ -8764,6 +8861,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           </CanvasParameterPopover>
       : null;
 
+  const recoveryScope={owner:user.email.toLowerCase(),workspace:currentWorkspace(),project:activeKey||"workspace"};
+  const recoveryAccount=canvasAccountRef.current,recoveryEpoch=canvasContextEpochRef.current;
+  const recoveryCurrent=()=>recoveryAccount===canvasAccountRef.current&&recoveryEpoch===canvasContextEpochRef.current&&recoveryScope.workspace===currentWorkspace()&&recoveryScope.project===(activeProjectRef.current?.key||"workspace");
   return (
     <PendContext.Provider value={{ onUpload: onPendUpload, onRemove: onPendRemove }}>
     <TextNodeContext.Provider
@@ -8780,6 +8880,15 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       "flex h-dvh min-h-[100svh] flex-col overflow-hidden bg-background text-foreground",
       lightCanvas ? "canvas-ui-light" : "dark canvas-ui-dark"
     )}>
+      {!readOnly&&<ImagegenPendingRecovery {...recoveryScope} isCurrent={recoveryCurrent} onAttach={async(ids,isMounted)=>{
+        const current=()=>recoveryCurrent()&&isMounted();if(!current())return false;
+        const fresh=await mergeWorks(ids,current);if(!current())return false;
+        assertGenerationResultsPresent(ids,fresh);
+        // A queued React updater is not delivery. Observe the committed canvas
+        // after one frame; a suspended/stale render retains its original receipt.
+        await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+        return current()&&ids.every(id=>worksRef.current?.some(art=>art.id===id&&!!art.image));
+      }}/>}
       {unsavedTextCount>0 && <div role="alert" className="fixed bottom-6 left-1/2 z-[200] flex -translate-x-1/2 items-center gap-3 rounded-lg border border-amber-500 bg-background px-4 py-3 text-sm shadow-lg">
         <span>{t("canvas.unsavedChanges")} ({unsavedTextCount})</span>
         <button className="font-semibold underline" onClick={()=>void Promise.all(Array.from(unsavedTextRef.current.values()).map(node=>persistTextNode(node)))}>{t("canvas.retrySave")}</button>
@@ -9874,7 +9983,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                     items={[
                       { id: "text", icon: Type, label: t("canvas.toolbar.addText"), onSelect: () => createCanvasNode("text") },
                       { id: "image-node", icon: ImagePlus, label: t("canvas.toolbar.addImageNode"), onSelect: () => createCanvasNode("image") },
-                      { id: "video-node", icon: Video, label: L("新增视频节点", "Add video node"), disabled: !canFeature("video"), onSelect: () => createCanvasNode("video") },
+                      { id: "video-node", icon: Video, label: videoNodeCreateLabel, disabled: !canFeature("video")||videoNodeCreateDisabled, onSelect: () => createCanvasNode("video") },
                     ]}
                   />
                   <button type="button" data-tool="text" aria-label={t("canvas.toolbar.addText")} title={t("canvas.toolbar.addText")}
@@ -9920,6 +10029,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
               )}
 
               {mixedNativeSelection&&!readOnly&&<BatchSelectionToolbar label={L("节点操作","Node actions")} selectionLabel={L(`已选择 ${multiSel.length} 个节点`,`${multiSel.length} nodes selected`)} clearLabel={t("canvas.batchClear")} testId="mixed-node-batch-bar" onClear={()=>clearCanvasSelection(true)} primaryAction={batchRunButton(L(`批量运行 (${selectionRunCount})`, `Run selection (${selectionRunCount})`))}>
+                {selectedTextBatchNodes.length > 0 && selectedBatchArts.length > 0 && <FeatureVisible feature="generate"><button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" disabled={!nodeSettingsReady || textImageSubmitting || selectedTextBatchNodes.some(node => isNodeLocked(node.id) || node.status === "generating")} onClick={() => openTextImageMenu(selectedTextBatchNodes.map(node => node.id), selectedBatchIds)}><ImageIcon className="mr-1.5 inline h-4 w-4" />{t("canvas.genImages")}</button></FeatureVisible>}
                 <button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" onClick={()=>copyCanvasSelection(multiSel)}>{t("canvas.copyNode")}</button>
                 <button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" disabled={historySaving||multiSel.some(isNodeLocked)} onClick={()=>void duplicateCanvasNodes(multiSel)}>{t("canvas.duplicate")}</button>
                 <button type="button" className="canvas-ui-action rounded-lg px-3 py-2 text-xs" disabled={historySaving||multiSel.some(isNodeLocked)} onClick={()=>batchDelete(multiSel)}>{t("canvas.delete")}</button>
@@ -10061,10 +10171,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                   </button>
                   <button
                     type="button"
+                    disabled={!canFeature("generate") || !nodeSettingsReady || textImageSubmitting || selectedTextBatchNodes.some(node => isNodeLocked(node.id) || node.status === "generating")}
                     onClick={() =>
-                      setGenImageMenu({
-                        textNodeIds: selectedTextBatchNodes.map((node) => node.id),
-                      })
+                      openTextImageMenu(selectedTextBatchNodes.map((node) => node.id))
                     }
                     className="flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold canvas-ui-action transition-colors"
                   >
@@ -10357,7 +10466,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
             <ContextMenuSurface x={nodeTypeMenu.cx} y={nodeTypeMenu.cy} light={true} onClose={() => setNodeTypeMenu(null)}>
               <Item label={t("canvas.toolbar.addText")} disabled={readOnly} onClick={() => createCanvasNode("text", nodeTypeMenu)} />
               <Item label={t("canvas.toolbar.addImageNode")} disabled={readOnly} onClick={() => createCanvasNode("image", nodeTypeMenu)} />
-              <Item label={L("新增视频节点", "Add video node")} disabled={readOnly || !canFeature("video")} onClick={() => createCanvasNode("video", nodeTypeMenu)} />
+              <Item label={videoNodeCreateLabel} disabled={readOnly || !canFeature("video") || videoNodeCreateDisabled} onClick={() => createCanvasNode("video", nodeTypeMenu)} />
             </ContextMenuSurface>
           </div>}
 
@@ -10480,7 +10589,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                       <>
                         <Item label={t("canvas.editName")} disabled={mutationDisabled} onClick={() => { setNodeRenameValue(textNode.title); setRenamingNodeId(textNode.id); }} />
                         <Item label={t("canvas.toolbar.productCopy")} disabled={mutationDisabled || assistBusy} onClick={() => setProductPicker({ textNodeIds: [textNode.id] })} />
-                        <FeatureVisible feature="generate"><Item label={t("canvas.toolbar.textToImages")} disabled={mutationDisabled || textNode.status === "generating"} onClick={() => setGenImageMenu({ textNodeIds: [textNode.id] })} /></FeatureVisible>
+                        <FeatureVisible feature="generate"><Item label={t("canvas.toolbar.textToImages")} disabled={mutationDisabled || textNode.status === "generating"} onClick={() => openTextImageMenu([textNode.id])} /></FeatureVisible>
                         <Sep />
                         <Item label={t("canvas.copyNode")} onClick={()=>copyCanvasSelection(multiSel.includes(textNode.id)?multiSel:[textNode.id])}/>
                         <Item label={t("canvas.duplicate")} disabled={mutationDisabled} onClick={()=>void duplicateCanvasNodes(multiSel.includes(textNode.id)?multiSel:[textNode.id])}/>
@@ -10877,8 +10986,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                   })),
                   { id: "workflow", icon: Workflow, label: t("canvas.toolbar.workflow"), hint: t("canvas.toolbar.workflowHint"),
                     disabled: !selected || readOnly, onSelect: () => setComfyOpen(true) },
-                  { id: "video", icon: Video, label: t("canvas.toolbar.video"), hint: t("canvas.toolbar.videoHint"),
-                    disabled: readOnly, onSelect: () => { void openVideoNodeFromSelection(); } },
+                  { id: "video", icon: Video, label: videoNodeCreationReady?t("canvas.toolbar.video"):videoNodeCreateLabel, hint: t("canvas.toolbar.videoHint"),
+                    disabled: readOnly||videoNodeCreateDisabled, onSelect: () => { void openVideoNodeFromSelection(); } },
                   ...(selected ? [
                     {id:"copy-node",icon:Copy,label:t("canvas.copyNode"),onSelect:()=>copyNodeToClip(selected,true)},
                     {id:"copy-image",icon:ImageIcon,label:t("canvas.copyImage"),onSelect:()=>void copyImageToClipboard(selected.image)},
@@ -10967,7 +11076,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
               </button>
               <FeatureVisible feature="generate"><button
                 type="button"
-                onClick={() => setGenImageMenu({ textNodeIds: [selectedText.id] })}
+                disabled={!nodeSettingsReady || textImageSubmitting || isNodeLocked(selectedText.id) || selectedText.status === "generating"}
+                onClick={() => openTextImageMenu([selectedText.id])}
                 aria-label={t("canvas.toolbar.textToImages")}
                 title={t("canvas.genImagesHint")}
                 className="canvas-ui-action flex items-center gap-1.5 whitespace-nowrap rounded-[9px] px-3 py-2 text-[13px] font-semibold transition-colors"
@@ -11279,7 +11389,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
             onCancel={()=>{if(selectedVideo.lastTaskId)void videoTaskStore.cancel(selectedVideo.lastTaskId).catch(error=>flashTip(error.message));}}
             email={targetEmail||user?.email} models={videoCatalog} catalogLoading={videoModelCatalog.loading} catalogError={videoModelCatalog.error} onRetryCatalog={videoModelCatalog.refresh}
             choices={videoInputChoices} light={lightCanvas} readOnly={readOnly||!nodeSettingsReady||isNodeLocked(selectedVideo.id)} onClose={()=>{setVideoDockAdvancedId(null);setSelectedId(null);}}
-            onSave={draft=>saveVideoDraft(selectedVideo.id,draft)} onGenerate={(draft,quote,onPersisted)=>generateVideoDraft(selectedVideo.id,draft,quote,onPersisted)}
+            onSave={draft=>saveVideoDraft(selectedVideo.id,draft)} onGenerate={(draft,quote,onPersisted,count)=>generateVideoDraft(selectedVideo.id,draft,quote,onPersisted,count)}
+            onOptimize={async(prompt,signal)=>{const response=await privateFetchRaw('/api/prompt-assist',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({idea:prompt,mode:'optimize',tool:'canvas-video'}),signal});const data=await readJsonSafe(response);if(!response.ok||typeof data?.prompt!=='string')throw new Error(data?.error||'提示词优化失败，原文已保留');return data.prompt;}}
             onImport={async files=>{try{const choices=await videoAssetStore.upload(files,selectedVideo.projectKey);await mergeWorks(choices.map(choice=>choice.nodeId));return choices;}catch(cause){if(cause instanceof VideoAssetImportError&&cause.choices.length)await mergeWorks(cause.choices.map(choice=>choice.nodeId));throw cause;}}}
             onLoadMoreAssets={videoAssetStore.loadMore} canLoadMoreAssets={!!videoAssetStore.nextCursor}/>}
           {/* 底部生成器(配方):选中节点正下方居中,横向 dock(原型 dock) */}
@@ -11297,104 +11408,18 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
              kind="image" heading={selected.title || L("图片生成", "Image generation")} onDismiss={() => setSelectedId(null)} closeLabel={L("关闭创作栏", "Close composer")}>
               {/* dbody:风格/标记/聚焦 chips + 引用图 + 提示词(对齐原型 .cz-dock .dbody) */}
               <div data-composer-body="true" className="min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5">
-                <div className="mb-3 flex flex-wrap items-center gap-2">
-                  {/* 引用图:上一级父节点的图(本节点由此生成);多输入则全部显示。
-                      悬停右上角"×"可移除(改用自己上传的参考图) */}
-                  {visibleDockRefs.map((ref) => (
-                    <div
-                      key={ref.id}
-                      className="group relative h-[46px] w-[46px] flex-none overflow-hidden rounded-[9px] border border-[var(--canvas-ui-border)]"
-                    >
-                      <button
-                        type="button"
-                        title={ref.title}
-                        onClick={() =>
-                          setLightbox({ src: ref.image, alt: ref.title })
-                        }
-                        className="block h-full w-full"
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <CachedImage
-                          src={cdnUrl(ref.image)}
-                          alt={ref.title}
-                          className="h-full w-full object-cover"
-                        />
-                      </button>
-                      {!readOnly && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setHiddenRefIds((prev) =>
-                              prev.includes(ref.id) ? prev : [...prev, ref.id]
-                            )
-                          }
-                          aria-label={t("canvas.removeImage")}
-                          className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl-md bg-black/65 text-white opacity-0 transition-opacity group-hover:opacity-100"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                  {!readOnly &&
-                    extraPreviews.map((src, i) => (
-                      <div
-                        key={i}
-                        className="relative h-[46px] w-[46px] flex-none overflow-hidden rounded-[9px] border border-[var(--canvas-ui-border)]"
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <CachedImage
-                          src={src}
-                          alt={`ref ${i + 1}`}
-                          className="h-full w-full object-cover"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => removeExtra(i)}
-                          aria-label={t("canvas.removeImage")}
-                          className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl-md bg-black/65 text-white"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      </div>
-                    ))}
-                  {!readOnly && (
-                    <>
-                      <input
-                        ref={extraInputRef}
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        multiple
-                        className="hidden"
-                        onChange={(e) => pickExtra(e.target.files)}
-                      />
-                      {extraFiles.length < MAX_TOTAL_IMAGES - 1 && (
-                        <button
-                          type="button"
-                          onClick={() => extraInputRef.current?.click()}
-                          title={t("canvas.toolbar.addReference")}
-                          aria-label={t("canvas.toolbar.addReference")}
-                          className="canvas-ui-action flex h-[46px] w-[46px] flex-none items-center justify-center rounded-[9px] border border-dashed border-[var(--canvas-ui-border)] transition-colors hover:!border-[#6366f1]/60"
-                        >
-                          <Upload className="h-4 w-4" />
-                        </button>
-                      )}
-                    </>
-                  )}
-
-
-                </div>
-
-                {/* 提示词:短内容至少约 5 行，长内容自适应增长，超过上限后内部滚动。 */}
-                <Textarea
-                  ref={promptAreaRef}
-                  aria-label="节点提示词"
-                  value={editPrompt}
-                  readOnly={readOnly}
-                  placeholder={readOnly ? "" : t("canvas.promptPlaceholder")}
-                  onChange={(e) => setEditPrompt(e.target.value)}
-                  className="canvas-ui-text min-h-[112px] max-h-[220px] resize-none overflow-y-hidden border-0 bg-transparent px-0 py-0.5 text-sm leading-relaxed shadow-none placeholder:text-[var(--canvas-ui-muted)] focus-visible:ring-0"
-                />
+                <ImageReferenceComposer key={imageDraft.key || imageDraftNodeId} references={composerReferences} prompt={editPrompt} onPrompt={setEditPrompt}
+                  onRole={(key,role)=>imageDraft.setReferenceBindings(changeImageReferenceRole(imageReferenceState.bindings,key,role))}
+                  onRemove={removeComposerReference} onPreview={ref=>setLightbox({src:ref.url,alt:ref.title})}
+                  onLocate={locateComposerReference} english={locale === "en"} error={referenceError}
+                  textareaRef={promptAreaRef} readOnly={readOnly} placeholder={t("canvas.promptPlaceholder")}>
+                  {!readOnly && <>
+                    <input ref={extraInputRef} type="file" accept="image/png,image/jpeg,image/webp" multiple className="hidden" onChange={event=>pickExtra(event.target.files)} />
+                    {composerReferences.length < MAX_TOTAL_IMAGES && <button type="button" onClick={()=>extraInputRef.current?.click()}
+                      title={t("canvas.toolbar.addReference")} aria-label={t("canvas.toolbar.addReference")}
+                      className="canvas-ui-action flex h-[68px] w-12 flex-none items-center justify-center rounded-[10px] border border-dashed border-[var(--canvas-ui-border)] hover:!border-[#6366f1]/60"><Upload className="h-4 w-4" /></button>}
+                  </>}
+                </ImageReferenceComposer>
                 {genError && (
                   <p className="pb-1 text-xs font-medium text-red-400">
                     {genError}
@@ -11436,7 +11461,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                     }
                   />
                   {ratioControl}
-                  <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} />
+                  <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} ratio={generationMode === "triptych" ? "16:9" : genRatio} quantity={selectedGenerationCount} />
                   {generationMode === "standard" || generationMode === "detail" ? (
                     <ImageCountControl
                       value={genCount}
@@ -11451,6 +11476,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                         : t("canvas.viewSheetCount")}
                     </span>
                   )}
+                  <CanvasPromptOptimizer contextKey={imageDraft.key} prompt={editPrompt} disabled={readOnly || !nodeSettingsReady || selectedGenerating || isNodeLocked(selected.id)} english={locale === "en"}
+                    onOptimize={(prompt, signal) => optimizeCanvasPrompt("canvas-image", prompt, signal)} onApply={setEditPrompt}/>
                   <CanvasComposerOptions label={L("更多图片参数", "More image settings")}><DarkSelect
                         dir="up"
                         light={true}
@@ -11508,7 +11535,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                   </button></CanvasComposerOptions> </>} actions={<>
 
                   <GenerationSubmitAction generating={selectedGenerating} failure={selectedGenerationFailure}
-                    onGenerate={generateChild} onCheck={selectedGenerationCheck} english={locale === "en"} />
+                    onGenerate={generateChild} english={locale === "en"} />
                  </>}/>
               )}
             </CanvasComposerShell>
@@ -11524,36 +11551,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
 
              kind="image" heading={L("图片生成", "Image generation")} onDismiss={() => setSelectedPendId(null)} closeLabel={L("关闭创作栏", "Close composer")}>
               <div data-composer-body="true" className="min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5">
-                <div className="mb-3 flex flex-wrap items-center gap-2">
-                  {pendInputArts.length > 0 ? (
-                    pendInputArts.map((a) => (
-                      <button
-                        key={a.id}
-                        type="button"
-                        title={a.title}
-                        onClick={() => setLightbox({ src: a.image, alt: a.title })}
-                        className="h-[46px] w-[46px] flex-none overflow-hidden rounded-[9px] border border-[var(--canvas-ui-border)]"
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <CachedImage
-                          src={cdnUrl(a.image)}
-                          alt={a.title}
-                          className="h-full w-full object-cover"
-                        />
-                      </button>
-                    ))
-                  ) : null}
-
-
-                </div>
-                <Textarea
-                  ref={pendPromptRef}
-                  aria-label="节点提示词"
-                  value={editPrompt}
-                  placeholder={t("canvas.pendPromptPlaceholder")}
-                  onChange={(e) => setEditPrompt(e.target.value)}
-                  className="canvas-ui-text min-h-[112px] max-h-[220px] resize-none overflow-y-hidden border-0 bg-transparent px-0 py-0.5 text-sm leading-relaxed shadow-none placeholder:text-[var(--canvas-ui-muted)] focus-visible:ring-0"
-                />
+                <ImageReferenceComposer key={imageDraft.key || imageDraftNodeId} references={composerReferences} prompt={editPrompt} onPrompt={setEditPrompt}
+                  onRole={(key,role)=>imageDraft.setReferenceBindings(changeImageReferenceRole(imageReferenceState.bindings,key,role))}
+                  onRemove={removeComposerReference} onPreview={ref=>setLightbox({src:ref.url,alt:ref.title})}
+                  onLocate={locateComposerReference} english={locale === "en"} error={referenceError}
+                  textareaRef={pendPromptRef} placeholder={t("canvas.pendPromptPlaceholder")} />
                 {genError && (
                   <p className="pb-1 text-xs font-medium text-red-400">
                     {genError}
@@ -11586,15 +11588,17 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                   }
                 />
                 {ratioControl}
-                <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} />
+                <ImageQualityControl compact feature="canvas.image" modelId={genModel} resolution={genResolution} ratio={genRatio} quantity={genCount} />
                 <ImageCountControl
                   value={genCount}
                   onChange={setGenCount}
                   light={true}
                 />
+                <CanvasPromptOptimizer contextKey={imageDraft.key} prompt={editPrompt} disabled={readOnly || !nodeSettingsReady || selectedPendGenerating || isNodeLocked(selectedPend.id)} english={locale === "en"}
+                  onOptimize={(prompt, signal) => optimizeCanvasPrompt("canvas-image", prompt, signal)} onApply={setEditPrompt}/>
                  </>} actions={<>
                 <GenerationSubmitAction generating={selectedPendGenerating} failure={selectedPend.generationFailure}
-                  onGenerate={() => void generatePend()} onCheck={selectedPend.onGenerationCheck} english={locale === "en"} />
+                  onGenerate={() => generatePend()} english={locale === "en"} />
                </>}/>
             </CanvasComposerShell>
           )}
@@ -11842,6 +11846,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
               )}
               <CanvasComposerFooter testId="text-node-dock-footer" controls={<>
                 <TextModelSelect feature="canvas.text-generate" compact dark={false} direction="up" />
+                <CanvasPromptOptimizer contextKey={JSON.stringify([user?.email, targetEmail, activeKey, selectedText.id])} prompt={textPrompt}
+                  disabled={readOnly || !nodeSettingsReady || selectedText.status === "generating" || assistBusy || isNodeLocked(selectedText.id)} english={locale === "en"}
+                  onOptimize={(prompt, signal) => optimizeCanvasPrompt("canvas-text", prompt, signal)} onApply={setTextPrompt}/>
 
                 <button
                   type="button"
@@ -11864,7 +11871,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                 </button>
                 <FeatureVisible feature="generate"><button
                   type="button"
-                  onClick={() => setGenImageMenu({ textNodeIds: [selectedText.id] })}
+                  disabled={!nodeSettingsReady || textImageSubmitting || isNodeLocked(selectedText.id) || selectedText.status === "generating"}
+                  onClick={() => openTextImageMenu([selectedText.id])}
                   title={t("canvas.genImagesHint")}
                   className={cn(
                     "flex h-9 items-center gap-1.5 rounded-[9px] border px-3 text-[11px] font-semibold transition-colors",
@@ -11927,7 +11935,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
             contextImages={currentAssistantReferences().map(artwork => ({ id: artwork.id, title: artwork.title, image: cdnUrl(artwork.image) }))}
             onUploadImages={files=>void uploadAssistantImages(files)} uploadingImages={assistantUploading} uploadError={assistantUploadError}
             onRemoveReference={id=>{if(assistantBusy||assistantUploadToken.current)return;setAssistantAttachments(current=>current.filter(art=>art.id!==id));setAssistantExcludedReferences(current=>[...current,id]);setAssistantUploadError(null);assistantRetry.current=null;}}
-            selectedSkill={assistantSkill} onSkillSelect={skill => { setAssistantSkill(skill); assistantRetry.current = null; }} skillAccountKey={user?.email || ""} skillSessionId={assistantSessionId.current} turns={assistantTurns} input={assistantInput} busy={assistantBusy} error={assistantError} steps={assistantSteps} english={locale === "en"} responding={assistantResponding} activity={assistantActivity} attention={orbCompanion.model.attention} onStop={() => void stopAssistantTask()}
+            selectedSkill={assistantSkill} onSkillSelect={skill => { setAssistantSkill(skill); assistantRetry.current = null; }} skillAccountKey={user?.email || ""} skillSessionId={assistantSessionId.current} turns={assistantTurns} input={assistantInput} busy={assistantBusy} error={assistantError} canContinue={!!assistantContinueTurn} onContinue={()=>void sendAssistantMessage(true)} steps={assistantSteps} english={locale === "en"} responding={assistantResponding} activity={assistantActivity} attention={orbCompanion.model.attention} onStop={() => void stopAssistantTask()}
             labels={{title: t("canvas.assistant.title"),
               scrollToBottom: t("canvas.assistant.scrollToBottom"),
               newChat: t("canvas.assistant.newChat"),
@@ -11957,11 +11965,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
             costLabel={billing.catalog?.features["canvas.assistant"]?.prices.medium?.["1K"] === 0 ? "对话免费 · 生图另行计费" : billing.catalog?.features["canvas.assistant"]?.prices.medium?.["1K"] != null ? `${billing.catalog.features["canvas.assistant"].prices.medium["1K"]} 积分 / 轮 · 生图另行计费` : "对话报价加载中 · 生图另行计费"}
             onInputChange={value => { setAssistantInput(value); orbCue({ type: "draft", text: value }); }} onSend={() => void sendAssistantMessage()}
             onClearReference={()=>{if(assistantUploadToken.current)return;setAssistantAttachments([]);setAssistantExcludedReferences([]);setAssistantArtworkId(null);setSelectedId(null);setSelectedTextId(null);assistantRetry.current=null;}}
-            onNewChat={() => { if(assistantUploadToken.current)return;setAssistantAttachments([]);setAssistantExcludedReferences([]);setAssistantUploadError(null);orbCue({ type: "reset" }); assistantSessionId.current = browserRandomUUID(); setAssistantSteps([]); setAssistantOutcome("idle"); setAssistantTurns([]); setAssistantInput(""); setAssistantError(null); assistantRetry.current = null; }}
+            onNewChat={() => { if(assistantUploadToken.current)return;setAssistantAttachments([]);setAssistantExcludedReferences([]);setAssistantUploadError(null);orbCue({ type: "reset" }); assistantSessionId.current = browserRandomUUID(); setAssistantSteps([]); setAssistantOutcome("idle"); setAssistantTurns([]); setAssistantInput(""); setAssistantError(null); setAssistantContinueTurn(null); assistantRetry.current = null; }}
             historyLoader={async () => { const response=await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey||"workspace")}`);const data=await expectJsonOk(response,"历史记录读取失败");return (data.sessions||[]).map((session:{id:string;title:string;updatedAt:string;anchorId:string})=>({...session,turns:[]})); }}
             onRenameHistory={async(id,title)=>{await expectJsonOk(await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey || "workspace")}&id=${encodeURIComponent(id)}`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({title})}),"会话改名失败");}}
-            onDeleteHistory={async(id)=>{await expectJsonOk(await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey || "workspace")}&id=${encodeURIComponent(id)}`,{method:"DELETE"}),"删除会话失败");if(assistantSessionId.current===id){orbCue({ type: "reset" }); assistantSessionId.current=browserRandomUUID();setAssistantTurns([]);setAssistantSteps([]); setAssistantOutcome("idle");}}}
-            onRestoreChat={(turns,id) => { if(id){void restoreAssistantConversation(anchor?.id||"",id);return;}orbCue({ type: "reset" }); assistantSessionId.current=browserRandomUUID();setAssistantSteps([]); setAssistantOutcome("idle");setAssistantTurns(turns);setAssistantInput("");setAssistantError(null);assistantRetry.current=null; }}
+            onDeleteHistory={async(id)=>{await expectJsonOk(await privateFetchRaw(`/api/canvas/assistant?projectKey=${encodeURIComponent(activeKey || "workspace")}&id=${encodeURIComponent(id)}`,{method:"DELETE"}),"删除会话失败");if(assistantSessionId.current===id){orbCue({ type: "reset" }); assistantSessionId.current=browserRandomUUID();setAssistantContinueTurn(null);setAssistantError(null);setAssistantTurns([]);setAssistantSteps([]); setAssistantOutcome("idle");}}}
+            onRestoreChat={(turns,id) => { if(id){void restoreAssistantConversation(anchor?.id||"",id);return;}orbCue({ type: "reset" }); assistantSessionId.current=browserRandomUUID();setAssistantSteps([]); setAssistantOutcome("idle");setAssistantTurns(turns);setAssistantInput("");setAssistantError(null);setAssistantContinueTurn(null);assistantRetry.current=null; }}
             onClose={closeAssistant}
             onPreview={image => setLightbox({ src: image.image, alt: image.title })}
             onCopy={copyAssistantText} feedbackLabels={locale === "en" ? { positive: "Helpful", negative: "Needs improvement" } : { positive: "有帮助", negative: "需要改进" }} onFeedback={positive => orbCue({ type: "feedback", positive })} renderContent={renderAssistantContent}
@@ -12022,55 +12030,11 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           </div>
         </div>
       )}
-      {/* 生成图片:纯产品 / 复刻竞品构图 两种模式 */}
-      {canFeature("generate") && genImageMenu && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-          onClick={() => setGenImageMenu(null)}
-        >
-          <div
-            data-testid="gen-image-menu"
-            className="flex w-full max-w-md flex-col gap-2 rounded-2xl border border-border bg-card p-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 className="mb-1 text-sm font-semibold">{t("canvas.genModeTitle")}</h3>
-            <button
-              type="button"
-              onClick={() => void generateImagesFromTextNodes(genImageMenu.textNodeIds, "pure")}
-              className="flex items-start gap-3 rounded-xl border border-border bg-background p-3 text-left transition-colors hover:border-primary/60"
-            >
-              <ImageIcon className="mt-0.5 h-4 w-4 text-primary" />
-              <span>
-                <span className="block text-sm font-semibold">{t("canvas.genModePure")}</span>
-                <span className="block text-xs text-muted-foreground">
-                  {t("canvas.genModePureDesc")}
-                </span>
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void generateImagesFromTextNodes(genImageMenu.textNodeIds, "replicate")
-              }
-              className="flex items-start gap-3 rounded-xl border border-border bg-background p-3 text-left transition-colors hover:border-primary/60"
-            >
-              <ScanSearch className="mt-0.5 h-4 w-4 text-primary" />
-              <span>
-                <span className="block text-sm font-semibold">{t("canvas.genModeReplicate")}</span>
-                <span className="block text-xs text-muted-foreground">
-                  {t("canvas.genModeReplicateDesc")}
-                </span>
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setGenImageMenu(null)}
-              className="mt-1 self-end rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted"
-            >
-              {t("canvas.close")}
-            </button>
-          </div>
-        </div>
+      {/* Universal text-to-image; specialized product modes are optional. */}
+      {canFeature("generate") && genImageMenu && textImageScopeCurrent(genImageMenu) && (
+        <TextImageGenerationDialog textCount={genImageMenu.textNodeIds.length} referenceCount={textImageReferenceCount(genImageMenu)}
+          locale={locale === "en" ? "en" : "zh"} busy={textImageSubmitting}
+          onClose={() => setGenImageMenu(null)} onGenerate={(mode, options) => void generateImagesFromTextNodes(mode, options)} />
       )}
       {/* 回收站:已删除作品(保留 180 天,可恢复 / 彻底删除) */}
       {trashOpen && (

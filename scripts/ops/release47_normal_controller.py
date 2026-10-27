@@ -28,6 +28,9 @@ def configure(cfg):
  require(all(re.fullmatch(r'naumi47-[A-Za-z0-9_.-]{1,80}',n) for n in [OLDWEB,OLDWORKER,WEB,WORKER]) and len({OLDWEB,OLDWORKER,WEB,WORKER})==4,'EXPLICIT_DISTINCT_SLOT_NAMES_REQUIRED')
  require(13000<=cfg['oldPort']<=13999 and 13000<=cfg['newPort']<=13999 and cfg['oldPort']!=cfg['newPort'],'DISTINCT_LOOPBACK_PORTS_REQUIRED')
  require(pathlib.Path(STATE).parent==pathlib.Path('/opt/naumi-staging/releases') and COOKIE.is_absolute(),'REVIEWED_STATE_AND_AUTH_PATHS_REQUIRED')
+ require(type(cfg.get('webMemoryMiB',2048)) is int and 1536<=cfg.get('webMemoryMiB',2048)<=2048,'REVIEWED_WEB_MEMORY_REQUIRED')
+ require(cfg.get('workerMemoryMiB',128)==(1024 if cfg.get('reviewedCombinedMedia') is True else 128),'REVIEWED_WORKER_MEMORY_REQUIRED')
+ require(bool(cfg.get('combinedMedia'))==(cfg.get('reviewedCombinedMedia') is True),'REVIEWED_COMBINED_MEDIA_REQUIRED')
 
 def now():return dt.datetime.now(dt.timezone.utc).isoformat()
 def enc(v):return recovery.encoded(v)
@@ -45,7 +48,11 @@ def transaction():
  finally:tx.__exit__(None,None,None)
 
 class Controller:
+ saas_controlled_recovery=False
  def __init__(self,tx,config):
+  require(not (config.get('releaseId','').startswith('release47-saas-') or
+          config.get('recoveryMode')=='saas-controlled-maintenance') or self.saas_controlled_recovery,
+          'SAAS_RECOVERY_CONTROLLER_REQUIRED')
   self.tx=tx;self.cfg=config;self.original=CANON.read_bytes();self.state=json.loads(self.original)
   self.disk=sha(self.original);self.web=public_identity(tx.inspect(OLDWEB));self.worker=public_identity(tx.inspect(OLDWORKER));self.db=public_identity(tx.inspect('naumi-staging-db-1'))
   self.de=environment(tx.inspect(self.db['id']));self.backup=ROOT/'transaction';self.runtime=dict(self.state['runtimeRecovery'])
@@ -66,6 +73,21 @@ class Controller:
   return rows[0]['rows'],rows[1]['rows'][0]
 
  def owners(self):return self.sql("SELECT json_build_object('rows',COALESCE(json_agg(row_to_json(t)),'[]')) FROM (SELECT state,kind,instance_id,boot_id FROM app_release_session_owners WHERE instance_id='"+OLDWEB+"')t;")[0]['rows']
+
+ def check_running_slots(self,extra=()):
+  running=set(self.tx.run(['docker','ps','-q','--no-trunc']).decode().splitlines())
+  required={self.web['id'],self.worker['id'],*[r['id'] for r in self.infra]}|set(extra)
+  permitted=set()
+  for pin in self.cfg.get('reviewedNasSidecars',[]):
+   row=self.tx.inspect(pin['id'])
+   require(all(public_identity(row).get(k)==pin.get(k) for k in ['id','name','image','startedAt']), 'NAS_SIDECAR_IDENTITY_CHANGED')
+   require(row['Config']['Cmd']==pin['command'] and row['Config']['Cmd'][0]=='node' and
+           row['Config']['Cmd'][1] in ['/work/migrate-media47.cjs','/verify.cjs'] and
+           not any(row['HostConfig'].get('PortBindings',{}).values()),'NAS_SIDECAR_NOT_A_REVIEWED_DATA_RUNNER')
+   require(all(not m['RW'] for m in row['Mounts'] if m['Destination'] in ['/media','/creds.json','/lifecycle','/migration']),
+           'NAS_SIDECAR_SOURCE_NOT_READ_ONLY')
+   if row['State']['Running']:permitted.add(row['Id'])
+  require(required.issubset(running) and running.issubset(required|permitted),'UNREGISTERED_RUNNING_CANDIDATE')
 
  def persist(self):
   require(sha(CANON.read_bytes())==self.disk,'CANONICAL_CAS_CHANGED')
@@ -92,7 +114,7 @@ class Controller:
 
  def worker_control(self,identity,action,operation):
   env=environment(self.tx.inspect(identity['id']));folder=self.tx.folder/('worker-controls-'+identity['id'][:12]);folder.mkdir(mode=0o700,exist_ok=True)
-  a=SimpleNamespace(container=identity['id'],expected_id=identity['id'],expected_image=identity['image'],expected_commit=env['SOURCE_COMMIT'],expected_origin=env['NAUMI_APP_ORIGIN'],action=action,operation_id=operation,tick_id=None)
+  a=SimpleNamespace(container=identity['id'],expected_id=identity['id'],expected_image=identity['image'],expected_commit=env['SOURCE_COMMIT'],expected_origin=env['NAUMI_APP_ORIGIN'],action=action,operation_id=operation,tick_id=None,require_media_worker=env.get('NAUMI_MEDIA_WORKER')=='1' or self.cfg.get('reviewedCombinedMedia') is True and identity['name']==WORKER)
   return worker_handoff.execute(a,folder,lambda argv:self.tx.run(argv).decode())
 
  def wait(self,fn,label,seconds=60):
@@ -205,8 +227,7 @@ class Controller:
    descriptor=self.tx.save('original-canonical.json',enc(self.state));self.tx.save('original-canonical-exact.json',self.original)
    self.succ=normal.begin(self.state,self.cfg,descriptor,self.incident_digest)
    self.succ.update(commit=self.cfg['commit'],buildVersion=self.cfg['version'],image=self.cfg['image'],previousRuntimeRecovery=copy.deepcopy(self.runtime))
-   running=self.tx.run(['docker','ps','-q','--no-trunc']).decode().splitlines()
-   require(set(running)=={self.web['id'],self.worker['id'],*[r['id'] for r in self.infra]},'UNREGISTERED_RUNNING_CANDIDATE')
+   self.check_running_slots()
    require(not self.tx.run(['ss','-Hltn','sport = :'+str(self.cfg['newPort'])]).strip(),'CANDIDATE_PORT_IN_USE')
    baseline_app=c.app_status(self.tx,self.web);require(baseline_app['observations']['unknownLeases']==0,'CURRENT_UNKNOWN_WORK_REQUIRES_RECONCILIATION')
    self.state.setdefault('normalBlueGreenReleases',{})[RELEASE]=self.succ;self.persist()
@@ -220,13 +241,15 @@ class Controller:
   if not getattr(self,'candidate_reused',False):
    self.pre=tasks.collect_task_snapshot(self.tx.run,self.db,self.tx.save,projection='proof',row_limit=self.cfg.get('snapshotRowLimit',5000),allow_absent_tables=tasks.ADDITIVE_TABLES,statement_timeout_ms=self.cfg.get('snapshotStatementTimeoutMs',5000))
    require(self.pre.public.get('tables'),'TASK_BASELINE_MISSING');self.phase('BACKED_UP')
-   require(int(next(l.split()[1] for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))//1024>=3200,'DUAL_SLOT_MEMORY_INSUFFICIENT')
+   web_memory=self.cfg.get('webMemoryMiB',2048);worker_memory=self.cfg.get('workerMemoryMiB',128)
+   require(int(next(l.split()[1] for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))//1024>=web_memory+worker_memory+1024,'DUAL_SLOT_MEMORY_INSUFFICIENT')
    image=json.loads(self.tx.run(['docker','image','inspect',self.cfg['image']]))[0];require(image['Id']==self.cfg['image'],'FIXED_IMAGE_MISSING')
-   self.newweb=self.op('web-create',lambda _:self.tx.clone_web(self.web,name=WEB,port=self.cfg['newPort'],image=self.cfg['image'],commit=self.cfg['commit'],memory_mib=2048,cpu=1.5,release_secret=secrets.token_urlsafe(48),state_dir=STATE+'/web',build_version=self.cfg['version'],reviewed_prior_state_dir=self.cfg['oldWebStateDir']))
-   self.newweb=self.op('web-start',lambda _:self.tx.start_candidate(self.newweb,dict(webPeakMiB=2048,workerPeakMiB=128,hostReserveMiB=1024),int(next(l.split()[1] for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))//1024))
+   if getattr(self,'partial_nas_web',False):self.newweb=self.succ['operations']['web-create']['receipt'];self.tx.pin(self.newweb)
+   else:self.newweb=self.op('web-create',lambda _:self.tx.clone_web(self.web,name=WEB,port=self.cfg['newPort'],image=self.cfg['image'],commit=self.cfg['commit'],memory_mib=web_memory,cpu=1.5,release_secret=secrets.token_urlsafe(48),state_dir=STATE+'/web',build_version=self.cfg['version'],reviewed_prior_state_dir=self.cfg['oldWebStateDir'],reviewed_nas_credentials_sha256=self.cfg.get('nasCredentialsSha256'),reviewed_video_reference_origin=self.cfg.get('videoReferencePublicOrigin'),reviewed_combined_media=self.cfg.get('combinedMedia')))
+   self.newweb=self.op('web-start',lambda _:self.tx.start_candidate(self.newweb,dict(webPeakMiB=web_memory,workerPeakMiB=worker_memory,hostReserveMiB=1024),int(next(l.split()[1] for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))//1024))
    self.wait(lambda:self.request(self.newweb,'/api/health'),'WEB_START')
-   self.newworker=self.op('worker-create',lambda _:c.clone_worker(self.tx,self.newweb,name=WORKER,memory_mib=128,cpu=.25,state_dir=STATE+'/worker'))
-   self.newworker=self.op('worker-start',lambda _:c.start_worker(self.tx,self.newworker,int(next(l.split()[1] for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))//1024))
+   self.newworker=self.op('worker-create',lambda _:c.clone_worker(self.tx,self.newweb,name=WORKER,memory_mib=worker_memory,cpu=1 if self.cfg.get('reviewedCombinedMedia') else .25,state_dir=STATE+'/worker',reviewed_combined_media=self.cfg.get('reviewedCombinedMedia') is True))
+   self.newworker=self.op('worker-start',lambda _:c.start_worker(self.tx,self.newworker,int(next(l.split()[1] for l in pathlib.Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))//1024,reviewed_combined_media=self.cfg.get('reviewedCombinedMedia') is True))
    self.wait(lambda:self.worker_control(self.newworker,'status',str(uuid.uuid4())),'WORKER_START')
   self.phase('CANDIDATE',web=self.newweb,worker=self.newworker);self.ready();self.build_gateway()
   self.tx.save('candidate-server-actions.json',{'old':self.server_actions(self.web),'new':self.server_actions(self.newweb)})
@@ -239,29 +262,39 @@ class Controller:
   self.worker_paused=True
   self.wait(lambda:(lambda s:s if normal.worker_quiescent(s,self.cfg.get('preservedWorkerTick')) else None)(self.worker_control(self.worker,'status',str(uuid.uuid4()))['state']),'OLD_WORKER_DRAIN',120)
   self.op('new-web-open',lambda op:c.control_app(self.tx,self.newweb,'resume',op))
-  self.op('gateway-switch',lambda _:c.switch_gateway_bundle(self.tx,self.forward,self.before,self.after,expected_dump_sha=sha(self.dump.encode()),logical_to_real=self.real));self.switched=True
+  self.op('gateway-switch',lambda _:self.switch_forward_gateway());self.switched=True
   self.phase('SWITCHED');save(ROOT/'cutover.json',{'releaseId':RELEASE,'version':self.cfg['version'],'at':now()})
   self.wait(lambda:self.marker('browser-after.json'),'BROWSER_AFTER',600)
   self.op('old-web-drain',lambda op:c.control_app(self.tx,self.web,'drain',op));self.old_drained=True
-  self.wait(lambda:self.drain_proof(),'OLD_WEB_CURRENT_EXECUTION_DRAIN',120)
-  self.tx.save('current-execution-drain.json',self.drain_proof())
+  drained=self.wait(lambda:self.drain_proof(),'OLD_WEB_CURRENT_EXECUTION_DRAIN',120)
+  self.tx.save('current-execution-drain.json',drained)
   self.op('new-worker-resume',lambda op:self.worker_control(self.newworker,'resume',op))
   self.wait(lambda:(lambda s:s if normal.worker_completed(s) else None)(self.worker_control(self.newworker,'status',str(uuid.uuid4()))['state']),'NEW_WORKER_SERVER_RECEIPT',90)
   self.phase('WORKER_ACTIVE')
   self.post=tasks.collect_task_snapshot(self.tx.run,self.db,self.tx.save,previous=self.pre.private,projection='proof',row_limit=self.pre.private.get('rowLimit',1000),allow_absent_tables=tasks.ADDITIVE_TABLES,statement_timeout_ms=self.cfg.get('snapshotStatementTimeoutMs',5000))
   comparison=tasks.compare_task_snapshots(self.pre,self.post);self.tx.save('task-preservation-comparison.json',comparison)
   require(comparison['preservationVerified'],'TASK_PRESERVATION_NOT_VERIFIED')
+  self.retire_ready()
+
+ def retire_ready(self):
+  # The domain reader is shared-DB, not old-slot-specific. Pause the new scan
+  # at the final retirement barrier so its own read transaction cannot be
+  # mistaken for undrained old work. Keep the completed tick receipt intact.
+  self.op('new-worker-retirement-barrier',lambda op:self.worker_control(self.newworker,'drain',op))
+  self.wait(lambda:(lambda s:s if normal.worker_quiescent(s) else None)(self.worker_control(self.newworker,'status',str(uuid.uuid4()))['state']),'NEW_WORKER_RETIREMENT_BARRIER',120)
   # Repeated current-execution proof, including exact immutable held incident.
   self.wait(lambda:self.drain_proof(),'REPEATED_CURRENT_DRAIN',60);time.sleep(2);self.wait(lambda:self.drain_proof(),'FINAL_CURRENT_DRAIN',60)
   require(('http://127.0.0.1:'+str(self.cfg['oldPort'])) not in self.tx.run(['nginx','-T']).decode(),'OLD_ROUTE_STILL_REFERENCED')
   self.reference_proof()
   self.install_supervisor()
   for identity in [self.worker,self.web]:
-   self.drain_proof() if identity is self.worker else None
+   self.wait(lambda:self.drain_proof(),'RETIREMENT_CURRENT_DRAIN',120) if identity is self.worker else None
    self.op('retire-'+identity['id'][:12],lambda _,identity=identity:self.stop_exact(identity))
    self.succ['retired'].append(identity['id']);self.persist()
-  from release47_normal_rollback import run as rollback_check
-  rollback_check(self.cfg,apply=False,existing_tx=self.tx)
+  self.after_retirement()
+  self.op('new-worker-after-retirement',lambda op:self.worker_control(self.newworker,'resume',op))
+  self.wait(lambda:(lambda s:s if normal.worker_completed(s) else None)(self.worker_control(self.newworker,'status',str(uuid.uuid4()))['state']),'NEW_WORKER_FINAL_COMPLETION',90)
+  self.verify_recovery_materials()
   self.state['activeNormalBlueGreenReleaseId']=RELEASE
   require(self.configuration_facts()==self.config_before,'MODEL_OR_BILLING_CONFIGURATION_CHANGED')
   self.phase('COMPLETE',completedAt=now(),paidOutputRecovered=False,historicalDrainReclassified=False)
@@ -271,12 +304,31 @@ class Controller:
   result={'phase':'COMPLETE','historicalReleasePhase':self.state['phase'],'historicalDrainProven':False,'carriedIncidents':2,'paidOutputRecovered':False,'version':self.cfg['version'],'commit':self.cfg['commit'],'image':self.cfg['image'],'web':self.newweb,'worker':self.newworker,'at':now(),'supplierGenerationReplays':0,'databaseRestored':False}
   self.tx.save('PUBLICATION_RECEIPT.json',result);print('PUBLICATION_RESULT='+json.dumps(result),flush=True)
 
+ def after_retirement(self):
+  pass
+
+ def switch_forward_gateway(self):
+  return c.switch_gateway_bundle(self.tx,self.forward,self.before,self.after,
+          expected_dump_sha=sha(self.dump.encode()),logical_to_real=self.real)
+
+ def verify_recovery_materials(self):
+  require(not self.cfg.get('releaseId','').startswith('release47-saas-') and
+          self.cfg.get('recoveryMode')!='saas-controlled-maintenance','SAAS_RECOVERY_CONTROLLER_REQUIRED')
+  from release47_normal_rollback import run as rollback_check
+  rollback_check(self.cfg,apply=False,existing_tx=self.tx)
+
  def resume_review(self):
   review=self.cfg['resumeReview'];require(self.state['revision']==review['revision'] and sha(enc(self.state))==review['canonicalSha256'],'RESUME_CANONICAL_CHANGED')
   self.succ=self.state['normalBlueGreenReleases'][RELEASE]
   self.candidate_reused=self.succ['phase']=='CANDIDATE'
+  self.partial_nas_web=bool(self.cfg.get('nasCredentialsSha256')and self.succ['phase']=='BACKED_UP'and
+       self.succ.get('lastError')=='NAS_CREDENTIAL_FILE_CHANGED'and self.succ['operations'].get('web-create',{}).get('phase')=='ACKNOWLEDGED')
   expected={'database-backup','image-import'}|({'web-create','web-start','worker-create','worker-start'} if self.candidate_reused else set())
-  require(self.succ['phase'] in ['BASELINED','CANDIDATE'] and self.succ.get('lastError') in ['ValueError','HOST_COMMAND_FAILED','POST_IMPORT_DISK_RESERVE_INSUFFICIENT'] and set(self.succ['operations'])==expected,'RESUME_ONLY_PRE_SWITCH_REVIEWED_FAILURE')
+  if self.partial_nas_web:expected.add('web-create')
+  if self.cfg.get('nasCredentialsSha256')and 'nas-media-catalog'in self.succ['operations']:expected.add('nas-media-catalog')
+  memory_precreate=self.succ['phase']=='BACKED_UP' and self.succ.get('lastError')=='DUAL_SLOT_MEMORY_INSUFFICIENT' and set(self.succ['operations'])=={'database-backup','image-import'}
+  readiness_auth=bool(getattr(self,'reviewed_readiness_resume',False) and self.succ['phase']=='CANDIDATE' and self.succ.get('lastError')=='RECOVERY_HTTP_CHECK_FAILED')
+  require((self.partial_nas_web or memory_precreate or readiness_auth or self.succ['phase'] in ['BASELINED','CANDIDATE'] and self.succ.get('lastError') in ['ValueError','HOST_COMMAND_FAILED','POST_IMPORT_DISK_RESERVE_INSUFFICIENT']) and set(self.succ['operations'])==expected,'RESUME_ONLY_PRE_SWITCH_REVIEWED_FAILURE')
   if self.succ.get('lastError')=='POST_IMPORT_DISK_RESERVE_INSUFFICIENT':
    import shutil
    require(self.succ['phase']=='BASELINED' and shutil.disk_usage('/').free>=10*1024**3,'RECONCILED_IMPORT_DISK_RESERVE_INSUFFICIENT')
@@ -292,8 +344,11 @@ class Controller:
    private=json.loads(snapshots[0].read_bytes());self.pre=tasks.Snapshot(public=tasks.summarize(private),private=private)
   else:
    require(not self.tx.run(['ss','-Hltn','sport = :'+str(self.cfg['newPort'])]).strip(),'RESUME_CANDIDATE_ALREADY_PRESENT')
-   names=self.tx.run(['docker','ps','-a','--format','{{.Names}}']).decode().splitlines();require(WEB not in names and WORKER not in names,'RESUME_CANDIDATE_ALREADY_EXISTS')
-  running=self.tx.run(['docker','ps','-q','--no-trunc']).decode().splitlines();require(set(running)=={self.web['id'],self.worker['id'],*[r['id'] for r in self.infra]}|extra,'RESUME_RUNNING_SLOTS_CHANGED')
+   names=self.tx.run(['docker','ps','-a','--format','{{.Names}}']).decode().splitlines()
+   if self.partial_nas_web:
+    pending=self.succ['operations']['web-create']['receipt'];self.tx.pin(pending);require(not pending['running']and pending['image']==self.cfg['image']and pending['name']==WEB and WORKER not in names,'RESUME_PARTIAL_WEB_CHANGED')
+   else:require(WEB not in names and WORKER not in names,'RESUME_CANDIDATE_ALREADY_EXISTS')
+  self.check_running_slots(extra)
   recovery.recovery_binding(self.state,self.original_manifest)
   require(sha(self.tx.run(['nginx','-T']))==self.cfg['expectedGatewayDigest'],'RESUME_GATEWAY_CHANGED')
   saved=json.loads((self.tx.folder/'preserved-incidents.json').read_bytes());self.incident_digest=saved['sha256'];rows,held=self.incidents();policy.check_incidents(rows,held,self.incident_digest)
@@ -305,7 +360,13 @@ class Controller:
   if self.succ['image']!=self.cfg['image']:
    mapping=review['imageIdentity'];require(mapping['from']==self.succ['image'] and mapping['to']==self.cfg['image'] and imported['RootFS']==mapping['rootFS'],'RESUME_IMAGE_IDENTITY_MAPPING_CHANGED')
    image_env=dict(v.split('=',1) for v in imported['Config'].get('Env',[]) if '=' in v)
-   require(image_env['SOURCE_COMMIT']==self.cfg['commit'] and image_env['BUILD_VERSION']==self.cfg['version'] and file_sha(self.cfg['imageArchive'])==self.cfg['imageArchiveSha256'],'IMPORTED_ARCHIVE_SOURCE_CHANGED')
+   archive=pathlib.Path(self.cfg['imageArchive']);archive_ok=archive.is_file()and file_sha(archive)==self.cfg['imageArchiveSha256']
+   if not archive_ok and self.cfg.get('verifiedImageArchiveOffload'):
+    off=self.cfg['verifiedImageArchiveOffload'];p=pathlib.Path(off['path'])
+    require(p.parent==ROOT and file_sha(p)==off['sha256'],'ARCHIVE_OFFLOAD_RECEIPT_CHANGED')
+    proof=json.loads(p.read_bytes());archive_ok=bool(proof['phase']=='ALL_BACKUPS_READBACK_VERIFIED'and len(proof['files'])==1 and
+      proof['files'][0]['readback']is True and proof['files'][0]['sha256']==self.cfg['imageArchiveSha256'])
+   require(image_env['SOURCE_COMMIT']==self.cfg['commit'] and image_env['BUILD_VERSION']==self.cfg['version'] and archive_ok,'IMPORTED_ARCHIVE_SOURCE_CHANGED')
    self.succ['imageIdentityReconciliation']=mapping;self.succ['image']=self.cfg['image'];self.persist()
   self.tx.save('resume-reviewed-'+str(self.state['revision'])+'.json',{'review':review,'sameOperationIds':True,'backupHashVerified':True,'candidateReused':self.candidate_reused,'gatewayUnchanged':True,'configUnchanged':True,'at':now()})
   print('RESUME_REVIEW=PASS ORIGINAL_OPERATIONS_RETAINED=YES',flush=True)
@@ -354,18 +415,26 @@ class Controller:
   self.tx.run(['systemctl','stop','naumi47-recovery.timer'])
   manifest={**self.original_manifest,'commit':self.cfg['commit'],'buildVersion':self.cfg['version'],'image':self.cfg['image'],'gatewayDumpSha256':sha(self.after_dump.encode()),'operationId':str(uuid.uuid4()),'evidenceDir':str(self.tx.folder),'journalDir':str(ROOT/'supervisor-journal'),'successorReleaseId':RELEASE}
   for role,identity in [('web',self.newweb),('worker',self.newworker)]:
-   row=self.tx.inspect(identity['id']);manifest[role]={**identity,'role':role,'staticSha256':recovery.static_pin(row),'memoryMiB':2048 if role=='web' else 128,'runningAtEnrollment':True}
+   row=self.tx.inspect(identity['id']);manifest[role]={**identity,'role':role,'staticSha256':recovery.static_pin(row),'memoryMiB':self.cfg.get('webMemoryMiB',2048) if role=='web' else self.cfg.get('workerMemoryMiB',128),'runningAtEnrollment':True}
   p=ROOT/'supervisor-manifest.json';save(p,manifest)
   self.state['runtimeRecovery']={**self.runtime,'operationId':manifest['operationId'],'manifestPath':str(p),'manifestSha256':sha(enc(manifest)),'phase':'ACKNOWLEDGED','effectiveWeb':self.newweb,'effectiveWorker':self.newworker,'successorReleaseId':RELEASE}
   self.state['webs']['main']['running']=self.newweb;self.state['worker']['running']=self.newworker
   self.persist();unit=pathlib.Path('/etc/systemd/system/naumi47-recovery.service')
-  old=unit.read_text();old_program=str(pathlib.Path(self.runtime['manifestPath']).parent/'release47_recovery_supervisor.py')
+  old=unit.read_text()
+  import shlex
+  starts=[shlex.split(line.split('=',1)[1])for line in old.splitlines()if line.startswith('ExecStart=')]
+  require(len(starts)==1 and len(starts[0])>=4 and pathlib.Path(starts[0][1]).name=='release47_recovery_supervisor.py'and
+          pathlib.Path(starts[0][1]).is_relative_to(pathlib.Path('/opt/naumi-staging')), 'SUPERVISOR_PROGRAM_NOT_REVIEWABLE')
+  old_program=starts[0][1]
   new=old.replace(old_program,str(ROOT/'tools/release47_recovery_supervisor.py')).replace(self.runtime['manifestPath'],str(p))
-  require(old!=new and str(p) in new,'SUPERVISOR_UNIT_NOT_BOUND');c._replace_config(unit,new.encode())
+  require(old!=new and str(p) in new and str(ROOT/'tools/release47_recovery_supervisor.py') in new,'SUPERVISOR_UNIT_NOT_BOUND');c._replace_config(unit,new.encode())
+  self.state['runtimeRecovery']['supervisorProgramSha256']=file_sha(ROOT/'tools/release47_recovery_supervisor.py');self.persist()
   self.tx.run(['systemd-analyze','verify',str(unit)]);self.tx.run(['systemctl','daemon-reload'])
   r=recovery.Supervisor(manifest,manifest['journalDir'],recovery.Adapter(self.tx,manifest)).once();self.tx.save('new-supervisor-acceptance.json',r)
 
  def recover_failure(self,ex):
+  require(not self.cfg.get('releaseId','').startswith('release47-saas-') and
+          self.cfg.get('recoveryMode')!='saas-controlled-maintenance','SAAS_RECOVERY_CONTROLLER_REQUIRED')
   # Never assume a timed-out mutation was not applied. Preserve original UUIDs.
   print('PUBLICATION_HOLD='+ (str(ex) if isinstance(ex,Hold) else type(ex).__name__),flush=True)
   if hasattr(self,'succ'):

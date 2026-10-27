@@ -9,7 +9,10 @@ import {clientIntentKey,frozenIntentBody} from "./client-intent";
 import { MODEL_CATALOG_REFRESH } from "../model-config/public-client";
 import { chosenFeatureModel, FEATURE_MODEL_SELECTION } from "../model-config/feature-client";
 import { browserRandomUUID } from "../browser-crypto";
+import {currentWorkspace,currentWorkspaceRevision,WORKSPACE_SELECTION} from "../saas/workspace-client";
 export type PublicQuote = {
+    quote?:{id:string;expiresAt:string};
+    selection?:QuoteInput;
     requestedParameters?: {quality:string;resolution:string;ratio:string};
     effectiveParameters?: {quality:string;resolution:string;ratio:string};
     modelVersion?: number;
@@ -70,7 +73,7 @@ type Client = {
     refresh: () => Promise<void>;
     quote: (input: QuoteInput) => Promise<PublicQuote>;
     submit: (url: string, init: RequestInit, displayed: PublicQuote | null, onIdentity?: (id: string) => void) => Promise<Response>;
-    quoteAndSubmit: (url: string, init: RequestInit, input: QuoteInput) => Promise<Response>;
+    quoteAndSubmit: (url: string, init: RequestInit, input: QuoteInput, beforeSubmit?: () => void) => Promise<Response>;
 };
 const Context = createContext<Client | null>(null);
 export function BillingProvider({ children }: {
@@ -79,65 +82,89 @@ export function BillingProvider({ children }: {
     const {toast}=useToast();
     const { user, ready } = useAuth(), [catalog, setCatalog] = useState<PublicCatalog | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState<string | null>(null);
     const cache = useRef(new Map<string, Promise<PublicQuote>>()), epoch = useRef(0);
+    const actor = useRef({email:user?.email,revision:0});
+    if(actor.current.email!==user?.email)actor.current={email:user?.email,revision:actor.current.revision+1};
+    const [quoteRevision,setQuoteRevision]=useState(0);
     const intents=useRef(new Map<string,string>());
     const refresh = useCallback(async () => {
         const generation = ++epoch.current;
+        const actorRevision=actor.current.revision,workspaceRevision=currentWorkspaceRevision();
+        const isCurrent=()=>generation===epoch.current&&actorRevision===actor.current.revision&&workspaceRevision===currentWorkspaceRevision();
         setLoading(true);
         cache.current.clear();
         try {
-            const res = await fetch("/api/billing/catalog", { cache: "no-store", headers: await authHeader() }), data = await res.json();
+            const headers=await authHeader();
+            if(!isCurrent())return;
+            const res = await fetch("/api/billing/catalog", { cache: "no-store", headers }), data = await res.json();
             if (!res.ok)
                 throw new Error(data.error || "报价暂不可用");
-            if (generation === epoch.current) {
+            if (isCurrent()) {
                 setCatalog(data);
                 setError(null);
             }
         }
         catch (e) {
-            if (generation === epoch.current) {
+            if (isCurrent()) {
                 setCatalog(null);
                 setError(e instanceof Error ? e.message : "报价暂不可用");
             }
         }
         finally {
-            if (generation === epoch.current)
+            if (isCurrent())
                 setLoading(false);
         }
     }, []);
     useEffect(() => { if (ready)
         void refresh(); }, [ready, user?.email, refresh]);
-    useEffect(()=>{const changed=()=>{cache.current.clear();};const modelsChanged=()=>{void refresh();};window.addEventListener(FEATURE_MODEL_SELECTION,changed);window.addEventListener(MODEL_CATALOG_REFRESH,modelsChanged);return()=>{window.removeEventListener(FEATURE_MODEL_SELECTION,changed);window.removeEventListener(MODEL_CATALOG_REFRESH,modelsChanged);};},[refresh]);
+    useEffect(()=>{const changed=()=>{cache.current.clear();setQuoteRevision(value=>value+1);};const modelsChanged=()=>{changed();void refresh();};window.addEventListener(FEATURE_MODEL_SELECTION,changed);window.addEventListener(MODEL_CATALOG_REFRESH,modelsChanged);window.addEventListener(WORKSPACE_SELECTION,modelsChanged);return()=>{window.removeEventListener(FEATURE_MODEL_SELECTION,changed);window.removeEventListener(MODEL_CATALOG_REFRESH,modelsChanged);window.removeEventListener(WORKSPACE_SELECTION,modelsChanged);};},[refresh]);
     const getQuote = useCallback((rawInput: QuoteInput) => {
         const input = { ...rawInput, modelId: rawInput.modelId || chosenFeatureModel(rawInput.feature) };
-        const key = JSON.stringify([catalog?.version, input]);
+        const owner=user?.email,actorRevision=actor.current.revision,workspaceRevision=currentWorkspaceRevision();
+        const isCurrent=()=>owner===actor.current.email&&actorRevision===actor.current.revision&&workspaceRevision===currentWorkspaceRevision();
+        const key = JSON.stringify([owner,actorRevision,workspaceRevision,catalog?.version,quoteRevision,input]);
         let promise = cache.current.get(key);
         if (promise)
             return promise;
-        promise = (async () => { const {canvas,...facts}=input; const res = await fetch("/api/billing/quote", { method: "POST", headers: { "content-type": "application/json", ...await authHeader(),...(canvas?{"x-naumi-canvas":"1"}:{}) }, body: JSON.stringify(facts) }), data = await res.json(); if (!res.ok)
-            throw new Error(data.error || "报价暂不可用"); return data as PublicQuote; })();
+        promise = (async () => { const {canvas,...facts}=input,headers=await authHeader();
+            if(!isCurrent())throw new Error("创作空间已切换");
+            const res = await fetch("/api/billing/quote", { method: "POST", headers: { "content-type": "application/json", ...headers,...(canvas?{"x-naumi-canvas":"1"}:{}) }, body: JSON.stringify(facts) }), data = await res.json();
+            if(!isCurrent())throw new Error("创作空间已切换");
+            if (!res.ok) throw new Error(data.error || "报价暂不可用");
+            if(!Number.isSafeInteger(data.credits)||data.credits<0)throw new Error("报价金额无效");
+            return {...data,selection:input} as PublicQuote; })();
         if (cache.current.size >= 200)
             cache.current.clear();
         cache.current.set(key, promise);
-        promise.catch(() => cache.current.delete(key));
+        promise.catch(() => {if(cache.current.get(key)===promise)cache.current.delete(key);});
         return promise;
-    }, [catalog]);
+    }, [catalog,user?.email,quoteRevision]);
     const submit = useCallback(async (url: string, init: RequestInit, displayed: PublicQuote | null, onIdentity?: (id: string) => void) => {
         if (!displayed)
             throw new Error("报价正在加载或暂不可用，请稍后重试");
         const headers = new Headers(init.headers);
-        if(displayed.mode==="api-cost-plus" && !window.confirm(`本次估算 ${displayed.credits} 积分，最多授权 ${displayed.authorizedCredits ?? displayed.reserveCredits} 积分。按实际完整 API 成本与已锁定倍率结算；费用未知时待核账。是否提交？`)) throw new Error("已取消提交");
+        if(displayed.quote)headers.set("x-naumi-image-quote",displayed.quote.id);
         if (displayed?.modelVersion) headers.set("x-naumi-model-version", String(displayed.modelVersion));
         if (displayed?.modelId) headers.set("x-naumi-feature-model", displayed.modelId);
         headers.set("x-naumi-billing-version", String(displayed.version));
         headers.set("x-naumi-billing-credits", String(displayed.mode==="api-cost-plus" ? displayed.authorizedCredits ?? displayed.reserveCredits : displayed.credits));
         const key=await clientIntentKey(user?.email||"",url,{...init,headers});
         let id=intents.current.get(key);try{id=id||localStorage.getItem(key)||undefined;}catch{}
-        id=id||headers.get("x-naumi-billing-operation-id")||browserRandomUUID();intents.current.set(key,id);try{localStorage.setItem(key,id);}catch{}
+        id=id||headers.get("x-naumi-billing-operation-id")||undefined;
+        id=id||browserRandomUUID();intents.current.set(key,id);try{localStorage.setItem(key,id);}catch{}
         headers.set("x-naumi-billing-operation-id",id);
+        const clearIntent=()=>{if(intents.current.get(key)===id)intents.current.delete(key);try{if(localStorage.getItem(key)===id)localStorage.removeItem(key);}catch{}};
         onIdentity?.(id);
         if(displayed.requestedParameters?.resolution && displayed.effectiveParameters?.resolution && displayed.requestedParameters.resolution!==displayed.effectiveParameters.resolution)
             toast(`${displayed.requestedParameters.resolution}已自动调整为${displayed.effectiveParameters.resolution}，实际生成档位已调整，报价保持不变`,"info");
-        const response = await fetch(url, { ...frozenIntentBody(init,id), headers });
+        // Maintenance TTL never replaces this intent's server-owned price.
+        // Send the original quote and operation to the receipt-first path.
+        const post=()=>{
+            // Scope can change during hashing or response JSON.
+            // Keep this synchronous guard immediately adjacent to every paid POST.
+            onIdentity?.(id);
+            return fetch(url, { ...frozenIntentBody(init,id), headers });
+        };
+        const response=await post();
         if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
             const decoder = new TextDecoder(); let buffer = "";
             const body = response.body.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({ transform(chunk, controller) {
@@ -145,28 +172,27 @@ export function BillingProvider({ children }: {
                 const events=buffer.split("\n\n"); buffer=events.pop()||"";
                 for(const event of events) if(event.split("\n").includes("event: done")) {
                     const data=event.split("\n").find(line=>line.startsWith("data: "));
-                    try { if(data&&JSON.parse(data.slice(6)).ok===true){ invalidateBrowserData(user?.email); intents.current.delete(key); try{localStorage.removeItem(key);}catch{} } } catch {}
+                    try { if(data&&JSON.parse(data.slice(6)).ok===true){ invalidateBrowserData(user?.email); clearIntent(); } } catch {}
                 }
             } }));
             return new Response(body,{status:response.status,headers:response.headers});
         }
-        const data=await response.clone().json().catch(()=>({}));
-        if(response.ok||response.status<500&&data.code!=="OPERATION_PENDING"&&data.code!=="OPERATION_CONFLICT"){intents.current.delete(key);try{localStorage.removeItem(key);}catch{}}
-        if (response.status === 409 && data.code === "PRICE_CHANGED")
+        const data=await response.clone().json().catch(()=>null);
+        if(data&&data.code!=="OPERATION_PENDING"&&data.code!=="OPERATION_CONFLICT"&&(response.ok||response.status<500&&!displayed.quote))clearIntent();
+        if (response.status === 409 && data?.code === "PRICE_CHANGED")
             await refresh();
-        if (response.status === 409 && data.code === "MODEL_CHANGED") window.dispatchEvent(new Event(MODEL_CATALOG_REFRESH));
+        if (response.status === 409 && data?.code === "MODEL_CHANGED") window.dispatchEvent(new Event(MODEL_CATALOG_REFRESH));
         return response;
     }, [refresh,user?.email,toast]);
-    const quoteAndSubmit = useCallback(async (url: string, init: RequestInit, input: QuoteInput) => {
-        if (!catalog)
-            throw new Error("报价加载中，请稍后重试");
+    const quoteAndSubmit = useCallback(async (url: string, init: RequestInit, input: QuoteInput, beforeSubmit?: () => void) => {
+        beforeSubmit?.();
         const q = await getQuote(input);
-        if (q.version !== catalog.version) {
-            await refresh();
-            throw new Error("价格已更新，请确认最新报价后重新提交");
-        }
-        return submit(url, init, q);
-    }, [catalog, getQuote, refresh, submit]);
+        beforeSubmit?.();
+        // The freshly obtained server quote is authoritative, not a separate
+        // catalogue version that may have changed during the same click.
+        // submit invokes this after hashing the frozen body and before its paid POST.
+        return submit(url, init, q, beforeSubmit);
+    }, [getQuote, submit]);
     return <Context.Provider value={{ catalog, loading, error, refresh, quote: getQuote, submit, quoteAndSubmit }}>{children}</Context.Provider>;
 }
 export function useBilling() { const value = useContext(Context); if (!value)

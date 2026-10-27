@@ -1,4 +1,6 @@
 import "server-only";
+import {imageBillingQuoteForRequest,assertImageBillingSelection} from "./image-quotes";
+import {cutoutImageQuality} from "../model-config/cutout-quality";
 import { requestedFeatureModel, assertPlatformImageSelection } from "../model-config/selection-policy";
 import { randomUUID } from "node:crypto";
 import { dbEnabled, getPool, ensureSchema, getSetting, totalPaidCents } from "@/lib/db";
@@ -18,9 +20,10 @@ import {routeImageModel} from "@/lib/image-model-routing";
 import {configuredVideoProviders,getVideoProviderConfig} from "@/lib/video/providers/config";
 import { requestedTextModel } from "@/lib/text-models";
 import { CANVAS_FREE_DEFAULTS } from "./canvas-defaults";
-import { currentModelBillingSnapshot } from "../model-config/context";
+import { currentModelBillingSnapshot,currentModelExecution } from "../model-config/context";
 import { managedBillingModel } from "../model-config/billing-model";
 import { freezeBusinessQuote } from "../model-config/business-billing";
+import {currentImagegenStep} from "../imagegen/context";
 let runtime: ReturnType<typeof assemble> | undefined;
 function assemble() {
     return { service: createBillingService(), config: createConfigRuntime({ pool: getPool(), ensureSchema, initialize: async (tx) => {
@@ -68,11 +71,19 @@ export async function meteringFor(snapshot: ConfigSnapshot) {
     const manual = (await getSetting("credits_metering"))?.trim();
     return supabaseEnabled || await multiUserEnabled() || manual === "1" || manual === "true";
 }
+/** The generic price directory needs the actor, not an executable default model. */
+export async function billingCatalogFacts(request: Request, snapshot: ConfigSnapshot): Promise<BillingFacts> {
+    if (!dbEnabled) return {feature:"image.generate",quantity:1,quality:"medium",resolution:"1K",byok:false,metered:false,paidFen:0,userGroup:"demo"};
+    const email = await resolveUserEmail(request);
+    if (!email) throw new BillingError("INVALID_RESULT", "请先登录", 401);
+    return {feature:"image.generate",quantity:1,quality:"medium",resolution:"1K",byok:false,metered:await meteringFor(snapshot),paidFen:await totalPaidCents(email),userGroup:"default"};
+}
 export async function resolveBillingFacts(request: Request, input: Partial<BillingFacts> & {
     feature: BillingFacts["feature"];
     quantity: number;
     ratio?: string;
 }, snapshot?: ConfigSnapshot,trustedActor?:string): Promise<BillingFacts> {
+    if (input.feature === "tool.cutout") input = { ...input, quality: cutoutImageQuality(input.quality ?? request.headers.get("x-naumi-image-quality")) };
     if (!isFeatureId(input.feature))
         throw new BillingError("INVALID_CONFIG", "未知计费功能", 400);
     assertPlatformImageSelection(input.modelId, request.headers.get("x-naumi-feature-model"));
@@ -115,6 +126,30 @@ export async function quoteForRequest(request: Request, input: Partial<BillingFa
     quantity: number;
     ratio?: string;
 },frozenSnapshot?:ConfigSnapshot,options?:{allowResolutionFallback?:boolean}) {
+    // Only an in-process, server-owned imagegen step can supply this quote.
+    // Keep the complete tariff/facts used at preview, not just its version or
+    // credits: metering and recharge changes must not reprice an accepted plan.
+    const saved=currentImagegenStep()?.billing;
+    if(saved){
+        const q=saved.quote,actor=await resolveUserEmail(request);
+        if(actor?.toLowerCase()!==saved.owner||request.headers.get("x-naumi-billing-operation-id")!==saved.operationId||input.feature!==q.facts.feature||input.quantity!==q.facts.quantity||(input.modelId!==undefined&&input.modelId!==q.facts.modelId)||Number(request.headers.get("x-naumi-billing-version"))!==q.configVersion)
+            throw new BillingError("OPERATION_CONFLICT","冻结执行步骤与原报价不符",409);
+        return structuredClone(q);
+    }
+    const browserQuote=await imageBillingQuoteForRequest(request);
+    if(browserQuote){
+        assertImageBillingSelection(browserQuote,input);
+        // Old estimates did not select a frame. Resolve that missing input from
+        // the authenticated handler, never a fabricated preset default of 1:1.
+        // Only the ratio is bound here; tariff, authorization and versions stay frozen.
+        const ratio=input.ratio||currentModelExecution("image")?.frozen.facts?.ratio;
+        if(browserQuote.facts.ratio===undefined&&ratio){
+            browserQuote.facts.ratio=ratio;
+            if(browserQuote.requestedParameters)browserQuote.requestedParameters.ratio=ratio;
+            if(browserQuote.effectiveParameters)browserQuote.effectiveParameters.ratio=ratio;
+        }
+        return browserQuote;
+    }
     const snapshot = frozenSnapshot??currentModelBillingSnapshot()??await billingSnapshot();
     return freezeBusinessQuote(request, snapshot, await resolveBillingFacts(request, input, snapshot), compatibleQuote, options);
 }

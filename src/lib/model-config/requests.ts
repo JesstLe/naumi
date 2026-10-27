@@ -1,9 +1,11 @@
+import {cutoutImageQuality} from "./cutout-quality";
 import {resolveImageResolution} from "./resolution-fallback";
 import {currentImagegenStep} from "../imagegen/context";
 import {legacyImagegenIntent} from "../imagegen/legacy-intent";
 import {publicUpstreamIds} from "./channel-policy";
 import {assertDisplayResolution} from "./resolution-options";
 import { featureForRequest } from "./feature-path";
+import {imageBillingQuoteForRequest} from "../billing/image-quotes";
 import { requestedFeatureModel, assertPlatformImageSelection } from "./selection-policy";
 import {qualityPresentation} from "./quality-policy";
 import { selectedBusinessOption, FEATURE_BINDINGS } from "./business";
@@ -16,9 +18,10 @@ import { ModelConfigError, type ModelFacts } from "./types";
 import type { ModelBinding } from "./bindings";
 import { resolutionForLongSide } from "../mock-data";
 import { acceptedModelVersions } from "./accepted-context";
-import { effectiveImageParameters, selectedImagePreset, presetPublicId } from "./image-preset";
+import { DISPLAY_QUALITIES, effectiveImageParameters, selectedImagePreset, presetPublicId } from "./image-preset";
 import { routeImageModel } from "../image-model-routing";
 import { featureDefaultModel } from "./tool-scope";
+import { IMAGE_QUALITY_IDS } from "../image-quality";
 
 export async function modelConfigurationEnabled() {
   if (!dbEnabled || legacyModelExecutionActive()) return false;
@@ -37,17 +40,16 @@ async function requestFacts(request: Request) {
       for (const [key, value] of Array.from(form.entries())) {
         if (/mask/i.test(key) && typeof value !== "string") body.needsMask = true;
         if (typeof value === "string") body[key] = value;
-        else if (/image|reference|original|product|file/i.test(key) && !/mask/i.test(key)) references++;
+        else if (!/mask/i.test(key) && (value.type.startsWith("image/") || /image|reference|original|product|file|^(ref|top|bottom)$/i.test(key))) references++;
       }
     } else if (request.headers.get("content-type")?.includes("json")) {
-      body = await copy.json();
+      const parsed = await copy.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed;
       references = Array.isArray(body.images) ? body.images.length : Array.isArray(body.sourceIds) ? body.sourceIds.length : Array.isArray(body.contextIds) ? body.contextIds.length : body.anchorId ? 1 : body.image || body.imageUrl || body.originalUrl || body.artworkId ? 1 : 0;
     }
   } catch { /* The route owns detailed payload validation; no generation is performed here. */ }
-  // Outpainting always supplies a generated keep-mask internally, even though
-  // its public JSON contains only artworkId/ratio. Bind a mask-capable channel
-  // before quoting, rather than failing inside the expensive edit transport.
-  if (new URL(request.url).pathname === "/api/canvas/expand") body.needsMask = true;
+  // Expand can edit the padded reference without a mask: the handler restores
+  // original pixels locally. User-supplied masks in other routes stay required.
   return { body, references: Math.min(32, references) };
 }
 function imageRatio(width:number,height:number) { const gcd=(a:number,b:number):number=>b?gcd(b,a%b):a; const g=gcd(Math.round(width),Math.round(height)); return `${Math.round(width)/g}:${Math.round(height)/g}`; }
@@ -65,20 +67,39 @@ function purposeFor(path: string): { image?: ModelBinding; text?: ModelBinding; 
 }
 export async function withModelRequest<T>(request: Request, run: () => Promise<T>): Promise<T> {
   const domainPath=new URL(request.url).pathname;
+  // Imagegen owns nested parameters, input authorization, planning and frozen
+  // execution. A generic image scope here reads top-level defaults (1K/1:1)
+  // and can change its quote or reject a valid plan before the domain runs.
+  // BI/creation/continuation authorization still wraps the owning HTTP route.
+  if(domainPath === "/api/imagegen") return run();
   // The owned node or previous task supplies its model after domain authorization.
-  if(/^\/api\/canvas\/video-nodes\/[^/]+\/generate$/.test(domainPath)||/^\/api\/video\/tasks\/[^/]+\/retry$/.test(domainPath))return run();
+  if(/^\/api\/canvas\/video-nodes\/[^/]+\/(?:generate|batch)$/.test(domainPath)||/^\/api\/video\/tasks\/[^/]+\/retry$/.test(domainPath))return run();
   const [managed, parsed] = await Promise.all([modelConfigurationEnabled(), requestFacts(request)]);
   assertPlatformImageSelection(parsed.body.model, parsed.body.modelId, request.headers.get("x-naumi-feature-model"));
   if (!managed) return run();
+  if (domainPath === "/api/canvas/expand" && typeof parsed.body.artworkId === "string") {
+    // Expand inherits the owned artwork's resolution in its handler. Freeze
+    // that same selection before channel admission and price confirmation.
+    const {resolveUserEmail} = await import("../admin-auth");
+    const email = await resolveUserEmail(request);
+    if (email) {
+      const {listArtworksByIds} = await import("../db");
+      const artwork = (await listArtworksByIds(email, [parsed.body.artworkId]))[0];
+      if (artwork) parsed.body.resolution = artwork.resolution || "1K";
+    }
+  }
   const admin = await getModelAdministration();
-  const accepted = await acceptedModelVersions(request);
+  const quotedImage=await imageBillingQuoteForRequest(request);
+  const accepted = await acceptedModelVersions(request) || (quotedImage?.modelVersion?{modelVersion:quotedImage.modelVersion,billingVersion:quotedImage.configVersion}:null);
   if (new URL(request.url).pathname === "/api/aplus" && parsed.body.jobId && ["approve_source", "redo_source", "generate"].includes(parsed.body.action)) return run();
   const [snapshot, billing] = await Promise.all([accepted ? admin.repo.byVersion(accepted.modelVersion) : admin.repo.current(), accepted ? admin.billing.byVersion(accepted.billingVersion) : admin.billing.current()]);
-  const quotedVersion = request.headers.get("x-naumi-model-version") || parsed.body.modelVersion;
-  if (quotedVersion !== undefined && quotedVersion !== null && quotedVersion !== "" && (!/^[1-9][0-9]{0,15}$/.test(String(quotedVersion)) || Number(quotedVersion) !== snapshot.version)) throw new ModelConfigError("MODEL_CHANGED", "模型配置已更新，请刷新模型列表后重新提交；原输入已保留", 409);
   const feature = featureForRequest(new URL(request.url).pathname, parsed.body);
   const purpose = purposeFor(new URL(request.url).pathname), executor = await getModelExecutor();
-  if (feature === "canvas.image") purpose.image = currentImagegenStep()?.request.inputs.length===0 ? "image.generate" : "image.edit";
+  if (feature === "canvas.image") {
+    const step = currentImagegenStep();
+    const hasReferences = step ? step.request.inputs.some(input => input.role !== "mask") : parsed.references > 0;
+    purpose.image = hasReferences ? "image.edit" : "image.generate";
+  }
   if (feature === "competitor.action" && parsed.body.action !== "analyze") Object.assign(purpose, { image:"image.edit", text:"text.competitor", vision:"vision.reference", primary:"image" });
   const mainFeature = feature === "competitor.action" && parsed.body.action === "analyze" ? undefined : feature;
   const bundle: ExecutionBundle = { modelVersion: snapshot.version, billingVersion: billing.version, primary: purpose.primary };
@@ -93,9 +114,9 @@ export async function withModelRequest<T>(request: Request, run: () => Promise<T
     const explicit = request.headers.get("x-naumi-feature-model") || selected || "";
     const explicitModelId = requestedFeatureModel(mainFeature, explicit.startsWith("byok:") ? undefined : explicit || undefined);
     const featureDefault = featureDefaultModel(snapshot.config,mainFeature,purpose.image);
-    const configuredModelId = explicitModelId || featureDefault || snapshot.config.bindings[purpose.image];
-    const outputResolution = Number(parsed.body.targetWidth) > 0 && Number(parsed.body.targetHeight) > 0 ? resolutionForLongSide(Math.max(Number(parsed.body.targetWidth), Number(parsed.body.targetHeight))) : String(parsed.body.resolution || "1K");
-    const ratio = /^\d+:\d+$/.test(String(parsed.body.ratio||parsed.body.size||"")) ? String(parsed.body.ratio||parsed.body.size) : Number(parsed.body.targetWidth)>0&&Number(parsed.body.targetHeight)>0 ? imageRatio(Number(parsed.body.targetWidth),Number(parsed.body.targetHeight)) : "1:1";
+    const configuredModelId = quotedImage?.facts.modelId || explicitModelId || featureDefault || snapshot.config.bindings[purpose.image];
+    const outputResolution = quotedImage?.effectiveParameters?.resolution || quotedImage?.requestedParameters?.resolution || quotedImage?.facts.resolution || (Number(parsed.body.targetWidth) > 0 && Number(parsed.body.targetHeight) > 0 ? resolutionForLongSide(Math.max(Number(parsed.body.targetWidth), Number(parsed.body.targetHeight))) : String(parsed.body.resolution || "1K"));
+    const ratio = quotedImage?.facts.ratio || (/^\d+:\d+$/.test(String(parsed.body.ratio||parsed.body.size||"")) ? String(parsed.body.ratio||parsed.body.size) : Number(parsed.body.targetWidth)>0&&Number(parsed.body.targetHeight)>0 ? imageRatio(Number(parsed.body.targetWidth),Number(parsed.body.targetHeight)) : "1:1");
     const routedModelId = routeImageModel(
       configuredModelId,
       ratio,
@@ -110,21 +131,33 @@ export async function withModelRequest<T>(request: Request, run: () => Promise<T
     const ids=model?publicUpstreamIds(snapshot.config,model):[];
     const upstreams=snapshot.config.upstreamModels.filter(u=>ids.includes(u.id)&&u.enabled&&snapshot.config.providers.some(p=>p.id===u.providerId&&p.enabled));
     const presentation = qualityPresentation(upstreams);
-    const qualities = presentation?.qualities || option?.parameters?.qualities || Array.from(new Set(upstreams.flatMap(u => u.capabilities.qualities)));
+    const qualities = preset ? [...DISPLAY_QUALITIES] : presentation?.qualities || option?.parameters?.qualities || Array.from(new Set(upstreams.flatMap(u => u.capabilities.qualities)));
     if (option?.parameters?.ratios?.length && !option.parameters.ratios.includes(ratio)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未开放该比例", 400);
-    const requestedQuality = String(parsed.body.quality || request.headers.get("x-naumi-image-quality") || "medium");
+    const rawQuality = String(quotedImage?.requestedParameters?.quality || quotedImage?.facts.quality || parsed.body.quality || request.headers.get("x-naumi-image-quality") || "").trim().toLowerCase();
+    const explicitQuality = purpose.image === "image.cutout" ? cutoutImageQuality(rawQuality) || "" : rawQuality;
+    // An unrecognized quality value (e.g. a client sending a display label like
+    // "standard") falls back to the model default with an audit note; it never
+    // blocks a paid creation the user explicitly requested.
+    const qualityMalformed = !!explicitQuality && ![...IMAGE_QUALITY_IDS, "auto"].includes(explicitQuality as any);
+    if (qualityMalformed) console.warn("[image-quality-fallback] unknown quality value, falling back:", explicitQuality);
+    const environmentQuality = String(process.env.OPENAI_IMAGE_QUALITY || "medium").trim().toLowerCase();
+    const defaultQuality = qualities.includes(environmentQuality as any) ? environmentQuality : qualities[0] || "medium";
+    // Malformed values and tiers the model does not offer both execute at the
+    // model default; the original request value is kept for audit only.
+    const qualityUnsupported = !!explicitQuality && !qualityMalformed && !!qualities.length && !qualities.includes(explicitQuality as any);
+    const requestedQuality = !explicitQuality || qualityMalformed || qualityUnsupported ? defaultQuality : explicitQuality;
+    const qualityFallbackReason = !explicitQuality ? null : qualityMalformed ? "malformed-quality-value" : qualityUnsupported ? "channel-unsupported" : null;
+    if (qualityFallbackReason) console.warn("[image-quality-fallback]", qualityFallbackReason, explicitQuality, "->", requestedQuality);
     const presetParams = preset ? effectiveImageParameters(preset, { quality: requestedQuality, resolution: outputResolution, ratio }) : null;
     const canvasRequest = parsed.body.origin === "canvas" || new URL(request.url).pathname.startsWith("/api/canvas/");
 
     const effectiveQuality = presetParams?.effective.quality || requestedQuality;
-    if ((option || presentation) && (parsed.body.quality || request.headers.get("x-naumi-image-quality")) && qualities.length && !qualities.includes(requestedQuality as any)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选功能模型不支持该质量，不会静默退档", 400);
-    const defaultQuality = qualities.some(q => q === (process.env.OPENAI_IMAGE_QUALITY || "medium")) ? process.env.OPENAI_IMAGE_QUALITY || "medium" : qualities[0] || process.env.OPENAI_IMAGE_QUALITY || "medium";
 
     const native = presetParams ? presetParams.nativeResolution : !upstreams.some(u=>u.parameterMap.resolutionPolicy) && ["1K", "2K", "4K"].includes(outputResolution) && upstreams.some(u => u.capabilities.nativeResolutions.includes(outputResolution as "1K" | "2K" | "4K"));
     const needsEdit = purpose.image === "image.edit" || purpose.image === "image.cutout" || parsed.references > 0;
     const needsText = new URL(request.url).pathname.includes("/canvas/image-tasks");
     const task = String(parsed.body.taskType || parsed.body.task || "");
-    const facts: ModelFacts = { task: ["draft", "product", "detail", "layout"].includes(task) ? task as ModelFacts["task"] : needsText ? "layout" : "product", quality: qualities.includes(effectiveQuality as any) ? effectiveQuality : defaultQuality, resolution: native ? outputResolution : "1K", requestedResolution:outputResolution, ratio, needsEdit, preserveIdentity: needsEdit, needsText, nativeResolution: native && outputResolution !== "1K", references: parsed.references, quantity: 1, inputLength: String(parsed.body.prompt || parsed.body.text || "").length };
+    const facts: ModelFacts = { task: ["draft", "product", "detail", "layout"].includes(task) ? task as ModelFacts["task"] : needsText ? "layout" : "product", quality: effectiveQuality, resolution: native ? outputResolution : "1K", requestedResolution:outputResolution, ratio, needsEdit, preserveIdentity: needsEdit, needsText, nativeResolution: native && outputResolution !== "1K", references: parsed.references, quantity: 1, inputLength: String(parsed.body.prompt || parsed.body.text || "").length };
     const advanced=currentImagegenStep();
     const inferred=advanced?.intent||legacyImagegenIntent(parsed.body,parsed.references);
     if(advanced||inferred?.background||inferred?.conflicts.length)facts.imagegenRequirements=advanced?.intent||inferred!;
@@ -137,7 +170,7 @@ export async function withModelRequest<T>(request: Request, run: () => Promise<T
     if (!model?.displayResolutions && option?.parameters?.resolutions?.length && !option.parameters.resolutions.includes(effectiveResolution as any)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未开放该尺寸", 400);
     const effectivePreset=preset?effectiveImageParameters(preset,{quality:requestedQuality,resolution:effectiveResolution,ratio}):null;
     if (canvasRequest && effectivePreset && parsed.body.resolution && (!effectivePreset.nativeResolution||!effectivePreset.nativeRatio))throw new ModelConfigError("MODEL_INCOMPATIBLE","所选模型未核验该尺寸与比例组合，请选择已开放参数",400);
-    bundle.image = await executor.resolve({ allowResolutionFallback, requestedParameters:advanced?.requestedParameters, scopeSystem:parsed.body.origin==="canvas"?"canvas":undefined, feature: mainFeature, binding: purpose.image, requestedModelId, snapshot, billing, facts });
+    bundle.image = await executor.resolve({ allowResolutionFallback, imageUpstreamIds:advanced?.eligibleUpstreamIds, requestedParameters:advanced?.requestedParameters || (quotedImage?.requestedParameters?{...quotedImage.requestedParameters,ratio}:undefined), scopeSystem:parsed.body.origin==="canvas"?"canvas":undefined, feature: mainFeature, binding: purpose.image, requestedModelId, snapshot, billing, facts });
   }
   const requestedTextModelId = requestedFeatureModel(mainFeature, purpose.primary === "text" || purpose.primary === "vision" ? request.headers.get("x-naumi-feature-model")?.trim() || request.headers.get("x-naumi-text-model")?.trim() || String(parsed.body.modelId || parsed.body.model || "").trim() || undefined : undefined);
   if (purpose.video) bundle.video = await executor.resolve({ feature, binding: purpose.video, requestedModelId: request.headers.get("x-naumi-feature-model")?.trim() || parsed.body.modelId || undefined, snapshot, billing });
