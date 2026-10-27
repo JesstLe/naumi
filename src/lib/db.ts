@@ -2522,28 +2522,32 @@ export async function deleteCanvasNodesAtomically(
   artworkIds: string[],
   textIds: string[],
   videoIds:string[]=[],
-  operationId?:string
-): Promise<{ artworks: number; textNodes: number;videoNodes:number }> {
+  operationId?:string,
+  directorIds:string[]=[]
+): Promise<{ artworks: number; textNodes: number;videoNodes:number;directorNodes?:number }> {
   await ensureSchema();
   const email = emailRaw.toLowerCase();
   const cleanArtworkIds = Array.from(new Set(artworkIds.filter(Boolean)));
   const cleanTextIds = Array.from(new Set(textIds.filter(Boolean)));
-  const cleanVideoIds=Array.from(new Set(videoIds.filter(Boolean)));
-  if([cleanArtworkIds,cleanTextIds,cleanVideoIds].some(ids=>ids.length>200))throw new Error("单次删除节点过多");
+  const cleanVideoIds=Array.from(new Set(videoIds.filter(Boolean))),cleanDirectorIds=Array.from(new Set(directorIds.filter(Boolean)));
+  if([cleanArtworkIds,cleanTextIds,cleanVideoIds,cleanDirectorIds].some(ids=>ids.length>200))throw new Error("单次删除节点过多");
   if(cleanVideoIds.length)await (await import("./canvas/video-node-repository")).ensureVideoNodeSchema();
-  const fingerprint=createHash("sha256").update(JSON.stringify({delete:{artworkIds:[...cleanArtworkIds].sort(),textIds:[...cleanTextIds].sort(),videoIds:[...cleanVideoIds].sort()}})).digest("hex");
+  if(cleanDirectorIds.length)await (await import("./canvas/director-node-repository")).ensureDirectorNodeSchema();
+  const directorResult=cleanDirectorIds.length?{directorNodes:cleanDirectorIds.length}:{};
+  const fingerprint=createHash("sha256").update(JSON.stringify({delete:{artworkIds:[...cleanArtworkIds].sort(),textIds:[...cleanTextIds].sort(),videoIds:[...cleanVideoIds].sort(),...(cleanDirectorIds.length?{directorIds:[...cleanDirectorIds].sort()}:{})}})).digest("hex");
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",[email]);
     if(operationId){const saved=(await client.query("SELECT fingerprint FROM app_canvas_history_ops WHERE email=$1 AND id=$2",[email,operationId])).rows[0];
-      if(saved){if(saved.fingerprint!==fingerprint)throw new Error("操作编号已使用");await client.query("COMMIT");return {artworks:cleanArtworkIds.length,textNodes:cleanTextIds.length,videoNodes:cleanVideoIds.length};}}
-    if(cleanVideoIds.length)await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",[`video-node-graph:${email}`]);
-    for(const [table,ids] of [["app_artworks",cleanArtworkIds],["app_canvas_text_nodes",cleanTextIds],["app_canvas_video_nodes",cleanVideoIds]] as const){
+      if(saved){if(saved.fingerprint!==fingerprint)throw new Error("操作编号已使用");await client.query("COMMIT");return {artworks:cleanArtworkIds.length,textNodes:cleanTextIds.length,videoNodes:cleanVideoIds.length,...directorResult};}}
+    if(cleanVideoIds.length||cleanDirectorIds.length)await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",[`video-node-graph:${email}`]);
+    for(const [table,ids] of [["app_artworks",cleanArtworkIds],["app_canvas_text_nodes",cleanTextIds],["app_canvas_video_nodes",cleanVideoIds],["app_canvas_director_nodes",cleanDirectorIds]] as const){
       if(ids.length&&(await client.query(`SELECT id FROM ${table} WHERE email=$1 AND id=ANY($2::text[]) FOR UPDATE`,[email,ids])).rowCount!==ids.length)throw new Error("节点不存在或无权修改");
     }
     let artworks = 0;
     let textNodes = 0;
+    if(cleanDirectorIds.length)await client.query("UPDATE app_canvas_director_nodes SET deleted_at=now(),revision=revision+1,updated_at=now() WHERE email=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL",[email,cleanDirectorIds]);
     if(cleanVideoIds.length)await client.query("UPDATE app_canvas_video_nodes SET deleted_at=now(),revision=revision+1,updated_at=now() WHERE email=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL",[email,cleanVideoIds]);
     if (cleanArtworkIds.length) {
       const result = await client.query(
@@ -2563,7 +2567,7 @@ export async function deleteCanvasNodesAtomically(
     }
     if(operationId)await client.query("INSERT INTO app_canvas_history_ops(id,email,fingerprint) VALUES($1,$2,$3)",[operationId,email,fingerprint]);
     await client.query("COMMIT");
-    return { artworks:operationId?cleanArtworkIds.length:artworks, textNodes:operationId?cleanTextIds.length:textNodes,videoNodes:cleanVideoIds.length };
+    return { artworks:operationId?cleanArtworkIds.length:artworks, textNodes:operationId?cleanTextIds.length:textNodes,videoNodes:cleanVideoIds.length,...directorResult };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -4100,6 +4104,8 @@ export type AgentSessionRow = {
   steps: unknown;
   created_at: string;
   updated_at: string;
+  /** Exact database timestamp, not a JS Date rounded to milliseconds. */
+  revision?: string;
 };
 
 // ── 业务项目注册表 ──────────────────────────────────────────────────────────
@@ -4216,20 +4222,33 @@ export async function saveAgentSession(
   id: string,
   title: string,
   messages: unknown,
-  steps: unknown
-): Promise<void> {
+  steps: unknown,
+  expectedRevision?: string | null
+): Promise<string> {
   await ensureSchema();
   await migrateAgentSessions();
-  await getPool().query(
+  const values = [id, email.toLowerCase(), title.slice(0, 120), JSON.stringify(messages ?? []), JSON.stringify(steps ?? [])];
+  // UPDATE must never become INSERT: a deleted session cannot be resurrected by
+  // a late cached writer, including a delete racing this statement.
+  const saved = typeof expectedRevision === "string" ? await getPool().query(
+    `UPDATE app_agent_sessions SET title=$3,messages=$4,steps=$5,
+       updated_at=GREATEST(clock_timestamp(),updated_at + interval '1 microsecond')
+     WHERE id=$1 AND email=$2 AND updated_at=$6::timestamptz
+     RETURNING updated_at::text AS revision`, [...values, expectedRevision]
+  ) : await getPool().query(
     `INSERT INTO app_agent_sessions (id, email, title, messages, steps, updated_at)
-     VALUES ($1,$2,$3,$4,$5,now())
+     VALUES ($1,$2,$3,$4,$5,clock_timestamp())
      ON CONFLICT (email, id) DO UPDATE SET
        title = EXCLUDED.title,
        messages = EXCLUDED.messages,
        steps = EXCLUDED.steps,
-       updated_at = now()`,
-    [id, email.toLowerCase(), title.slice(0, 120), JSON.stringify(messages ?? []), JSON.stringify(steps ?? [])]
+       updated_at = GREATEST(clock_timestamp(),app_agent_sessions.updated_at + interval '1 microsecond')
+     WHERE $6::boolean
+     RETURNING updated_at::text AS revision`,
+    [...values, expectedRevision === undefined]
   );
+  if (!saved.rows[0]) throw Object.assign(new Error("会话已在其他连接更新，请重新打开会话；已有任务不会重新执行"), { code: "AGENT_SESSION_CONFLICT" });
+  return saved.rows[0].revision as string;
 }
 
 // 旧库迁移:若表存在但主键不是 (email,id),原地重建(数据保留)。
@@ -4289,7 +4308,7 @@ export async function getAgentSession(
   await ensureSchema();
   await migrateAgentSessions();
   const { rows } = await getPool().query(
-    `SELECT id, email, title, messages, steps, created_at, updated_at
+    `SELECT id, email, title, messages, steps, created_at, updated_at, updated_at::text AS revision
        FROM app_agent_sessions WHERE id = $1 AND email = $2`,
     [id, email.toLowerCase()]
   );
@@ -4312,6 +4331,16 @@ export async function listAgentSessions(
   return rows as AgentSessionRow[];
 }
 
+/** Resolve only explicit historical addresses; never infer artifacts from prose. */
+export async function knownAgentMedia(email: string, urls: string[]): Promise<string[]> {
+  const paths = [...new Set(urls)].filter(url => /^\/media\/[\w./%-]+$/.test(url)).slice(-100);
+  if (!paths.length) return [];
+  await ensureSchema();
+  const { rows } = await getPool().query(`SELECT image_url AS url FROM app_artworks WHERE email=$1 AND image_url=ANY($2::text[]) AND deleted_at IS NULL
+    UNION SELECT video_url AS url FROM app_artworks WHERE email=$1 AND video_url=ANY($2::text[]) AND deleted_at IS NULL`, [email.toLowerCase(), paths]);
+  return rows.map(row => row.url as string);
+}
+
 export async function renameAgentSession(
   email: string,
   id: string,
@@ -4321,7 +4350,7 @@ export async function renameAgentSession(
   await migrateAgentSessions();
   const result = await getPool().query(
     `UPDATE app_agent_sessions
-        SET title = $3, updated_at = now()
+        SET title = $3, updated_at = GREATEST(clock_timestamp(),updated_at + interval '1 microsecond')
       WHERE id = $1 AND email = $2`,
     [id, email.toLowerCase(), title.slice(0, 120)]
   );
