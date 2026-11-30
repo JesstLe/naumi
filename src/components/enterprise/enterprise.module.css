@@ -297,6 +297,10 @@
   .pane > .tableWrap > table th:nth-child(5) { width:175px; }
   .pane > .tableWrap > table th:nth-child(6) { width:380px; }
   .pane > .tableWrap > table td strong,.pane > .tableWrap > table td small { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:20px; }
+  .pane > .tableWrap > table.memberCreditTable { width:1540px; min-width:1540px; }
+  .pane > .tableWrap > table.memberCreditTable th:nth-child(6) { width:150px; }
+  .pane > .tableWrap > table.memberCreditTable th:nth-child(7) { width:120px; }
+  .pane > .tableWrap > table.memberCreditTable th:nth-child(8) { width:440px; }
   .pane > .tableWrap .rowActions { display:flex; flex-wrap:nowrap; gap:6px; min-width:350px; }
   .pane > .tableWrap .rowActions button { flex:none; white-space:nowrap; padding:5px 9px; font-size:12px; }
 }

@@ -34,6 +34,7 @@ import { biCsvCell } from "@/lib/bi/contracts";
 import { ARTWORK_COLUMNS, ARTWORK_DETAIL_VALUES } from "@/lib/bi/artwork-view";
 import styles from "./dashboard.module.css";
 import { UserManager } from "./user-manager";
+import {CreditManager} from '@/components/admin/credit-manager';
 import { BiTooltip } from "./tooltip";
 
 const sections: { id: BiSection; label: string; icon: typeof Users }[] = [
@@ -264,6 +265,7 @@ Object.assign(names, {
   ban: "封禁状态修改",
   role: "权限修改",
   adjust: "调整积分",
+  'set-balance':'设定积分余额',
   "reset-password": "重置密码",
   "manage-create": "创建账户",
   "manage-profile": "编辑用户资料",
@@ -271,6 +273,7 @@ Object.assign(names, {
   "manage-ban": "封禁状态修改",
   "manage-role": "权限修改",
   "manage-adjust": "调整积分",
+  'manage-set-balance':'设定积分余额',
   "manage-reset-password": "重置密码",
   delete: "删除账户",
   note: "修改备注",
@@ -432,7 +435,9 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
   const [selected, setSelected] = useState<{
     section: BiSection;
     row: BiRow;
+    credits?:boolean;
   } | null>(null);
+  const [creditLocked,setCreditLocked]=useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const sourceRead = useRef<AbortController | null>(null), selectedOwner = useRef(selected);
   const [sourceLoading, setSourceLoading] = useState(false);
@@ -792,6 +797,7 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
                         </td>
                       ))}
                       <td>
+                        {section==='users'&&<button className={styles.textButton} onClick={()=>setSelected({section,row,credits:true})}>积分管理</button>}
                         <button
                           className={styles.textButton}
                           onClick={() => setSelected({ section, row })}
@@ -849,7 +855,7 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
         <div
           className={styles.overlay}
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setSelected(null);
+            if (e.target === e.currentTarget&&!creditLocked) setSelected(null);
           }}
         >
           <section
@@ -858,7 +864,7 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
             aria-modal="true"
             aria-label="记录详情"
             onKeyDown={(e) => {
-              if (e.key === "Escape") setSelected(null);
+              if (e.key === "Escape"&&!creditLocked) setSelected(null);
               if (e.key === "Tab") {
                 const nodes = Array.from(
                   e.currentTarget.querySelectorAll<HTMLElement>(
@@ -893,12 +899,13 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
                 ref={closeRef}
                 className={styles.iconButton}
                 aria-label="关闭详情"
+                disabled={creditLocked}
                 onClick={() => setSelected(null)}
               >
                 <X size={22} />
               </button>
             </div>
-            {selected.row.email && (
+            {selected.row.email&&!selected.credits && (
               <div className={styles.drill}>
                 <p>{String(selected.row.email)}</p>
                 <div>
@@ -958,9 +965,11 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
                 {sourceLoading ? "正在读取源作品…" : "查看复制源作品"}
               </button>
             )}
-            {selected.section === "users" && (
+            {selected.section==='users'&&selected.credits&&selected.row.email&&<CreditManager key={String(selected.row.email)} email={String(selected.row.email)} onLockChange={setCreditLocked} onSaved={()=>{setSelected(null);setCreditLocked(false);setReload(x=>x+1);setNotice('用户积分已更新');}}/>}
+            {selected.section === "users"&&!selected.credits && (
               <UserManager
                 row={selected.row.email ? selected.row : undefined}
+                onCredits={()=>setSelected({...selected,credits:true})}
                 onSaved={(email) => {
                   const value = {
                     ...filter,
@@ -981,7 +990,7 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
               />
             )}
             {["calls", "operations", "models"].includes(selected.section) && <ModelChain row={selected.row}/>}
-            <dl className={styles.details}>
+            {!selected.credits&&<dl className={styles.details}>
               {Object.entries(selected.row)
                 .filter(
                   ([key]) =>
@@ -1078,8 +1087,8 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
                     </div>
                   );
                 })}
-            </dl>
-            {selected.section === "users" && selected.row.email && (
+            </dl>}
+            {selected.section === "users" && selected.row.email&&!selected.credits && (
               <ProfileEditor
                 row={selected.row}
                 onSaved={() => {

@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { biAuthorize, biJson, sameSiteBiMutation } from "@/lib/bi/access";
+import { biAuthorize, biJson, biReadFailure, sameSiteBiMutation } from "@/lib/bi/access";
+import {walletQuerySchema} from '@/lib/billing/managed-wallet';
+import {BillingError} from '@/lib/billing/types';
+import {readBiUserWallet} from '@/lib/bi/user-wallet';
+import {logBiAccess} from '@/lib/bi/repository';
 import {
   manageBiUser,
   ManagementError,
@@ -8,6 +12,18 @@ import {
 import { supabaseEnabled } from "@/lib/auth-mode";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export async function GET(request:Request){
+  const auth=await biAuthorize(request);if(auth instanceof NextResponse)return auth;
+  const parsed=walletQuerySchema.safeParse(Object.fromEntries(new URL(request.url).searchParams));
+  if(!parsed.success)return biJson({error:'账号或页码无效'},400);
+  try{
+    const wallet=await readBiUserWallet(parsed.data.email,parsed.data.page,request.signal);
+    request.signal.throwIfAborted();
+    await logBiAccess(auth.actor,'view','ledger',parsed.data.email);
+    return biJson({...wallet,actor:auth.actor});
+  }
+  catch(error){return error instanceof BillingError?biJson({error:error.message},error.status):biReadFailure(error,request.signal,'积分读取失败，请重试');}
+}
 export async function POST(request: Request) {
   const auth = await biAuthorize(request);
   if (auth instanceof NextResponse) return auth;

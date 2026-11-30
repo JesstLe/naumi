@@ -536,6 +536,16 @@ async function main() {
     assert.equal((await api.POST(req(cookie(admin), apiPosition))).status, 200);
     assert.equal((await api.POST(req(cookie(admin), apiPosition))).status, 200);
     await writeFile(resolve(out, "CLI.log"), dry + applied + replay);
+    const {verifyManagedCreditCases}=await import('./credit-management-cases');
+    const creditRequest=(who:string,page=1)=>new Request(`http://fixture.test/api/admin/bi/users?${new URLSearchParams({email,page:String(page)})}`,{headers:{cookie:cookie(who)}});
+    assert.equal((await api.GET(creditRequest(email))).status,404);
+    assert.equal((await api.GET(creditRequest(''))).status,404);
+    const viewsBefore=Number((await pool.query("SELECT count(*) n FROM app_bi_access_log WHERE actor=$1 AND target_email=$2 AND action='view' AND section='ledger'",[admin,email])).rows[0].n);
+    assert.equal((await api.GET(creditRequest(admin))).status,200);
+    assert.equal(Number((await pool.query("SELECT count(*) n FROM app_bi_access_log WHERE actor=$1 AND target_email=$2 AND action='view' AND section='ledger'",[admin,email])).rows[0].n),viewsBefore+1);
+    await verifyManagedCreditCases({pool,email,get:page=>api.GET(creditRequest(admin,page)),post:body=>api.POST(req(cookie(admin),body)),
+      command:async(action,fields)=>command(action,{...fields,expectedVersion:(await pool.query('SELECT management_version FROM app_users WHERE email=$1',[email])).rows[0].management_version}),
+      auditTable:'app_bi_management_log',ledgerPrefix:'led-bi-'});
     console.log("POSITION_BINDING=PASS: exact matching, 48-person 13/28/7 roster, duplicate/missing/ambiguous handling, dry-run, audited apply, stable-ID replay, unrelated fields preserved, three filters, unassigned, pagination, CAS, current-state drift and API boundaries");
     console.log(
       "BI_MANAGEMENT=PASS: all user actions, admin/CSRF boundaries, atomic balances and audit, reserved-credit protection, replay and concurrent duplicates, optimistic conflicts, old-session revocation, password redaction, last-admin/self guards, financial units, position binding and position filter",

@@ -11,9 +11,9 @@ const PAGE_SIZE=50;
 const identity=(email:string)=>email.endsWith(`@${USERNAME_DOMAIN}`)?email.slice(0,email.lastIndexOf('@')):email;
 const datetime=(value:string|null)=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'永久';
 
-export function EnterpriseMemberDirectory({members,dedicated,position,owner,pending,accountLocked,onAccount,onCreation,onEdit,onStatus}:{
+export function EnterpriseMemberDirectory({members,dedicated,position,owner,pending,accountLocked,onAccount,onCredits,onCreation,onEdit,onStatus}:{
   members:EnterpriseMember[];dedicated:boolean;position:string;owner:boolean;pending:boolean;accountLocked:boolean;
-  onAccount:(member:EnterpriseMember)=>void;onCreation?: (member:EnterpriseMember)=>void;
+  onAccount:(member:EnterpriseMember)=>void;onCredits?:(member:EnterpriseMember)=>void;onCreation?: (member:EnterpriseMember)=>void;
   onEdit:(kind:'organization'|'expiry',member:EnterpriseMember)=>void;onStatus:(member:EnterpriseMember,banned:boolean)=>void;
 }){
   const [page,setPage]=useState(1),[search,setSearch]=useState('');
@@ -31,7 +31,7 @@ export function EnterpriseMemberDirectory({members,dedicated,position,owner,pend
       <input type='search' placeholder='姓名或账号' value={search} onChange={event=>{setPage(1);setSearch(event.target.value);}}/>
     </label>}
     <div className={styles.tableWrap}>
-      <table aria-label='企业成员'><thead><tr><th>成员 / 账号</th>{dedicated&&<th>岗位</th>}<th>权限角色 / 级别</th><th>直属上级</th><th>用工 / 访问期限</th><th>成员状态 / 账号</th><th>操作</th></tr></thead>
+      <table aria-label='企业成员' className={dedicated&&owner?styles.memberCreditTable:undefined}><thead><tr><th>成员 / 账号</th>{dedicated&&<th>岗位</th>}<th>权限角色 / 级别</th><th>直属上级</th><th>用工 / 访问期限</th><th>成员状态 / 账号</th>{dedicated&&owner&&<th>可用积分</th>}<th>操作</th></tr></thead>
         <tbody>{visible.map(member=>{
           const suspended=member.membership_status==='suspended';
           const status=suspended?'已暂停':member.membership_expires_at&&Date.parse(member.membership_expires_at)<=now?'身份到期':'正常';
@@ -41,7 +41,9 @@ export function EnterpriseMemberDirectory({members,dedicated,position,owner,pend
             <td>{names.get(member.supervisor_email)||identity(member.supervisor_email)}</td>
             <td>{member.employment==='permanent'?'正式员工':'实习生'}<small>{datetime(member.membership_expires_at)}</small></td>
             <td><span className={`${styles.badge} ${status!=='正常'?styles.inactive:''}`}>{status}</span><small>{member.banned?'账号已封禁':member.account_expires_at&&Date.parse(member.account_expires_at)<=now?'账号已到期':'账号正常'}</small></td>
+            {dedicated&&owner&&<td>{member.available==null?'—':member.available.toLocaleString('zh-CN')}</td>}
             <td><div className={styles.rowActions}>
+              {dedicated&&owner&&member.account_role!=='admin'&&onCredits&&<button disabled={accountLocked} onClick={()=>onCredits(member)}>积分</button>}
               {dedicated&&owner&&member.account_role!=='admin'&&<button disabled={accountLocked} onClick={()=>onAccount(member)}>账号与积分</button>}
               {onCreation&&<button onClick={()=>onCreation(member)}><Eye size={14}/>创作</button>}
               {member.canManage&&<>

@@ -8,6 +8,7 @@ import { useSiteProfile } from '@/lib/site-control/client';
 import { scheduleVisibleRefresh } from '@/lib/visible-refresh';
 import { UserUsage } from '@/components/admin/bi/user-usage';
 import { EnterpriseMemberManager } from './member-manager';
+import {CreditManager} from '@/components/admin/credit-manager';
 import { EnterpriseMemberDirectory } from './enterprise-member-directory';
 import { EnterpriseHealthPanel } from './enterprise-health';
 import { TenantUsagePanel } from '@/components/saas/tenant-usage-panel';
@@ -86,7 +87,7 @@ function Workspace({ enterprises, initialQuery, email, identityAuthorityEnabled 
   const [accountLocked,setAccountLocked]=useState(false);const accountLockRef=useRef(false);
   const accountLock=useCallback((value:boolean)=>{accountLockRef.current=value;setAccountLocked(value);},[]);
   const [positionFilter,setPositionFilter]=useState(initialQuery.position||'');
-  const [accountEditor,setAccountEditor]=useState<{email?:string}|null>(null);
+  const [accountEditor,setAccountEditor]=useState<{email?:string;credits?:boolean}|null>(null);
   const [editor, setEditor] = useState<Editor>(null), [expiry, setExpiry] = useState('');
   const [roleId, setRoleId] = useState(''), [supervisor, setSupervisor] = useState(''), [employment, setEmployment] = useState<'permanent' | 'intern'>('permanent');
   const [workflowPermissions,setWorkflowPermissions]=useState<WorkflowPermission[]>(DEFAULT_WORKFLOW_PERMISSIONS);
@@ -209,10 +210,11 @@ function Workspace({ enterprises, initialQuery, email, identityAuthorityEnabled 
             {data.actor.owner&&<button className={styles.primary} disabled={accountLocked} onClick={()=>setAccountEditor({})}><Plus size={16}/>新增成员</button>}
           </div></div>}
           {dedicated&&accountEditor&&data.actor.owner&&<div><div className={styles.actions}><button disabled={accountLocked} onClick={()=>setAccountEditor(null)}>关闭账号编辑</button></div>
-            <EnterpriseMemberManager key={accountEditor.email||'new'} snapshot={data} member={data.members.find(m=>m.email===accountEditor.email)} onLockChange={accountLock} onSaved={()=>{setAccountEditor(null);setNotice('成员账号已保存');setMetaRevision(n=>n+1);void load();}}/>
+            {accountEditor.credits&&accountEditor.email?<CreditManager key={accountEditor.email} email={accountEditor.email} enterpriseId={enterpriseId} onLockChange={accountLock} onSaved={()=>{setAccountEditor(null);setNotice('成员积分已更新');setMetaRevision(n=>n+1);void load();}}/>:
+            <EnterpriseMemberManager key={accountEditor.email||'new'} snapshot={data} member={data.members.find(m=>m.email===accountEditor.email)} onLockChange={accountLock} onSaved={()=>{setAccountEditor(null);setNotice('成员账号已保存');setMetaRevision(n=>n+1);void load();}}/>}
           </div>}
           <EnterpriseMemberDirectory key={enterpriseId+':'+positionFilter} members={data.members} dedicated={dedicated} position={positionFilter} owner={data.actor.owner}
-            pending={pending} accountLocked={accountLocked} onAccount={member=>setAccountEditor({email:member.email})}
+            pending={pending} accountLocked={accountLocked} onAccount={member=>setAccountEditor({email:member.email})} onCredits={member=>setAccountEditor({email:member.email,credits:true})}
             onCreation={data.actor.viewRecords?member=>navigate('records',{email:member.email}):undefined} onEdit={edit}
             onStatus={(member,banned)=>void mutate({...body(member),action:'status',banned})}/>
         </div>}

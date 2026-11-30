@@ -14,6 +14,7 @@ import {TeamError} from '@/lib/teams/errors';
 import type {TeamActor} from '@/lib/teams/grants';
 import {enterpriseManageTransaction,validateHierarchy} from './server';
 import {USER_POSITIONS} from '@/lib/accounts/positions';
+import {creditTargetFields,targetCreditDelta} from '@/lib/billing/credit-management';
 
 const common={id:z.string().uuid(),enterpriseId:z.string().uuid(),email:accountIdentifierSchema,reason:z.string().trim().min(3).max(500)};
 const version={expectedVersion:z.number().int().nonnegative(),expectedUserVersion:z.number().int().nonnegative()};
@@ -21,6 +22,7 @@ const password=z.string().min(8).max(128);
 const profile={name:z.string().trim().min(1).max(80),phone:z.string().trim().max(40),note:z.string().trim().max(1000)};
 const months=z.number().int().min(1).max(120).optional();
 export const enterpriseMemberCommandSchema=z.discriminatedUnion('action',[
+ z.object({...common,...version,action:z.literal('set-balance'),...creditTargetFields,months}).strict(),
  z.object({...common,...version,action:z.literal('position'),position:z.enum(USER_POSITIONS)}).strict(),
  z.object({...common,action:z.literal('create'),...profile,password,initialCredits:z.number().int().min(0).max(1000000),months,roleId:z.string().uuid(),supervisorEmail:accountIdentifierSchema,employment:z.enum(['permanent','intern']),expiresAt:z.string().datetime({offset:true}).nullable()}).strict(),
  z.object({...common,...version,action:z.literal('profile'),...profile,position:z.enum(USER_POSITIONS).optional()}).strict(),
@@ -61,13 +63,14 @@ export async function manageEnterpriseMember(actor:TeamActor,command:EnterpriseM
    if(!member||!s.manageable.has(command.email)||!user||user.role!=='user')throw new TeamError('仅可维护本企业的普通成员账号',403);
    if(member.version!==command.expectedVersion||user.management_version!==command.expectedUserVersion)throw new TeamError('成员资料已更新，请刷新后重试',409);
   }
-  const delta=command.action==='adjust'?command.delta:command.action==='create'?command.initialCredits:0;
+  let delta=command.action==='adjust'?command.delta:command.action==='create'?command.initialCredits:0;
   let balance:Record<string,number>|undefined;
-  if(delta){
+  if(delta||command.action==='set-balance'){
    const principal=Number((await tx.query('SELECT COALESCE(sum(remaining),0) AS n FROM app_credit_batches WHERE email=$1 AND remaining>0 AND expires_at>now()',[command.email])).rows[0].n);
    const available=Math.max(0,principal-Number(user.credits_used));
-   await runtime.service.adjustTx(tx,{id:`enterprise-member-${command.id}`,email:command.email,amount:delta,source:'admin',reason:'管理员调整积分',expiry:'months'in command&&command.months?{unit:'months',value:command.months}:billing.config.credits.admin,ledgerId:`led-enterprise-member-${command.id}`,actor:actor.email,fingerprint,debitOrder:billing.config.credits.debitOrder});
-   balance={delta,availableBefore:available,availableAfter:available+delta};
+   if(command.action==='set-balance')delta=targetCreditDelta(command,{principal,reserved:Number(user.credits_used)});
+   if(delta)await runtime.service.adjustTx(tx,{id:`enterprise-member-${command.id}`,email:command.email,amount:delta,source:'admin',reason:'管理员调整积分',expiry:'months'in command&&command.months?{unit:'months',value:command.months}:billing.config.credits.admin,ledgerId:`led-enterprise-member-${command.id}`,actor:actor.email,fingerprint,debitOrder:billing.config.credits.debitOrder});
+   balance={delta,availableBefore:available,availableAfter:command.action==='set-balance'?command.targetBalance:available+delta};
   }
   if(command.action==='position')await tx.query('UPDATE app_users SET position=$2 WHERE email=$1',[command.email,command.position]);
   if(command.action==='profile')await tx.query("UPDATE app_users SET name=$2,phone=NULLIF($3,''),note=$4,position=$5 WHERE email=$1",[command.email,command.name,command.phone,command.note,command.position??user.position??'']);
@@ -75,7 +78,7 @@ export async function manageEnterpriseMember(actor:TeamActor,command:EnterpriseM
   await tx.query('UPDATE app_users SET management_version=management_version+1 WHERE email=$1',[command.email]);
   const after=(await tx.query('SELECT name,phone,note,position,management_version FROM app_users WHERE email=$1',[command.email])).rows[0];
   const result={ok:true,replayed:false,email:command.email,version:after.management_version};
-  await tx.query('INSERT INTO app_enterprise_audit(id,enterprise_id,actor,action,target,fingerprint,result,changes) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb)',[command.id,command.enterpriseId,actor.email,`account-${command.action}`,command.email,fingerprint,JSON.stringify(result),JSON.stringify({before,after,reason:command.reason,...balance,...(command.action==='reset-password'?{sessionsRevoked:true}:{})})]);
+  await tx.query('INSERT INTO app_enterprise_audit(id,enterprise_id,actor,action,target,fingerprint,result,changes) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb)',[command.id,command.enterpriseId,actor.email,`account-${command.action}`,command.email,fingerprint,JSON.stringify(result),JSON.stringify({before,after,reason:command.reason,...balance,...(command.action==='set-balance'?{targetBalance:command.targetBalance}:{}),...(command.action==='reset-password'?{sessionsRevoked:true}:{})})]);
   await identityAccountEvent(tx,command.email,'account-'+command.action,command.enterpriseId);
   return result;
  });}catch(error){if(error instanceof BillingError)throw new TeamError(error.message,error.status);if((error as {code?:string}).code==='23505')throw new TeamError((error as {constraint?:string}).constraint==='app_users_phone_idx'?'该手机号已被其他账号使用':'账号或操作记录已存在，请刷新核对',409);throw error;}
