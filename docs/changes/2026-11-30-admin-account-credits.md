@@ -49,3 +49,19 @@
 - 不删账本或消费历史；如运营需撤销某次已确认调整，应使用新编号及当前版本做反向管理命令，不恢复旧数据库。
 - 源码回退只在本地独立副本按基线逐SHA演练；正式实现保持改后状态，原回归再次运行，命令/结果和四件套路径见私有证据。
 - NOT TESTED：完整Next生产镜像/线上浏览器/真实生产财务变更。当前是开发和本地验收，不把main整合写成已经上线。
+
+
+## 47 实际发布（用户后续明确授权，2026-11-30）
+
+- 固定运行源码 `a50f4928868540f52e7ea12e1c5902c9602d61bb`，build `1796011903`，Linux Image `sha256:4e98cb122ccd609a6944f4baaa7ff190e86f62f8852b77d6317eeba95966650e`。本段是首轮开发验收之后的新授权发布，不以之前“未部署”描述覆盖实际上线。
+- 本机完整 Next 构建、内置类型、Worker/identity/standalone 包检查 exit0。首次构建 Debian 源连接失败，改用已在线固定镜像中相同原生媒体运行层；275文件逐SHA相同，原sandbox/prepare源码与线上基线一致。应用仍从固定main完整重编译，无线上构建、未跳过类型门禁。
+- 与唯一 NAS owner 在已提交批边界自然交接后，publisher `610716` 于04:26:02Z持三部署锁+lifecycle；1,023,256,617B一致数据库备份重新打开通过，导入前校验全部OCI descriptor/config/layer/diffID/env/labels。候选 Web+同Image Worker在13168旁路启动，未叠另一个候选。
+- 12:31:37北京时间整站平滑切流。公网 `/api/version` 回读 `1796011903/a50f4928`，新Worker首个实际tick complete、unresolved0。2094次跨切流GET全部200/0错误；旧静态资源联合目录8203项，原消费端include原字节保持。
+- 真实公网 `/admin?view=members`（不是协作工作台 `/enterprise`）使用既有负责人会话验收：定位现有成员→打开积分→99,999可用/0预留→目标余额确认预览→返回取消。桌面与390px移动端实际浏览器通过，pageerror0；测试没有提交积分变更，没有收费调用。后台协作presence POST在验收浏览器被拦截，不记为积分变更。
+- 真实只读新接口、原会话、DB、画布、项目、目录通过；3张已经NAS就绪的授权原图在旧/新Web逐字节一致。原账本、原计费/供应商和任务身份/冻结绑定逐项保全，允许真实业务自然新增，不把新增行当测试数据。
+- 本批main包含已提交媒体改进，额外执行现有remote-first/deferred、recovery真PG/HTTP与eviction44项，均exit0。真实执行归属核实为Web HTTP scanner，不是direct Worker；仅新Web注入 `NAUMI_NAS_BACKFILL_CUTOFF_UTC=2026-11-30T04:08:10.647773Z`，≤cutoff仍归原维护journal，>cutoff由新进程自然扫描。旧Web/Worker不原地改。微秒等值/+1微秒claim回归通过。
+- 新lane真实记录有23次media-job与mirror活动finished；原tick结果含已完成时间、lastProcessed0；>cutoff目录快照ready134/pending0。不把调度完成或此时点目录数量说成这些对象全部由本轮上传，更不代替全量NAS迁移验收。verified-remote无wall-clock timeout和旧eviction窄race仍保留原边界。
+- publisher于12:37:46自然退锁；真实systemd12:38:31–33 `Result=success/ExecMainStatus=0/MainPID=0`、timer active/enabled；独立postflight持锁核验后退出，canonical revision2977。整个发布未停监督timer。
+- 新入口和运行验收 **VERIFIED**；整体仍 `SWITCHED_CLEANUP_PENDING`，不称历史债清零。4e旧槽的media-mirror unknown2/reference-sync unknown1、7ae原已受理tick UNKNOWN及原消费SSE债务保留，没有强退旧槽、清receipt或重放付费任务。旧债/NAS维护已带新runtime完整pins交回原owner，未自行另启迁移。
+- 远端私有证据 `/opt/naumi-staging/evidence/release47-admin-credits-20261130-r1/{PUBLICATION_RECEIPT.json,RUNTIME_PINS.json,NEW_MEDIA_LANE_RECEIPT.json,postflight/SUPERVISOR_POSTFLIGHT.json}`。本机构建、制品和真实浏览器证据 `D:/DEV/NaumiRuns/release47-admin-credits-20261130-r1/`，镜像tar SHA `b41fb0d2246f4db7e8461b451d1384693de3278db509630913f4807bebb791a2`，327855616B。
+- 本次生产验收没有执行真实加减积分POST；增减/清零/设99999的写入、并发、审计失败回滚由此前同固定源码真实隔离PG验证。公开说明不披露后台管理改造，因此不新增公开条目。
