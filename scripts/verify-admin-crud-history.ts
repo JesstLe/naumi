@@ -110,6 +110,17 @@ async function main(){
   checks.push('DEDICATED_SITE_ADMIN_POSITION_STAYS_INSIDE_PINNED_ENTERPRISE');
   const platformCli=spawnSync(process.execPath,['--conditions=react-server','--import','tsx','scripts/ops/bind-user-positions.ts'],{env:process.env,encoding:'utf8',windowsHide:true});
   assert.equal(platformCli.status,1);assert.match(platformCli.stderr,/Dedicated sites must use scoped enterprise member commands/);checks.push('PLATFORM_BINDING_CLI_REJECTS_DEDICATED_SITE');
+  const {verifyManagedCreditCases}=await import('./credit-management-cases');
+  const walletRequest=(who:string,overrides:Record<string,string>={})=>new Request(`http://fixture.test/api/enterprise/members?${new URLSearchParams({enterpriseId:tenant,email,...overrides})}`,{headers:who?{cookie:'nv_user='+native.signUserSession(who,Date.now())}:{}});
+  assert.equal((await api.GET(walletRequest(''))).status,401);
+  assert.equal((await api.GET(walletRequest(outsider))).status,403);
+  assert.equal((await api.GET(walletRequest(owner,{enterpriseId:otherTenant}))).status,403);
+  assert.equal((await api.GET(walletRequest(owner,{email:outsider}))).status,403);
+  assert.equal((await api.GET(walletRequest(owner,{email:admin}))).status,403);
+  await verifyManagedCreditCases({pool,email,get:page=>api.GET(walletRequest(owner,{page:String(page||1)})),post:body=>api.POST(request(owner,body)),
+    command:async(action,fields)=>{const u=(await pool.query('SELECT management_version FROM app_users WHERE email=$1',[email])).rows[0];const member=(await pool.query('SELECT version FROM app_enterprise_members WHERE email=$1 AND enterprise_id=$2',[email,tenant])).rows[0];return command(action,{expectedVersion:member.version,expectedUserVersion:u.management_version,...fields});},
+    auditTable:'app_enterprise_audit',ledgerPrefix:'led-enterprise-member-'});
+  checks.push('MANAGED_CREDITS_OWNER_SCOPE_TARGET_ZERO_99999_RESERVATIONS_CONCURRENCY_AUDIT_ROLLBACK_PAGINATION');
   process.env.NAUMI_ENTERPRISE_DEPLOYMENT_MODE='shared';await assert.rejects(service.manageEnterpriseMember(actor,create),/本站独立企业/);checks.push('SHARED_TENANT_CANNOT_MODIFY_GLOBAL_ACCOUNT');
   assert.ok((await enterprise.enterpriseSnapshot(actor,tenant)).members.every(m=>m.position===null));await assert.rejects(service.manageEnterpriseMember(actor,bind),/本站独立企业/);checks.push('SHARED_SNAPSHOT_HIDES_GLOBAL_POSITION_AND_REJECTS_POSITION_WRITE');
   assert.equal(supplierCalls,0);checks.push('NO_SUPPLIER_NETWORK');

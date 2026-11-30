@@ -18,6 +18,7 @@ import { expiryFrom } from "@/lib/billing/rules/schema";
 import { BillingError } from "@/lib/billing/types";
 import {accountIdentifierSchema} from '@/lib/account-identity-schema';
 import { USER_POSITIONS } from '@/lib/accounts/positions';
+import {creditTargetFields,targetCreditDelta} from '@/lib/billing/credit-management';
 const base = {
     id: z.string().uuid(),
     email: accountIdentifierSchema,
@@ -27,6 +28,7 @@ const version = { expectedVersion: z.number().int().nonnegative() };
 const password = z.string().min(8).max(128);
 const months = z.number().int().min(1).max(120).optional();
 export const userCommandSchema = z.discriminatedUnion("action", [
+    z.object({...base,...version,action:z.literal('set-balance'),...creditTargetFields,months}).strict(),
     z.object({...base,...version,action:z.literal("creation-policy"),policy:accountCreationPolicySchema}).strict(),
     z.object({ ...base, ...version, action: z.literal("position"), position: z.enum(USER_POSITIONS) }).strict(),
     z
@@ -158,26 +160,27 @@ export async function manageBiUser(command: UserCommand, actor: string) {
                     throw new ManagementError("不能撤销最后一个有效管理员", 403);
             }
         }
-        const delta = command.action === "adjust"
+        let delta = command.action === "adjust"
             ? command.delta
             : command.action === "create"
                 ? command.initialCredits
                 : 0;
         let expiry: string | null = null;
         let available = 0;
-        const ledgerId = delta ? "led-bi-" + command.id : null;
-        if (delta) {
+        if (delta || command.action === 'set-balance') {
             // Only credit changes include balances in the audit. The owner row
             // is already locked in this transaction; do not lock/transfer every
             // live batch before adjustTx performs its own funded-prefix debit.
             const principal = Number((await client.query("SELECT COALESCE(sum(remaining),0) AS amount FROM app_credit_batches WHERE email=$1 AND remaining>0 AND expires_at>now()", [command.email])).rows[0].amount);
             available = Math.max(0, principal - user.credits_used);
+            if(command.action==='set-balance')delta=targetCreditDelta(command,{principal,reserved:Number(user.credits_used)});
             const policy = "months" in command && command.months !== undefined ? { unit: "months" as const, value: command.months } : snapshot.config.credits.admin;
             if (delta > 0)
                 expiry = expiryFrom(new Date(), policy).toISOString();
-            await runtime.service.adjustTx(client, { id: `bi-${command.id}`, email: command.email, amount: delta, source: "admin", reason: "管理员调整积分", expiry: policy,
-                ledgerId: ledgerId!, actor, fingerprint, debitOrder: snapshot.config.credits.debitOrder, ...(expiry ? { expiresAt: expiry } : {}) });
+            if(delta)await runtime.service.adjustTx(client, { id: `bi-${command.id}`, email: command.email, amount: delta, source: "admin", reason: "管理员调整积分", expiry: policy,
+                ledgerId: 'led-bi-'+command.id, actor, fingerprint, debitOrder: snapshot.config.credits.debitOrder, ...(expiry ? { expiresAt: expiry } : {}) });
         }
+        const ledgerId = delta ? "led-bi-" + command.id : null;
         if (command.action === "position")
             await client.query("UPDATE app_users SET position=$2 WHERE email=$1", [command.email, command.position]);
         if (command.action === "profile")
@@ -198,6 +201,7 @@ export async function manageBiUser(command: UserCommand, actor: string) {
         await client.query("UPDATE app_users SET management_version=management_version+1 WHERE email=$1", [command.email]);
         const after = (await client.query("SELECT name,phone,note,role,banned,position,management_version FROM app_users WHERE email=$1", [command.email])).rows[0];
         const changes = {
+            ...(command.action==='set-balance'?{targetBalance:command.targetBalance}:{}),
             ...(creationPolicy?{creationPolicy}:{}),
             before,
             after,
@@ -205,7 +209,7 @@ export async function manageBiUser(command: UserCommand, actor: string) {
                 ? {
                     delta,
                     availableBefore: available,
-                    availableAfter: available + delta,
+                    availableAfter: command.action==='set-balance'?command.targetBalance:available + delta,
                     expiresAt: expiry,
                 }
                 : {}),

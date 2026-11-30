@@ -16,9 +16,11 @@ const labels: Record<string, string> = {
 export function UserManager({
   row,
   onSaved,
+  onCredits,
 }: {
   row?: BiRow;
   onSaved: (email: string) => void;
+  onCredits?:()=>void;
 }) {
   const [action, setAction] = useState(row ? "profile" : "create");
   const [name, setName] = useState(String(row?.name || "")),
@@ -116,6 +118,7 @@ export function UserManager({
   return (
     <section className={styles.profile}>
       <h3>{row ? "用户管理" : "新增用户"}</h3>
+      {row&&onCredits&&<button type='button' className={styles.button} onClick={onCredits}>积分管理</button>}
       {row && (
         <p>
           当前可用 {Number(row.available).toLocaleString("zh-CN")} 积分，预留{" "}
