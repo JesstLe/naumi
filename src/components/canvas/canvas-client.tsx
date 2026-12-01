@@ -1,6 +1,7 @@
 "use client";
 import {CANVAS_TEXT_RESULT_LIMIT} from "@/lib/canvas/text-output-policy";
 import {REMOVE_BACKGROUND_PROMPT} from "@/lib/imagegen/background-removal";
+import {SharedAssetLibrary} from "@/components/shared-assets/shared-asset-library";
 import {CanvasCollaborationActions} from "@/components/collaboration/collaboration-entry";
 import {useCollaboration} from "@/components/collaboration/collaboration-context";
 import {useImagePromptSync} from "./use-image-prompt-sync";
@@ -678,6 +679,9 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const shortcut = (key: string) => `${modifierKey}${key}`;
   // 主工具栏仅保留选择/移动、创建和设置；创建菜单与设置菜单互斥。
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [assetLibraryOpen,setAssetLibraryOpen]=useState(false);
+  const [assetPublishIds,setAssetPublishIds]=useState<string[]|undefined>();
+  const assetAppliedReceipts=useRef(new Set<string>());
   const [moreToolsOpen, setMoreToolsOpen] = useState(false);
   // 左下角缩放下拉菜单 + 可输入的缩放值
   const workspacePages=useCanvasWorkspacePages({commerceVisible,email:targetEmail||user?.email});
@@ -2561,6 +2565,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
       nativeEditors.openCount > 0 ||
       spawnMenu ||
       ctxMenu ||
+      assetLibraryOpen ||
       addMenuOpen ||
       moreToolsOpen ||
       zoomMenuOpen ||
@@ -3118,7 +3123,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                     open={addMenuOpen} onOpenChange={open => { setMoreToolsOpen(false); setAddMenuOpen(open); }}
                     triggerIcon={Plus} iconOnly triggerTestId="canvas-add-node-button" menuTestId="canvas-create-menu"
                     triggerClassName="flex h-7 w-7 flex-none items-center justify-center rounded-md bg-primary text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 sm:h-9 sm:w-9"
-                    items={canvasNodeMenuItems({ L, readOnly, onWorkflow:canFeature("comfyui")?()=>{setComfyRunId(null);setComfyOpen(true);}:undefined, videoDisabled: !canFeature("video") || videoNodeCreateDisabled, onCreate: kind => createCanvasNode(kind) })}
+                    items={[...canvasNodeMenuItems({ L, readOnly, onWorkflow:canFeature("comfyui")?()=>{setComfyRunId(null);setComfyOpen(true);}:undefined, videoDisabled: !canFeature("video") || videoNodeCreateDisabled, onCreate: kind => createCanvasNode(kind) }),{id:"shared-assets",label:L("从素材库添加","Add from library"),icon:ImagePlus,disabled:readOnly,onSelect:()=>{setAssetPublishIds(undefined);setAssetLibraryOpen(true);}}]}
                   />
                   <button type="button" data-tool="text" aria-label={t("canvas.toolbar.addText")} title={t("canvas.toolbar.addText")}
                     onClick={() => { const c = centerScreen(); addTextNodeAtScreen(c.x, c.y); }}
@@ -3603,6 +3608,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                             onClick={() => clipboard.copyArtwork(node, true)}
                           />
                         )}
+                        {!readOnly&&node.image&&!node.videoUrl&&<Item label={L("存入企业素材库","Save to enterprise library")} onClick={()=>{setAssetPublishIds(multiSel.includes(node.id)?multiSel.filter(id=>works?.some(a=>a.id===id&&a.image&&!a.videoUrl)):[node.id]);setAssetLibraryOpen(true);}}/>}
                         <Item
                           label={t("canvas.copyImage")}
                           onClick={() => void clipboard.copyImage(node.image)}
@@ -3650,7 +3656,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
                         <ContextMenuSubmenu
                           label={t("canvas.addNode")}
                           disabled={readOnly}
-                          items={canvasNodeMenuItems({ L, readOnly, onWorkflow:canFeature("comfyui")?()=>{setComfyRunId(null);setComfyOpen(true);}:undefined, videoDisabled: !canFeature("video") || videoNodeCreateDisabled, onCreate: kind => createCanvasNode(kind, ctxMenu) })}
+                          items={[...canvasNodeMenuItems({ L, readOnly, onWorkflow:canFeature("comfyui")?()=>{setComfyRunId(null);setComfyOpen(true);}:undefined, videoDisabled: !canFeature("video") || videoNodeCreateDisabled, onCreate: kind => createCanvasNode(kind, ctxMenu) }),{id:"shared-assets",label:L("从素材库添加","Add from library"),icon:ImagePlus,disabled:readOnly,onSelect:()=>{setAssetPublishIds(undefined);setAssetLibraryOpen(true);}}]}
                         />
                         <Item
                           label={t("canvas.uploadImage")}
@@ -4154,7 +4160,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           {canFeature("generate") && selected && !selected.videoUrl && selectedBatchArts.length <= 1 && !propertiesOpen && (
             <CanvasImageComposer linkedText={linkedImageText} key={`dock-${imageDraft.key||selected.id}`} pending={false} title={selected.title}
               dockRef={panelRef} style={dockStyle} expanded={mediaComposerExpanded} onToggleExpand={()=>setMediaComposerExpanded(value=>!value)} readOnly={readOnly} optimizationDisabled={!nodeSettingsReady||isNodeLocked(selected.id)} onDismiss={()=>setSelectedId(null)}
-              referenceEditor={{...imageComposerReferences,textareaRef:promptAreaRef,placeholder:t("canvas.promptPlaceholder"),readOnly:readOnly||!promptSync.ready||referenceUploading||isNodeLocked(selected.id)}}
+              onLibrary={()=>{setAssetPublishIds(undefined);setAssetLibraryOpen(true);}} referenceEditor={{...imageComposerReferences,textareaRef:promptAreaRef,placeholder:t("canvas.promptPlaceholder"),readOnly:readOnly||!promptSync.ready||referenceUploading||isNodeLocked(selected.id)}}
               promptRecovery={promptSync.error?{error:promptSync.error,retry:promptSync.retry,reload:()=>void promptSync.reloadSaved().catch(error=>setGenError(error instanceof Error?error.message:"读取失败"))}:undefined}
               recovery={{identity:`${canvasArtworkDocument.scope.key}:${selected.id}`,tasks:selectedImageAttempts.recoverable,busy:key=>originalImageChecksRef.current.has(key),check:checkOriginalImageTask}}
               upload={{inputRef:extraInputRef,available:composerReferences.length<MAX_TOTAL_IMAGES,disabled:!promptSync.ready||referenceUploading,onFiles:pickExtra}}
@@ -4408,6 +4414,20 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         inputs={baseVideoInputChoices} resolvedInputs={videoInputChoices} media={mediaJobStore} inspectTimeline={timelineNodesStore.inspect}
         english={locale==='en'} readOnly={readOnly} settingsReady={nodeSettingsReady} locked={isNodeLocked}/>
       {videoHistoryId&&videoNodesStore.nodes.find(node=>node.id===videoHistoryId&&node.projectKey===activeKey)&&<VideoHistoryPicker key={`${user?.email}:${targetEmail}:${activeKey}:${videoHistoryId}`} email={targetEmail||user?.email} projectKey={activeKey} node={videoNodesStore.getNode(videoHistoryId)} projects={projects.map(project=>({key:project.key,name:project.name}))} assets={videoAssetStore.assets} canLoadMoreAssets={!!videoAssetStore.nextCursor} onLoadMoreAssets={videoAssetStore.loadMore} request={privateFetchRaw} light={lightCanvas} readOnly={readOnly||isNodeLocked(videoHistoryId)} onClose={()=>setVideoHistoryId(null)} onSelectResult={(id,revision)=>selectVideoResult(videoHistoryId,id,revision)} onReuseSettings={async snapshot=>{const node=videoNodesStore.getNode(videoHistoryId),account=canvasAccountRef.current,epoch=canvasContextEpochRef.current;if(!node||readOnly||isNodeLocked(node.id))throw new Error("无法修改视频设置");const draft=videoHistoryDraft(snapshot);await mergeWorks(draft.choices.filter(choice=>choice.kind!=="text").map(choice=>choice.nodeId));if(account!==canvasAccountRef.current||epoch!==canvasContextEpochRef.current)throw new Error("账号或项目已切换");await saveVideoDraft(node.id,{title:node.title,config:draft.config,inputs:draft.inputs,expectedRevision:node.revision});if(account!==canvasAccountRef.current||epoch!==canvasContextEpochRef.current)return;setVideoHistoryId(null);openVideoEditor(node.id);}} onSent={async result=>{await mergeWorks([result.artworkId,...(result.artworkIds||[]),...(result.inputArtworkIds||[])]);await videoNodesStore.refresh();await videoAssetStore.refresh();}} onRetried={async()=>{await videoNodesStore.refresh();await videoTaskStore.refresh();await refreshCredits();}} onProcess={(id,action)=>{const account=canvasAccountRef.current;void mergeWorks([id]).then(()=>{if(account===canvasAccountRef.current)extractVideoToCanvas(id,action);}).catch(error=>flashTip(error instanceof Error?error.message:"媒体加载失败"));}}/>}
+      {assetLibraryOpen&&!readOnly&&typeof document!=="undefined"&&createPortal(<div className="fixed inset-y-0 right-0 z-[250] w-full max-w-5xl border-l border-slate-200 bg-white shadow-2xl" data-testid="canvas-asset-library"><SharedAssetLibrary key={JSON.stringify([user?.email,targetEmail,activeKey])} publishSourceIds={assetPublishIds} onClose={()=>setAssetLibraryOpen(false)} target={{projectKey:activeKey||undefined,x:Math.max(0,...rfNodes.map(n=>n.position.x+Number(n.measured?.width||n.width||n.style?.width||420)+60)),y:selected?.canvasY??0,sourceIds:multiSel.length?multiSel.filter(id=>works?.some(a=>a.id===id&&a.image)):selected?.image?[selected.id]:[],canReference:!!selected?.image&&!selected.videoUrl&&promptSync.ready&&!isNodeLocked(selected.id),referenceNodeId:selected?.id,onAdopt:async(receipt,mode)=>{
+        const scope=canvasHistory.scope;await mergeWorks(receipt.artworkIds,scope.documentCurrent);if(receipt.textIds.length)await canvasTextDocument.load();
+        if(!scope.viewCurrent())throw new Error("素材已添加到原画布，请回到原画布确认");
+        if(mode==="reference"&&selected&&activeKey){for(const id of receipt.artworkIds)await promptSync.appendReference({projectKey:activeKey,nodeId:selected.id,workspace:currentWorkspace()},id);imageDraft.setAdditionalReferenceIds([...new Set([...(imageDraft.additionalReferenceIds||[]),...receipt.artworkIds])]);}
+        else{projectNavigation.open(receipt.projectKey);canvasSelection.selectInProject(receipt.projectKey,{selectedId:receipt.artworkIds[0]||null,selectedTextId:receipt.textIds[0]||null,selectedPendId:null,multiSel:[...receipt.artworkIds,...receipt.textIds]});}
+        const receiptKey=JSON.stringify([canvasAccountRef.current,currentWorkspace(),receipt.projectKey,receipt.sources,receipt.update?.revision]);
+        if(!assetAppliedReceipts.current.has(receiptKey)){
+          if(receipt.update){const art=(worksRef.current||[]).find(a=>a.id===receipt.update!.nodeId);if(art)pushUndo({kind:"image-version",id:art.id,from:{versionId:receipt.update.previousVersionId,image:receipt.update.previousImage},to:{versionId:receipt.update.versionId,image:art.image}});}
+          else if(scope.project===receipt.projectKey)pushUndo({kind:"mixed-add",projectKey:receipt.projectKey,artworks:(worksRef.current||[]).filter(a=>receipt.artworkIds.includes(a.id)),textNodes:canvasTextDocument.getSnapshot().nodes.filter(a=>receipt.textIds.includes(a.id)),videoNodes:[]});
+          assetAppliedReceipts.current.add(receiptKey);
+        }
+        if(mode!=="reference"&&receipt.artworkIds[0])focusCanvasNode(receipt.artworkIds[0],receipt.projectKey);
+        setAssetLibraryOpen(false);
+      }}}/></div>,document.body)}
       {/* 从生成历史选择:作品选择器 */}
       {historyPicker && <CanvasArtworkPicker items={artworkPicker.items} addingId={artworkPicker.addingId} error={artworkPicker.error}
         hasMore={artworkPicker.hasMore} light={lightCanvas} locale={locale} t={t} onClose={artworkPicker.close} onMore={artworkPicker.more} onPick={artworkPicker.pick}/>}

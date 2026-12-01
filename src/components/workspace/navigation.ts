@@ -4,6 +4,7 @@ export const creationNavigation = [
   { label: "创作", href: "/", Icon: Sparkles },
   { label: "模板中心", href: "/templates", Icon: Compass },
   { label: "创作工具", href: "/tools", Icon: Shapes },
+  { label: "素材库", href: "/assets", Icon: Images },
   { label: "我的作品", href: "/works", Icon: Images },
 ];
 export const creationWorkspaces = [

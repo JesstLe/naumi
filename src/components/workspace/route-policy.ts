@@ -9,6 +9,7 @@ export function workspacePresentation(path: string): "excluded" | "creation" | "
 
 export function workspaceActiveSection(path: string): string {
   if (path === "/templates" || path.startsWith("/templates/")) return "/templates";
+  if (path === "/assets") return "/assets";
   if (path === "/works") return "/works";
   if (path.startsWith("/batchshot")) return "/batchshot";
   if (path === "/video") return "/video";

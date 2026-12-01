@@ -123,3 +123,6 @@ export async function saveImagePrompt(actorRaw: string, raw: unknown): Promise<I
     return result;
   });
 }
+
+/** Canvas-owned physical source identities, shared with explicit asset publication. */
+export {actualProjectKeys as canvasSourceProjectKeysTx};

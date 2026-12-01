@@ -28,7 +28,7 @@ export async function authorizeCollaborationRequest(request: Request): Promise<{
  * Ordinary active employees have a directory; view_records / site-admin are unrelated.
  */
 export async function withCollaborationScope<T>(email: string, enterpriseId: string,
-  run: (tx: PoolClient, scope: CollaborationScope) => Promise<T>): Promise<T> {
+  run: (tx: PoolClient, scope: CollaborationScope) => Promise<T>, options: { directory?: boolean } = {}): Promise<T> {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(enterpriseId)) throw new TeamError('企业参数无效', 400);
   const pinned = pinnedEnterpriseIds();
   if (pinned.length && !pinned.includes(enterpriseId)) throw new TeamError('企业不存在', 404);
@@ -48,7 +48,8 @@ export async function withCollaborationScope<T>(email: string, enterpriseId: str
     if (entitlement?.feature_policy?.team === false) throw new TeamError('企业协作已停用', 403);
     const people = (await tx.query(`SELECT m.email FROM app_enterprise_members m JOIN app_users u ON u.email=m.email
       WHERE m.enterprise_id=$1 AND m.membership_status='active' AND (m.membership_expires_at IS NULL OR m.membership_expires_at>now())
-      AND NOT u.banned AND (u.account_expires_at IS NULL OR u.account_expires_at>now()) ORDER BY m.email FOR SHARE OF m,u`, [enterpriseId])).rows;
+      AND NOT u.banned AND (u.account_expires_at IS NULL OR u.account_expires_at>now())
+      AND ($2::boolean OR m.email=$3) ORDER BY m.email FOR SHARE OF m,u`, [enterpriseId, options.directory !== false, actorId])).rows;
     const memberIds = new Set<string>([team.owner_email, ...people.map(p => p.email)]);
     if (!memberIds.has(actorId)) throw new TeamError('当前企业身份已失效', 403);
     const policy = (await tx.query('SELECT mode,allowed,version FROM app_feature_access WHERE email=$1 FOR SHARE', [actorId])).rows[0];

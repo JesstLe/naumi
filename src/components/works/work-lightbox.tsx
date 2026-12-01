@@ -1,5 +1,6 @@
 "use client";
 
+import { SharedAssetLibrary } from "@/components/shared-assets/shared-asset-library";
 import { cdnUrl } from "@/lib/cdn";
 import * as React from "react";
 import { createPortal } from "react-dom";
@@ -50,6 +51,8 @@ export function WorkLightbox({
   onDelete?: (id: string) => void;
 }) {
   const router = useRouter();
+  const [assetLibraryOpen,setAssetLibraryOpen]=React.useState(false);
+  React.useEffect(()=>setAssetLibraryOpen(false),[work?.id]);
   const { locale } = useI18n();
   const L = (z: string, e: string) => (locale === "en" ? e : z);
   const [mounted, setMounted] = React.useState(false);
@@ -86,6 +89,7 @@ export function WorkLightbox({
 
   return createPortal(
     <div className="fixed inset-0 z-[160] flex items-center justify-center p-8">
+      {assetLibraryOpen&&<div className="fixed inset-y-0 right-0 z-[250] w-full max-w-5xl bg-white shadow-2xl"><SharedAssetLibrary publishSourceIds={[work.id]} onClose={()=>setAssetLibraryOpen(false)}/></div>}
       {/* 深色遮罩(比通用 Modal 更深 + blur-5) */}
       <button
         type="button"
@@ -204,6 +208,7 @@ export function WorkLightbox({
                 <RotateCcw size={15} strokeWidth={1.8} />
                 {L("重做", "Redo")}
               </button>
+              <button type="button" className="rounded-lg border border-slate-200 px-3 py-2 text-sm" onClick={()=>setAssetLibraryOpen(true)}>{L("存入企业素材库","Save to enterprise library")}</button>
               <button
                 type="button"
                 onClick={() => {

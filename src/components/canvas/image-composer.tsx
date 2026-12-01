@@ -18,6 +18,7 @@ import {GenerationSubmitAction} from "./generation-submit-action";
 import {CanvasImageGenerationControls,type CanvasImageGenerationControlsProps} from "./image-generation-controls";
 
 export type CanvasImageComposerProps={
+  onLibrary?:()=>void;
   linkedText?:LinkedImageTextResult;
   versions?:ComponentProps<typeof ImageVersionControl>;
   pending:boolean;title?:string;readOnly?:boolean;optimizationDisabled?:boolean;style?:CSSProperties;dockRef:RefObject<HTMLDivElement|null>;onDismiss:()=>void;
@@ -33,7 +34,7 @@ export type CanvasImageComposerProps={
 };
 /** Existing and blank image nodes share one draft/reference/control presentation.
  * No task, billing or document state is created here. */
-export function CanvasImageComposer({linkedText,versions,pending,title,readOnly=false,optimizationDisabled=false,style,dockRef,onDismiss,expanded,onToggleExpand,referenceEditor,upload,promptRecovery,recovery,restoreReferences,controls,imageActions,generation,error}:CanvasImageComposerProps){
+export function CanvasImageComposer({onLibrary,linkedText,versions,pending,title,readOnly=false,optimizationDisabled=false,style,dockRef,onDismiss,expanded,onToggleExpand,referenceEditor,upload,promptRecovery,recovery,restoreReferences,controls,imageActions,generation,error}:CanvasImageComposerProps){
   const {locale,t}=useI18n(),L=(zh:string,en:string)=>locale==="en"?en:zh;
   const {identity,...references}=referenceEditor;
   return <CanvasComposerShell data-testid={pending?"pending-node-dock":"image-node-dock"} ref={dockRef}
@@ -45,6 +46,7 @@ export function CanvasImageComposer({linkedText,versions,pending,title,readOnly=
     <div data-composer-body="true" className="min-h-0 overflow-y-auto px-4 pb-1.5 pt-3.5">
       {linkedText&&<LinkedTextInput sources={linkedText.sources} error={linkedText.error} english={locale==="en"}/>}
       <ImageReferenceComposer compact key={identity} {...references}>
+        {!readOnly&&onLibrary&&<button type="button" onClick={onLibrary} className="canvas-ui-action h-8 rounded-lg border px-2 text-xs">企业素材</button>}
         {!readOnly&&upload&&<>
           <input ref={upload.inputRef} type="file" accept="image/png,image/jpeg,image/webp" multiple className="hidden" onChange={event=>upload.onFiles(event.target.files)}/>
           {upload.available&&<button type="button" disabled={upload.disabled} onClick={()=>upload.inputRef.current?.click()} title={t("canvas.toolbar.addReference")} aria-label={t("canvas.toolbar.addReference")}
