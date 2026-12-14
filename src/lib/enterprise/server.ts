@@ -2,7 +2,6 @@ import {assertAccountCanJoinEnterprise} from "../accounts/creation-policy-store"
 import {prepareIdentityEvents,identityAccountEvent} from './identity/events';
 import {administeredSite,siteAdministrators} from './site-administrator';
 import {enterpriseSiteIdentity} from '@/lib/site-control/identity';
-import {workflowPermissionsSchema,DEFAULT_WORKFLOW_PERMISSIONS} from './workflow-permissions';
 import {ensureEnterpriseSchema} from "@/lib/enterprise/schema";
 export {ensureEnterpriseSchema};
 import 'server-only';
@@ -72,7 +71,7 @@ async function scope(tx:PoolClient,actor:TeamActor,id:string,allowSelf=false,loc
     const grant=(await tx.query('SELECT expires_at FROM app_team_access_grants WHERE email=$1'+share(),[team.owner_email])).rows[0];
     if(grant)accessExpiry=grant.expires_at;
   }
-  const roles=(await tx.query('SELECT id,name,level,manage_members,view_records,workflow_permissions,version FROM app_enterprise_roles WHERE enterprise_id=$1'+share(),[id])).rows as EnterpriseRole[];
+  const roles=(await tx.query('SELECT id,name,level,manage_members,view_records,version FROM app_enterprise_roles WHERE enterprise_id=$1'+share(),[id])).rows as EnterpriseRole[];
   const nodes=(await tx.query(`SELECT m.email,m.supervisor_email,m.role_id,m.employment,m.version,m.membership_status,m.membership_expires_at,
     (NOT u.banned AND (u.account_expires_at IS NULL OR u.account_expires_at>now())) AS global_active
     FROM app_enterprise_members m JOIN app_users u ON u.email=m.email WHERE m.enterprise_id=$1${share('m,u')}`,[id])).rows as Node[];
@@ -94,7 +93,6 @@ async function scope(tx:PoolClient,actor:TeamActor,id:string,allowSelf=false,loc
   if(owner){const administrators=await siteAdministrators(tx,id,lock);if(administrators.length){for(const email of administrators)visible.add(email);visible.add(team.owner_email);}}
   return {team:{id:team.id,name:team.name,owner_email:team.owner_email,authorized_until:accessExpiry,owner},teamVersion:team.version,owner,canManageIdentity,level:owner?0:role?.level??999,manageMembers:owner||!!role?.manage_members,viewRecords:owner||!!role?.view_records,roles,nodes,visible,manageable,entitlement};
 }
-/** Workflow creation picker: ordinary employees get self only; never elevates existing analytics routes. */
 /** Read-only snapshot: membership rows are share-locked under REPEATABLE READ, so a
  * concurrent committed update to the same row (e.g. app_users) raises 40001.
  * Every caller only SELECTs and asserts, so the whole snapshot is retried. */
@@ -180,15 +178,6 @@ export function enterpriseReportRead<T>(actor:TeamActor,id:string,run:(tx:PoolCl
 
 export function enterpriseHeavyReportRead<T>(actor:TeamActor,id:string,run:(tx:PoolClient,s:Scope)=>Promise<T>,signal?:AbortSignal) {
   return enterpriseProjectionRead(actor,id,run,true,false,signal,withOwnedReportClient);
-}
-
-/** A workflow evidence picker grants self visibility to ordinary employees,
- * but must not retain authorization locks while reading historical evidence. */
-export function enterpriseCreationProjectionRead<T>(email:string,id:string,run:(tx:PoolClient,s:Scope)=>Promise<T>) {
-  return enterpriseProjectionRead({email,admin:false},id,(tx,s)=>{
-    if(s.owner)s.visible.add(s.team.owner_email);
-    return run(tx,s);
-  },false,true);
 }
 
 type PickerRow=Omit<EnterpriseIdentity,'owner'>&{
@@ -304,7 +293,7 @@ const target={...common,email:z.string().trim().min(1).max(254).transform(s=>s.t
 const instant=z.string().datetime({offset:true});
 export const enterpriseCommandSchema=z.discriminatedUnion('action',[
   z.object({...common,action:z.literal('delete-role'),roleId:z.string().uuid(),expectedVersion:z.number().int().nonnegative()}).strict(),
-  z.object({...common,action:z.literal('role'),roleId:z.string().uuid(),expectedVersion:z.number().int().nonnegative().nullable(),name:z.string().trim().min(1).max(60),level:z.number().int().min(1).max(998),manageMembers:z.boolean(),viewRecords:z.boolean(),workflowPermissions:workflowPermissionsSchema.optional()}).strict(),
+  z.object({...common,action:z.literal('role'),roleId:z.string().uuid(),expectedVersion:z.number().int().nonnegative().nullable(),name:z.string().trim().min(1).max(60),level:z.number().int().min(1).max(998),manageMembers:z.boolean(),viewRecords:z.boolean()}).strict(),
   z.object({...target,action:z.literal('organization'),roleId:z.string().uuid().nullable(),supervisorEmail:z.string().trim().min(1).max(254).transform(s=>s.toLowerCase()),employment:z.enum(['permanent','intern']),expiresAt:instant.nullable()}).strict(),
   z.object({...target,action:z.literal('expiry'),expiresAt:instant.nullable()}).strict(),
   z.object({...target,action:z.literal('status'),banned:z.boolean()}).strict(),
@@ -336,11 +325,11 @@ export async function mutateEnterprise(actor:TeamActor,command:z.infer<typeof en
     }else if(command.action==='role'){
       const old=s.roles.find(r=>r.id===command.roleId);
       if((old?.version??null)!==command.expectedVersion)throw new TeamError('岗位已更新，请刷新后重试',409);
-      const next={id:command.roleId,name:command.name,level:command.level,manage_members:command.manageMembers,view_records:command.viewRecords,workflow_permissions:command.workflowPermissions??old?.workflow_permissions??DEFAULT_WORKFLOW_PERMISSIONS,version:(old?.version??-1)+1};
+      const next={id:command.roleId,name:command.name,level:command.level,manage_members:command.manageMembers,view_records:command.viewRecords,version:(old?.version??-1)+1};
       validateHierarchy(s.team.owner_email,s.nodes,[...s.roles.filter(r=>r.id!==next.id),next]);
       changes={before:old||null,after:next};
-      await tx.query(`INSERT INTO app_enterprise_roles(enterprise_id,id,name,level,manage_members,view_records,workflow_permissions) VALUES($1,$2,$3,$4,$5,$6,$7)
-        ON CONFLICT(enterprise_id,id) DO UPDATE SET name=excluded.name,level=excluded.level,manage_members=excluded.manage_members,view_records=excluded.view_records,workflow_permissions=excluded.workflow_permissions,version=app_enterprise_roles.version+1`,[command.enterpriseId,command.roleId,command.name,command.level,command.manageMembers,command.viewRecords,JSON.stringify(next.workflow_permissions)]);
+      await tx.query(`INSERT INTO app_enterprise_roles(enterprise_id,id,name,level,manage_members,view_records) VALUES($1,$2,$3,$4,$5,$6)
+        ON CONFLICT(enterprise_id,id) DO UPDATE SET name=excluded.name,level=excluded.level,manage_members=excluded.manage_members,view_records=excluded.view_records,version=app_enterprise_roles.version+1`,[command.enterpriseId,command.roleId,command.name,command.level,command.manageMembers,command.viewRecords]);
     }else{
       const m=s.nodes.find(n=>n.email===command.email)!;
       const u=(await tx.query('SELECT role,management_version,banned,account_expires_at FROM app_users WHERE email=$1 FOR UPDATE',[m.email])).rows[0];

@@ -34,9 +34,8 @@ import { test } from 'node:test';
 import { createHash,randomUUID,randomBytes } from 'node:crypto';
 import { mkdtemp,writeFile,readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join,resolve } from 'node:path';
+import { join } from 'node:path';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
 import pg from 'pg';
 import { ImportStore } from '../src/import-store';
 import { createImportServer } from '../src/import-server';
@@ -53,7 +52,7 @@ import { planChecks } from './plan.test';
 const url=process.env.WORKFLOW_IMPORT_TEST_DATABASE_URL;
 test('import persistence, exact source data, isolation, replay, CAS, rollback and HTTP protections',{skip:!url},async()=>{
  const pool=new pg.Pool({connectionString:url}),dir=await mkdtemp(join(tmpdir(),'naumi-import-test-')),tenant=randomUUID();
- const store=new ImportStore(pool,tenant,dir),secret=randomBytes(32).toString('hex');let proxy:ReturnType<typeof spawn>|undefined;let server:ReturnType<typeof createImportServer>|undefined;
+ const store=new ImportStore(pool,tenant,dir),secret=randomBytes(32).toString('hex');let server:ReturnType<typeof createImportServer>|undefined;
  try{
   for(const n of ['001-workflow.sql','002-scheduling.sql','003-source-import.sql','004-source-identity.sql','005-people-mapping.sql','006-source-intake.sql','007-workspace-labels.sql','008-delivery-assets.sql','009-performance.sql','010-routing.sql','011-notifications.sql','012-runtime.sql','013-batch-plans.sql','014-team-calendars.sql','015-delivery-scans.sql','016-delivery-uploads.sql','017-person-availability.sql','018-performance-corrections.sql','019-catalog.sql','020-demand-forms.sql','021-demand-batches.sql','022-demand-assets.sql','023-worklogs.sql','024-delivery-reviews.sql','025-sla.sql','026-capacity.sql','027-performance-appeals.sql','028-projects.sql','029-guidelines.sql','030-publications.sql','031-publication-files.sql','032-publication-preflight.sql','033-requirement-changes.sql','034-handover-materials.sql','035-cancellations.sql','036-pauses.sql','037-source-worksheets.sql','038-office-attachment-size.sql'])await pool.query(await readFile(new URL('../migrations/'+n,import.meta.url),'utf8'));
   const bytes=Buffer.from('synthetic attachment'),h=createHash('sha256').update(bytes).digest('hex');await writeFile(join(dir,h),bytes);
@@ -80,29 +79,7 @@ test('import persistence, exact source data, isolation, replay, CAS, rollback an
   assert.equal((await fetch(endpoint+'/v1/import/context')).status,401);
   assert.equal((await fetch(endpoint+'/v1/import/asset?source='+source+'&id=..%2Fbad',{headers:{authorization:'Bearer '+secret}})).status,404);
   const asset=await fetch(endpoint+'/v1/import/asset?source='+source+'&id='+h,{headers:{authorization:'Bearer '+secret}});assert.deepEqual(Buffer.from(await asset.arrayBuffer()),bytes);
-  const config=join(dir,'proxy.json');await writeFile(config,JSON.stringify({port:address.port,token:secret}));
-  const proxyPort=18500;proxy=spawn(process.execPath,['scripts/serve-enterprise-product.mjs',String(proxyPort),'18491',config],{cwd:resolve('../..'),stdio:['ignore','pipe','pipe']});
-  await new Promise<void>((ok,fail)=>{const timer=setTimeout(()=>fail(Error('PROXY_START_TIMEOUT')),10000);proxy!.stdout!.on('data',b=>{if(String(b).includes('PRODUCT_ENTRY_READY')){clearTimeout(timer);ok();}});proxy!.on('exit',()=>{clearTimeout(timer);fail(Error('PROXY_EXIT'));});});
-  const base=`http://127.0.0.1:${proxyPort}`,api=base+'/api/enterprise/imports?';
-  assert.equal((await fetch(api+'action=context')).status,401);
-  assert.equal((await fetch(api+'action=session',{headers:{origin:'https://foreign.invalid'}})).status,403);
-  assert.equal((await fetch(api+'action=session',{headers:{'sec-fetch-site':'cross-site'}})).status,403);
-  const session=await fetch(api+'action=session'),cookie=session.headers.get('set-cookie')!.split(';')[0],{csrf}=await session.json() as {csrf:string};assert(session.headers.get('set-cookie')!.includes('HttpOnly'));assert(session.headers.get('set-cookie')!.includes('SameSite=Strict'));
-  assert.equal((await fetch(api+'action=context',{headers:{cookie}})).status,200);
-  const body={row:4,parentRow:2,expectedVersion:3,reason:'http test'};
-  assert.equal((await fetch(api+'action=resolve&source='+source,{method:'POST',headers:{cookie,origin:base,'content-type':'application/json'},body:JSON.stringify(body)})).status,403);
-  const headers={cookie,origin:base,'content-type':'application/json','x-csrf-token':csrf};
-  assert.equal((await fetch(api+'action=resolve&source='+source,{method:'POST',headers,body:JSON.stringify(body)})).status,200);
-  assert.equal((await fetch(api+'action=resolve&source='+source,{method:'POST',headers,body:JSON.stringify(body)})).status,409);
-  assert.equal((await fetch(api+'action=resolve&source='+source,{method:'POST',headers,body:JSON.stringify({...body,parentRow:null,expectedVersion:4})})).status,200);
   await peopleChecks(pool,tenant,source);
-  assert.equal((await fetch(api+'action=people&source='+source,{headers:{cookie}})).status,200);
-  assert.equal((await fetch(api+'action=people-profile',{method:'POST',headers:{cookie,origin:base,'content-type':'application/json'},body:'{}'})).status,403);
-  assert.equal((await fetch(api+'action=people-preview',{method:'POST',headers,body:'{}'})).status,400);
-  assert.equal((await fetch(api+'action=intake',{method:'POST',headers:{cookie,origin:base,'content-type':'application/json'},body:'{}'})).status,403);
-  assert.equal((await fetch(api+'action=orders',{headers:{cookie}})).status,200);
-  assert.equal((await fetch(api+'action=command',{method:'POST',headers,body:JSON.stringify({action:{type:'accept-delivery'}})})).status,403);
-  const rosterEntry={personId:randomUUID(),expectedVersion:0,realName:'本机批量验收',nickname:'占位花名',source:null,enabled:true},rosterBody={entries:[rosterEntry],reason:'local proxy check'};assert.equal((await fetch(api+'action=people-roster-preview',{method:'POST',headers:{cookie,origin:base,'content-type':'application/json'},body:JSON.stringify(rosterBody)})).status,403);const rosterResult=await fetch(api+'action=people-roster-preview',{method:'POST',headers,body:JSON.stringify(rosterBody)});assert.equal(rosterResult.status,200);const rosterPreview=await rosterResult.json() as any;assert(rosterPreview.valid);assert.equal((await pool.query('SELECT count(*) n FROM enterprise_workflow.person_profiles WHERE person_id=$1',[rosterEntry.personId])).rows[0].n,'0');
   await intakeChecks(pool,tenant,source);
   await tasksChecks(pool);await dashboardChecks(pool);await readTransactionChecks(pool);
   await deliveryChecks(pool);await deliveryLibraryChecks(pool);await deliveryScanChecks(pool);await multipartChecks(pool);await clamdProtocolChecks();
@@ -111,6 +88,6 @@ test('import persistence, exact source data, isolation, replay, CAS, rollback an
   await sourceLinksChecks(pool);
   await performanceChecks(pool);await appealChecks(pool);await projectChecks(pool);await guidelineChecks(pool);await publicationChecks(pool);await publicationFilesChecks(pool);await preflightChecks(pool);await changeChecks(pool);await handoverMaterialsChecks(pool);await cancellationChecks(pool);await pauseChecks(pool);
   await routingOpsChecks(pool);await notificationChecks(pool);await formalImportChecks(pool);await peopleRosterChecks(pool);await referenceAssetChecks(pool);
-  console.log('IMPORT_SERVICE_PASS: persisted=3 replay=1 source_status_preserved=1 corrupt_blob_denied=1 atomic_rollback=1 cross_tenant_denied=1 cas_winners=1 rollback_pending=1 reopen=1 workflow_orders=0 asset_hash=1 anonymous=401 cross_origin=403 csrf=403 conflict=409');
- }finally{proxy?.kill();if(server){server.closeAllConnections();await new Promise<void>(r=>server!.close(()=>r()));}await pool.end();}
+  console.log('IMPORT_SERVICE_PASS: persisted=3 replay=1 source_status_preserved=1 corrupt_blob_denied=1 atomic_rollback=1 cross_tenant_denied=1 cas_winners=1 rollback_pending=1 reopen=1 workflow_orders=0 asset_hash=1 anonymous=401');
+ }finally{if(server){server.closeAllConnections();await new Promise<void>(r=>server!.close(()=>r()));}await pool.end();}
 });

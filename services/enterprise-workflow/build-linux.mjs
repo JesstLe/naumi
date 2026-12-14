@@ -17,7 +17,7 @@ export async function buildLinux({output,allowDevelopment=false}={}) {
   const dist=join(serviceRoot,'dist'),manifest=JSON.parse(await readFile(join(dist,'manifest.json'),'utf8'));
   assert(allowDevelopment||(!manifest.sourceDirty&&/^[a-f0-9]{40}$/.test(manifest.gitRevision)),'LINUX_CLEAN_RELEASE_REQUIRED');
   const {releaseId,...payload}=manifest;assert.equal(releaseId,hash(stable(payload)));
-  assert.equal(manifest.productSha256,hash(await readFile(join(serviceRoot,'../../design/enterprise-demo/preview.html'))));
+  assert.equal(manifest.format,2);assert(!('product.html' in manifest.files));
   // Only enumerated public artifacts enter the build context; never the repository or local data.
   const context=await mkdtemp(join(out,'context-'+releaseId.slice(0,16)+'-'));await mkdir(join(context,'dist'),{recursive:true});
   for(const [name,digest]of Object.entries(manifest.files)) {
@@ -35,7 +35,7 @@ export async function buildLinux({output,allowDevelopment=false}={}) {
   const inspection=JSON.parse(execFileSync('docker',['image','inspect',image],{encoding:'utf8'}))[0];
   assert.equal(inspection.Config.User,'1000:1000');assert.equal(inspection.Config.Labels['org.naumi.workflow.release'],releaseId);
   assert.equal(inspection.Os,'linux');assert.equal(inspection.Architecture,'amd64');
-  const report={image,imageId:inspection.Id,nodeImage:NODE_IMAGE,postgresTestImage:POSTGRES_IMAGE,releaseId,gitRevision:manifest.gitRevision,sourceDirty:manifest.sourceDirty,productSha256:manifest.productSha256,context,platform:'linux/amd64',user:inspection.Config.User};
+  const report={image,imageId:inspection.Id,nodeImage:NODE_IMAGE,postgresTestImage:POSTGRES_IMAGE,releaseId,gitRevision:manifest.gitRevision,sourceDirty:manifest.sourceDirty,context,platform:'linux/amd64',user:inspection.Config.User};
   await writeFile(join(out,'LINUX_BUILD.json'),JSON.stringify(report,null,2));
   console.log('LINUX_BUILD_PASS: fixed_base=1 minimal_context=1 nonroot=1 platform=linux/amd64 source_dirty='+Number(manifest.sourceDirty));return report;
 }

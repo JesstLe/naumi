@@ -14,6 +14,8 @@ import {
   DESIGN_GROUPS,
   GROUPS,
   TITLES,
+  isOperationsLeadTitle,
+  isOperationsTitle,
   groupLabels,
   titleLabels,
   type Organization,
@@ -67,16 +69,32 @@ const initial: Organization = {
   skills: [],
   dailyCapacity: 6,
 };
-const suggested = (o: Organization) => [
+const suggested = (o: Organization, approval: boolean) => [
   ...(o.title === "administrator" || o.title === "system_admin"
     ? ["admin"]
     : []),
-  ...(o.title === "operations" ? ["operations"] : []),
+  ...(isOperationsTitle(o.title) ? ["operations"] : []),
+  ...(approval && isOperationsLeadTitle(o.title) ? ["operations_lead"] : []),
   ...(o.title === "design_director" ? ["director", "design_admin"] : []),
   ...(o.title === "design_supervisor" ? ["design_admin"] : []),
   ...(o.title === "designer" || o.canTakeDesignTasks ? ["designer"] : []),
   ...(o.reviewGroups.length ? ["reviewer"] : []),
 ];
+function editedRoles(member: Member, draft: Organization, approval: boolean) {
+  const previous = member.organization;
+  if (
+    member.enabled && member.roles && previous &&
+    !isOperationsTitle(draft.title) &&
+    previous.title === draft.title &&
+    previous.canTakeDesignTasks === draft.canTakeDesignTasks &&
+    previous.reviewGroups.length === draft.reviewGroups.length &&
+    previous.reviewGroups.every((group) => draft.reviewGroups.includes(group))
+  ) {
+    // Changing dispatch scope must not enable optional product roles.
+    return member.roles;
+  }
+  return suggested(draft, approval);
+}
 export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
   const [directory, setDirectory] = useState<Directory | null>(null),
     [query, setQuery] = useState(""),
@@ -89,7 +107,8 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
     [reason, setReason] = useState(""),
     [invite, setInvite] = useState(""),
     [copied, setCopied] = useState(false),
-    [access, setAccess] = useState(true);
+    [access, setAccess] = useState(true),
+    [approval, setApproval] = useState(false);
   const generation = useRef(0),
     pending = useRef<{ key: string; id: string } | null>(null),
     abort = useRef<AbortController | null>(null);
@@ -108,11 +127,14 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
       );
       if (n === generation.current) {
         setDirectory(d);
-        setEditing((e) =>
-          e && e !== "new"
-            ? (d.members.find((m) => m.email === e.email) ?? null)
-            : e,
-        );
+        // A refresh must never pair an unsaved draft with newer CAS versions.
+        setEditing((e) => {
+          if (!e || e === "new") return e;
+          const fresh = d.members.find((m) => m.email === e.email);
+          return fresh && fresh.subject_id === e.subject_id &&
+            fresh.organization_version === e.organization_version &&
+            fresh.grant_version === e.grant_version ? e : null;
+        });
         setError("");
       }
     } catch (e) {
@@ -146,6 +168,7 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
     );
     setName(member === "new" ? "" : member.name);
     setAccess(member === "new" ? true : (member.enabled ?? false));
+    setApproval(member !== "new" && !!member.enabled && !!member.roles?.includes("operations_lead"));
     setReason("");
     setError("");
   }
@@ -171,7 +194,7 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
           username: name.trim(),
           name: name.trim(),
           organization: draft,
-          roles: suggested(draft),
+          roles: suggested(draft, approval),
         });
         if (r.inviteUrl) setInvite(r.inviteUrl);
       } else {
@@ -184,7 +207,7 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
           productConfiguration: {
             expectedVersion: editing.grant_version ?? 0,
             enabled: access,
-            roles: access ? suggested(draft) : [],
+            roles: access ? editedRoles(editing, draft, approval) : [],
           },
         });
       }
@@ -434,6 +457,7 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
                   value={draft.title}
                   onChange={(e) => {
                     const title = e.target.value as Organization["title"];
+                    if (!isOperationsLeadTitle(title)) setApproval(false);
                     setDraft((d) => ({
                       ...d,
                       title,
@@ -446,7 +470,7 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
                       reviewGroups: [],
                       canTakeDesignTasks: title === "designer",
                       homeGroup:
-                        title === "operations"
+                        isOperationsTitle(title)
                           ? "operations"
                           : title === "designer"
                             ? "ui"
@@ -587,10 +611,23 @@ export function IdentityManager({ enterpriseId }: { enterpriseId: string }) {
                   type="checkbox"
                   disabled={editing === "new"}
                   checked={access}
-                  onChange={(e) => setAccess(e.target.checked)}
+                  onChange={(e) => {
+                    setAccess(e.target.checked);
+                    if (!e.target.checked) setApproval(false);
+                  }}
                 />
                 允许使用设计协作
               </label>
+              {access && isOperationsLeadTitle(draft.title) && (
+                <label className={styles.check}>
+                  <input
+                    type="checkbox"
+                    checked={approval}
+                    onChange={(e) => setApproval(e.target.checked)}
+                  />
+                  审核运营需求
+                </label>
+              )}
               <label>
                 变更原因
                 <textarea

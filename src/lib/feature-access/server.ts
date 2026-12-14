@@ -16,7 +16,7 @@ export async function featureRequestGate(request: Request): Promise<Response | n
   const url = new URL(request.url), requirement = requestRequirement(url.pathname, request.method);
   if (!requirement || !dbEnabled) return null;
   const path=url.pathname.startsWith('/desktop/api/')?url.pathname.slice('/desktop'.length):url.pathname;
-  const management=(path==='/api/enterprise'||path.startsWith('/api/enterprise/'))&&!path.startsWith('/api/enterprise/workflow');
+  const management=path==='/api/enterprise'||path.startsWith('/api/enterprise/');
   const receiptAware=['/api/imagegen','/api/generate-image','/api/imagegen/cancel','/api/canvas/image-versions'].includes(path)
     || /^\/api\/imagegen\/batches\/[^/]+(?:\/download)?$/.test(path)||/^\/api\/canvas\/timeline-nodes\/[^/]+\/render$/.test(path);
   const enforceSite=!management&&!receiptAware&&(request.method!=='GET'&&request.method!=='HEAD'||!path.startsWith('/api/'));

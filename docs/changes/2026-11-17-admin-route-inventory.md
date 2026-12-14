@@ -18,6 +18,7 @@
 | `GET /api/admin/bi/provider-ops` | `src/app/api/admin/bi/provider-ops/route.ts` | 部分：隔离回归验证发布凭据隔离、同账户去重、缓存、版本变动拒绝、管理员边界和活动口径；50,000 条聚合、50,001 条原上限、历史索引、并发占用及真实 HTTP 断开配置/凭据/事件/熔断 SQL、最后页面取消上游已通过。缓存本身的现场锁与真实网关待核 |
 | `GET /api/admin/bi/trace` | `src/app/api/admin/bi/trace/route.ts` | 部分：外部追踪的总时限、在途上限及部分结果，`verify-bi-trace-deadline.ts` |
 | `GET /api/admin/bi/usage` | `src/app/api/admin/bi/usage/route.ts` | 部分：隔离断开、CSV 精简、新旧浏览器兼容；混合企业报表并发占满场景复现与连接保留见 `verify-admin-report-contention.ts`。每页精确统计成本和真实网关待核 |
+| `GET /api/admin/bi/users` | `src/app/api/admin/bi/users/route.ts` | 待核查 |
 | `GET /api/admin/billing` | `src/app/api/admin/billing/route.ts` | 已核查：隔离 PG 证实不初始化、不等发布锁、活动版本只读一次，同快照计算开关，断开释放查询；权限与私有响应头保留 |
 | `GET /api/admin/billing/image25-prices` | `src/app/api/admin/billing/image25-prices/route.ts` | 已核查：只读发布版本的换算字段，零 Router 发现；预算降级、精确金额、鉴权、私有头及真实 HTTP 断开释放通过 |
 | `GET /api/admin/billing/models/stages` | `src/app/api/admin/billing/models/stages/route.ts` | 待核查 |
@@ -67,43 +68,20 @@
 | `GET /api/enterprise/creations/[id]/assets/[assetId]` | `src/app/api/enterprise/creations/[id]/assets/[assetId]/route.ts` | 部分：Range、旧 URL、归属、连接和页面并发通过；旧路径和带定位路径均跳过无关来源表，等待时可撤权且原请求 403。渲染器已测，真实网关待核 |
 | `GET /api/enterprise/creations/[id]/events` | `src/app/api/enterprise/creations/[id]/events/route.ts` | 部分：正式与归档脱敏、跨租户、撤权和断开；4.8 万事件深页、同时间顺序、越权子链及确切总数已验 |
 | `GET /api/enterprise/health` | `src/app/api/enterprise/health/route.ts` | 部分：健康统计权限、账户行锁及隔离，`verify-enterprise-analytics.ts` |
+| `GET /api/enterprise/identity` | `src/app/api/enterprise/identity/route.ts` | 待核查 |
+| `GET /api/enterprise/identity/projection` | `src/app/api/enterprise/identity/projection/route.ts` | 待核查 |
 | `GET /api/enterprise/integration` | `src/app/api/enterprise/integration/route.ts` | 部分：实际登录、独立站、下级范围、流水精确分页及配置缺失拒绝；作品/生成历史深页、越界和具体记录读范围通过隔离库验证；真实网关待核 |
 | `GET /api/enterprise/media` | `src/app/api/enterprise/media/route.ts` | 部分：隔离 HTTP 验证共用渲染队列并发、过载、取消、镜像回退；单图的作品授权查询在断开时释放，私有权限和缓存版本回归。外围入口鉴权和真实网关待核 |
+| `GET /api/enterprise/members` | `src/app/api/enterprise/members/route.ts` | 待核查 |
 | `GET /api/enterprise/saas-overview` | `src/app/api/enterprise/saas-overview/route.ts` | 部分：同租户/主管范围、所有者计数、报表额度及断开取消通过；共用授权以万人成员验证暂停链、实时撤权及同人数拓扑变更，完整页面规模和真实网关待核 |
 | `GET /api/enterprise/tenant-usage` | `src/app/api/enterprise/tenant-usage/route.ts` | 部分：额度、断开、冻结账务及隔离 PG 年度主管范围通过；万人授权和报表返回前撤权单独通过，叠加真实用量和站点容量待核 |
 | `GET /api/enterprise/usage` | `src/app/api/enterprise/usage/route.ts` | 部分：报表账户行锁、撤权；CSV 精简投影不扩大成员权限；关闭 HTTP 后事务释放，与 BI 共用报表排队。长窗 SQL 成本和真实网关待核 |
-| `GET /api/enterprise/workflow` | `src/app/api/enterprise/workflow/route.ts` | 部分：工作流代理的取消和流限制；动态 action 按工作流直连条目继续追踪 |
-| `GET /api/enterprise/workflow/appeals` | `src/app/api/enterprise/workflow/appeals/route.ts` | 部分：实际登录 Cookie 和签名代理专项回归，通过跨企业、跨团队和撤权边界；直连断开实测，真实网关待核 |
-| `GET /api/enterprise/workflow/capacity` | `src/app/api/enterprise/workflow/capacity/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/catalog` | `src/app/api/enterprise/workflow/catalog/route.ts` | 部分：隔离代理身份/读契约，直连无目录锁、撤权和分页；真实网关待核 |
-| `GET /api/enterprise/workflow/corrections` | `src/app/api/enterprise/workflow/corrections/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/demand-batches` | `src/app/api/enterprise/workflow/demand-batches/route.ts` | 部分：代理身份/有界读，直连列表分页、回执批量读取、范围复核和断开已回归，真实网关待核 |
-| `GET /api/enterprise/workflow/demand-files` | `src/app/api/enterprise/workflow/demand-files/route.ts` | 部分：预览代理断开传递、直连取消文件校验、扫描历史和已选附件撤权回归；真实网关待核 |
-| `GET /api/enterprise/workflow/files` | `src/app/api/enterprise/workflow/files/route.ts` | 部分：预览代理断开传递、直连原件取消与审计、扫描历史和字节复验；真实网关待核 |
-| `GET /api/enterprise/workflow/forms` | `src/app/api/enterprise/workflow/forms/route.ts` | 部分：代理身份/有界读、直连只读快照、表单可见性和列表查询计数；真实网关待核 |
-| `GET /api/enterprise/workflow/guidelines` | `src/app/api/enterprise/workflow/guidelines/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/imports` | `src/app/api/enterprise/workflow/imports/route.ts` | 部分：代码确认 source/worksheet 流式代理及客户端断开传递；工作流直连两份 64 MiB 已核查，代理实流复查保留 |
-| `GET /api/enterprise/workflow/notifications` | `src/app/api/enterprise/workflow/notifications/route.ts` | 部分：代理 JSON 上限、断开关闭上游 HTTP；浏览器角标、换页/切组去重与取消、旧服务回退、旧授权响应隔离；工作流侧 8 万条隔离样本已核；真实站点网关待验 |
-| `GET /api/enterprise/workflow/performance` | `src/app/api/enterprise/workflow/performance/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/projects` | `src/app/api/enterprise/workflow/projects/route.ts` | 部分：隔离代理读契约、服务详情断开释放连接；其他动态组合待核 |
-| `GET /api/enterprise/workflow/publication-files` | `src/app/api/enterprise/workflow/publication-files/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/publication-preflight` | `src/app/api/enterprise/workflow/publication-preflight/route.ts` | 部分：隔离代理身份、取消和有界响应；直连列表、详情、释放连接、文件取消和撤权回归，真实网关待核 |
-| `GET /api/enterprise/workflow/publications` | `src/app/api/enterprise/workflow/publications/route.ts` | 部分：隔离代理读契约，直连列表、历史、来源及详情的快照、权限与分页验证，真实网关待核 |
-| `GET /api/enterprise/workflow/references` | `src/app/api/enterprise/workflow/references/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/reviews` | `src/app/api/enterprise/workflow/reviews/route.ts` | 部分：代理静态确认请求信号和有界响应；直连断开、权限、候选和分页已验证，真实网关待核 |
-| `GET /api/enterprise/workflow/routing` | `src/app/api/enterprise/workflow/routing/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/sla` | `src/app/api/enterprise/workflow/sla/route.ts` | 部分：隔离 HTTP 验证读取代理有界并随请求取消，客户端不会轮询 SLA；线上待验收 |
-| `GET /api/enterprise/workflow/source` | `src/app/api/enterprise/workflow/source/route.ts` | 部分：候选、证据与来源权限；媒体分支共用渲染器经本地 HTTP 验证，真实代理断开待核 |
-| `GET /api/enterprise/workflow/uploads` | `src/app/api/enterprise/workflow/uploads/route.ts` | 待核查 |
-| `GET /api/enterprise/workflow/worklogs` | `src/app/api/enterprise/workflow/worklogs/route.ts` | 待核查 |
 | `GET /api/fleet/media` | `src/app/api/fleet/media/route.ts` | 部分：签名缩略图、拒绝越权原件、原件字节及审计、断开信号保留经隔离站点控制回归；真实中继与网关待核 |
 | `GET /api/team` | `src/app/api/team/route.ts` | 部分：快照、聚合及账务写入竞争，`verify-team-subaccounts.ts` |
 | `GET /api/team/access` | `src/app/api/team/access/route.ts` | 待核查 |
 | `GET /api/team/conversation` | `src/app/api/team/conversation/route.ts` | 部分：对话 JSON 投影的锁及撤权，见连续排查首个检查点 |
 | `GET /api/team/media` | `src/app/api/team/media/route.ts` | 部分：真实回环断开能释放被锁的作品查询或关闭存储连接；共享预览队列、私有响应、版本 409 和旧 WebP 字节通过；生产网关和慢盘待核 |
 | `GET /api/team/users` | `src/app/api/team/users/route.ts` | 待核查 |
-| `GET /enterprise/workflow` | `src/app/enterprise/workflow/route.ts` | 待核查 |
-| `GET /enterprise/workspace` | `src/app/enterprise/workspace/route.ts` | 待核查 |
 | `PATCH /api/admin/templates` | `src/app/api/admin/templates/route.ts` | 待核查 |
 | `PATCH /api/admin/tenants/[id]` | `src/app/api/admin/tenants/[id]/route.ts` | 待核查 |
 | `PATCH /api/enterprise/saas-overview` | `src/app/api/enterprise/saas-overview/route.ts` | 待核查 |
@@ -148,29 +126,10 @@
 | `POST /api/admin/tryon` | `src/app/api/admin/tryon/route.ts` | 待核查 |
 | `POST /api/admin/users` | `src/app/api/admin/users/route.ts` | 待核查 |
 | `POST /api/enterprise` | `src/app/api/enterprise/route.ts` | 待核查 |
+| `POST /api/enterprise/identity` | `src/app/api/enterprise/identity/route.ts` | 待核查 |
+| `POST /api/enterprise/identity/accounts` | `src/app/api/enterprise/identity/accounts/route.ts` | 待核查 |
+| `POST /api/enterprise/identity/ack` | `src/app/api/enterprise/identity/ack/route.ts` | 待核查 |
 | `POST /api/enterprise/members` | `src/app/api/enterprise/members/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow` | `src/app/api/enterprise/workflow/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/appeals` | `src/app/api/enterprise/workflow/appeals/route.ts` | 部分：签名代理和实际 HTTP 流程，拒绝跨站、独立审核、重放与保留原得分；真实网关待核 |
-| `POST /api/enterprise/workflow/capacity` | `src/app/api/enterprise/workflow/capacity/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/catalog` | `src/app/api/enterprise/workflow/catalog/route.ts` | 部分：隔离 HTTP 预览断开取消、已提交命令继续转发；真实网关待核 |
-| `POST /api/enterprise/workflow/corrections` | `src/app/api/enterprise/workflow/corrections/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/demand-batches` | `src/app/api/enterprise/workflow/demand-batches/route.ts` | 部分：隔离 HTTP 预览取消、已转发确认继续；直连预览无业务锁、确认原子与重放回归，真实网关待核 |
-| `POST /api/enterprise/workflow/demand-files` | `src/app/api/enterprise/workflow/demand-files/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/files` | `src/app/api/enterprise/workflow/files/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/forms` | `src/app/api/enterprise/workflow/forms/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/guidelines` | `src/app/api/enterprise/workflow/guidelines/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/notifications` | `src/app/api/enterprise/workflow/notifications/route.ts` | 部分：已提交命令不会随读取消，真实代理＋本地 HTTP 通过，`verify-workflow-read-safety.ts` |
-| `POST /api/enterprise/workflow/performance` | `src/app/api/enterprise/workflow/performance/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/projects` | `src/app/api/enterprise/workflow/projects/route.ts` | 部分：实际代理预览断开、确认命令继续；直连并发、权限及回执通过，真实网关待核 |
-| `POST /api/enterprise/workflow/publication-files` | `src/app/api/enterprise/workflow/publication-files/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/publication-preflight` | `src/app/api/enterprise/workflow/publication-preflight/route.ts` | 部分：直连检查文件、撤权、哈希、原子审计和幂等；代理有界请求与已受理语义静态核对 |
-| `POST /api/enterprise/workflow/publications` | `src/app/api/enterprise/workflow/publications/route.ts` | 部分：实际代理预览断开、发布命令继续；直连预览和实际确认契约通过，真实网关待核 |
-| `POST /api/enterprise/workflow/reviews` | `src/app/api/enterprise/workflow/reviews/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/routing` | `src/app/api/enterprise/workflow/routing/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/sla` | `src/app/api/enterprise/workflow/sla/route.ts` | 部分：区分只读预览与提交保存；隔离 HTTP 验证预览随断开取消、保存继续，客户端关闭同样仅取消读取 |
-| `POST /api/enterprise/workflow/source` | `src/app/api/enterprise/workflow/source/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/uploads` | `src/app/api/enterprise/workflow/uploads/route.ts` | 待核查 |
-| `POST /api/enterprise/workflow/worklogs` | `src/app/api/enterprise/workflow/worklogs/route.ts` | 待核查 |
 | `POST /api/fleet/ack` | `src/app/api/fleet/ack/route.ts` | 待核查 |
 | `POST /api/fleet/poll` | `src/app/api/fleet/poll/route.ts` | 待核查 |
 | `POST /api/fleet/releases/ack` | `src/app/api/fleet/releases/ack/route.ts` | 待核查 |
@@ -178,7 +137,6 @@
 | `POST /api/team/users` | `src/app/api/team/users/route.ts` | 待核查 |
 | `PUT /api/admin/bi/model-config/draft` | `src/app/api/admin/bi/model-config/draft/route.ts` | 待核查 |
 | `PUT /api/admin/bi/profile` | `src/app/api/admin/bi/profile/route.ts` | 待核查 |
-| `PUT /api/enterprise/workflow/uploads` | `src/app/api/enterprise/workflow/uploads/route.ts` | 待核查 |
 | `入口 /admin` | `src/middleware.ts` | 待核查 |
 | `入口 /enterprise（站点模式）` | `src/middleware.ts` | 待核查 |
 | `共享素材 GET /media/[...path]` | `src/app/media/[...path]/route.ts` | 部分：旧冷预览占满业务池已复现并修复；隔离 PG、真实处理器与回环 NAS 验证挂起读取/写入、租户归属、版本竞争、恢复回执及旧历史；生产 Range、峰值和网关仍待验收 |

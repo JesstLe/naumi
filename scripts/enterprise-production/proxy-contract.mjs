@@ -63,7 +63,6 @@ http {
       add_header Cache-Control "public, max-age=31536000, immutable" always;
       add_header X-Content-Type-Options nosniff always;
     }
-    location = /preview.html { proxy_pass http://enterprise_web/enterprise/workflow; }
     location / { proxy_pass http://enterprise_web; }
   }
 }

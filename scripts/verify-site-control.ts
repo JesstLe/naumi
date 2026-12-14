@@ -19,11 +19,8 @@ async function main() {
   const enterprise = await import('../src/lib/enterprise/server');
   const auth = await import('../src/lib/admin-auth');
   const native = await import('../src/lib/native-auth');
-  const workflow = await import('../src/lib/enterprise/workflow-identity');
-  const { assertWorkflowSiteAccess } = await import('../src/lib/site-control/workflow-access');
   const pool = getPool(), enterpriseId = randomUUID(), instanceId = randomUUID(), roleId = randomUUID();
   const owner='owner@site.test', staff='staff@site.test', outsider='outsider@site.test';
-  const req=(email:string,path='/api/enterprise/workflow?action=context')=>new Request('http://localhost'+path,{headers:{cookie:'nv_user='+native.signUserSession(email,Date.now())}});
   try {
     await enterprise.ensureEnterpriseSchema();
     for (const email of [owner,staff,outsider]) await db.getOrCreateUser(email);
@@ -47,11 +44,6 @@ async function main() {
     assert.equal((await store.siteProfile()).mode,'enterprise'); // No central URL or network is needed.
     await auth.setAdminPassword('fixture-admin-password');
     assert.equal(await auth.requireAdmin(new Request('http://localhost/admin',{headers:{cookie:'nv_admin='+await auth.authenticateAdminPassword('fixture-admin-password')}})),false);
-    assert.deepEqual((await workflow.workflowSourceIdentity(req(staff),enterpriseId)).sourcePermissions,['request','execute']);
-    assert.equal((await workflow.workflowSourceIdentity(req(owner),enterpriseId)).sourcePermissions?.length,5);
-    await assert.rejects(workflow.workflowSourceIdentity(req(outsider),enterpriseId));
-    await pool.query("UPDATE app_enterprise_roles SET workflow_permissions='[\"request\"]' WHERE enterprise_id=$1 AND id=$2",[enterpriseId,roleId]);
-    assert.deepEqual((await workflow.workflowSourceIdentity(req(staff),enterpriseId)).sourcePermissions,['request']);
     const creations=await import('../src/lib/saas/creations'), context=await import('../src/lib/saas/creation-context');
     await (await import('../src/lib/saas/creation-schema')).ensureCreationSchema();
     const request=(path:string,body:unknown={},headers:Record<string,string>={})=>new Request('http://localhost'+path,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
@@ -88,16 +80,11 @@ async function main() {
     assert.equal((await fleet.applyFleetCommand(command(2,narrowed),instanceId)).status,'succeeded');
     assert.deepEqual((await features.userFeaturePolicy(staff)).allowed,['team']);
     assert.deepEqual((await features.userFeaturePolicy(staff,{site:false})).allowed,['canvas','team']);
-    await assert.rejects(assertWorkflowSiteAccess(req(staff,'/api/enterprise/workflow?action=tasks')));
-    await assertWorkflowSiteAccess(req(staff,'/api/enterprise/workflow?action=orders'));
-    await assert.rejects(assertWorkflowSiteAccess(req(staff,'/api/enterprise/workflow?action=command'),'claim'));
     await context.withFrozenCreation({actorEmail:staff,scopeKind:'personal',tenantId:null},async()=>{await assert.rejects(context.assertCurrentCreationFeature('/api/imagegen'));});
     const receiptRequest=new Request('http://localhost/api/imagegen',{method:'POST',headers:{cookie:'nv_user='+native.signUserSession(staff,Date.now())}});
     assert.equal(await features.featureRequestGate(receiptRequest),null);
     await context.withCreationRequest(request('/api/imagegen',{}, {'x-naumi-project-context':oldProject}),staff,async()=>{assert.equal(context.currentCreationContext()?.scopeKind,'personal');return new Response();},{receipt:true});
-    await pool.query("UPDATE app_enterprise_members SET membership_status='suspended' WHERE enterprise_id=$1 AND email=$2",[enterpriseId,staff]);
-    await assert.rejects(workflow.workflowSourceIdentity(req(staff),enterpriseId));
-    console.log('SITE_CONTROL_PASS: shared_pool, policy_CAS, replay, concurrent_publish, binding_isolation, offline_local_policy, native_identity, no_platform_admin, role_revocation, module_API_gate, legacy_project_preserved, new_company_scope, disabled_new_personal_work_denied, accepted_receipt_read, cross_tenant_media_denied, original_bytes, audited_media');
+    console.log('SITE_CONTROL_PASS: shared_pool, policy_CAS, replay, concurrent_publish, binding_isolation, offline_local_policy, native_identity, no_platform_admin, legacy_project_preserved, new_company_scope, disabled_new_personal_work_denied, accepted_receipt_read, cross_tenant_media_denied, original_bytes, audited_media');
   } finally { await pool.end();await admin.query(`DROP SCHEMA ${schema} CASCADE`);await admin.end(); }
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

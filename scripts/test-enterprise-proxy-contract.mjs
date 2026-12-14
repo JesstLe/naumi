@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {renderEnterpriseProxy,judgeEnterpriseRetirement} from './enterprise-production/proxy-contract.mjs';
 const plan={publicOrigin:'http://127.0.0.1:18482',listenPort:18482,webPort:18520,slot:'blue',revision:1};
 test('renderer is deterministic, full-URI input cannot inject directives, and writes never fail over',()=>{
- const a=renderEnterpriseProxy(plan);assert.deepEqual(a,renderEnterpriseProxy(plan));assert(a.text.includes('proxy_next_upstream off;'));assert(a.text.includes('proxy_request_buffering off;'));assert(a.text.includes('location = /preview.html'));assert(a.text.includes('include /etc/nginx/mime.types;'));
+ const a=renderEnterpriseProxy(plan);assert.deepEqual(a,renderEnterpriseProxy(plan));assert(a.text.includes('proxy_next_upstream off;'));assert(a.text.includes('proxy_request_buffering off;'));assert(!a.text.includes('location = /preview.html'));assert(a.text.includes('include /etc/nginx/mime.types;'));
  for(const bad of [{...plan,slot:'blue; return 200'},{...plan,webPort:18482},{...plan,revision:0},{...plan,publicOrigin:'http://u:p@127.0.0.1:18482'},{...plan,publicOrigin:'https://example.invalid/path'},{...plan,extra:'unrecognized'}])assert.throws(()=>renderEnterpriseProxy(bad));
 });
 test('synthetic complete counters only permit outer review; unknown and malformed counters are never zeros',()=>{

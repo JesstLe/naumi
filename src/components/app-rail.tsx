@@ -127,12 +127,7 @@ export function AppRail() {
         {L(label.zh, label.en)}
       </span>
     );
-    // On company sites /enterprise is a standalone HTML workspace, not an App Router
-    // page: a router Link fetched the whole page (~750KB) as "_rsc" before loading it
-    // again (and prefetched it on every canvas load). A plain link loads it once.
-    return href === "/enterprise"
-      ? <a href={href} className="group/nav flex h-[60px] items-center px-1.5">{text}</a>
-      : <Link href={href} className="group/nav flex h-[60px] items-center px-1.5">{text}</Link>;
+    return <Link href={href} className="group/nav flex h-[60px] items-center px-1.5">{text}</Link>;
   };
 
   // ── 移动底栏 Tab ──
@@ -271,7 +266,7 @@ export function AppRail() {
               </div>
             </div>
           </div>}
-          {[...NAV_AFTER,...(site.mode==='enterprise'&&can('team')?[{href:'/enterprise',label:{zh:'协作交付',en:'Collaboration'},Icon:LayoutGrid}]:[])].map((it) => (
+          {NAV_AFTER.map((it) => (
             <TopLink key={it.href} {...it} />
           ))}
         </nav>

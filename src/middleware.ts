@@ -34,10 +34,16 @@ export async function middleware(req: NextRequest) {
       const origin=enterpriseRequestUrl(req.url,req.headers.get('host'),req.headers.get('x-forwarded-proto'));
       return NextResponse.redirect(new URL(enterpriseAdminLocation(path,req.nextUrl.searchParams),origin),{status:307,headers:ACCESS_HEADERS});
     }
-    if (path === '/' || path === '/enterprise/workflow') {
-      const target=enterpriseRequestUrl(req.url,req.headers.get('host'),req.headers.get('x-forwarded-proto'));target.pathname=path==='/'?'/dashboard':'/enterprise';
+    if (path === '/') {
+      const target=enterpriseRequestUrl(req.url,req.headers.get('host'),req.headers.get('x-forwarded-proto'));target.pathname='/dashboard';
       return NextResponse.redirect(target,{status:307,headers:ACCESS_HEADERS});
     }
+  }
+  if ((dedicated && path === '/enterprise') || path === '/enterprise/workflow' || path === '/enterprise/workspace') {
+    const target = enterpriseRequestUrl(req.url,req.headers.get('host'),req.headers.get('x-forwarded-proto'));
+    target.pathname = dedicated ? '/admin' : '/enterprise';
+    target.search = req.nextUrl.searchParams.get('view') === 'identity' ? '?view=identity' : '';
+    return NextResponse.redirect(target,{status:307,headers:ACCESS_HEADERS});
   }
   const headers = new Headers(req.headers);
   headers.set("x-pathname", req.nextUrl.pathname);
@@ -47,8 +53,8 @@ export async function middleware(req: NextRequest) {
       (path==='/api/enterprise/identity/ack'&&req.method==='POST')) {
     return NextResponse.next({request:{headers}});
   }
-  if((['/enterprise/workflow','/enterprise/workspace'].includes(path)||dedicated&&['/enterprise','/admin'].includes(path))&&!await resolveUserEmail(req)){
-    const login=enterpriseRequestUrl(req.url,req.headers.get('host'),req.headers.get('x-forwarded-proto'));login.pathname='/sign-in';login.search='?redirect='+encodeURIComponent(path);
+  if(dedicated && path==='/admin' && !await resolveUserEmail(req)){
+    const login=enterpriseRequestUrl(req.url,req.headers.get('host'),req.headers.get('x-forwarded-proto'));login.pathname='/sign-in';login.search='?redirect='+encodeURIComponent(req.nextUrl.searchParams.get('view')==='identity'?'/admin?view=identity':path);
     return NextResponse.redirect(login,{status:307,headers:ACCESS_HEADERS});
   }
   let protectedRoute;
@@ -82,20 +88,8 @@ export async function middleware(req: NextRequest) {
   // window. The gateway falls back to CURRENT for this GET only; Next retains
   // its native cross-build upgrade. No generation/API/Server Action is replayed.
   if(rendererReadExpired(req.method,path,req.headers))return accessJson({code:'CLIENT_RENDERER_EXPIRED'},409);
-  if(dedicated&&path==='/enterprise') {
-    // Keep the render destination separate from the legacy URL, which redirects
-    // to /enterprise. Next may run middleware again after an internal rewrite.
-    const target=req.nextUrl.clone();target.pathname='/enterprise/workspace';
-    return NextResponse.rewrite(target,{request:{headers},headers:WORKSPACE_PAGE_HEADERS});
-  }
   return NextResponse.next({ request: { headers }, ...(protectedRoute ? { headers: ACCESS_HEADERS } : {}) });
 }
-
-// The company workspace page is the same artifact for every member (business data
-// loads through authorized APIs). Each open still passes the login gate above
-// (no-cache), but the browser may keep the ~2MB page and revalidate it by ETag (304)
-// instead of downloading it again; ACCESS_HEADERS' no-store would forbid that.
-const WORKSPACE_PAGE_HEADERS = { ...ACCESS_HEADERS, "Cache-Control": "private, no-cache" };
 
 // API routes and pages share the gate; static assets do not query permissions.
 export const config = {

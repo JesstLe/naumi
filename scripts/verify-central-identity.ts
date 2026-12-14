@@ -104,6 +104,34 @@ async function main(){
  await assert.rejects(mutateIdentity({email:lead,admin:false},command(designer,renderDesigner,nextVersion+1)),e=>!!e&&typeof e==='object'&&'status'in e&&e.status===403);
  await assert.rejects(mutateIdentity(a,{...grant,id:randomUUID(),email:lead,expectedVersion:2,roles:['reviewer']}));
  pass('five_managed_groups_do_not_grant_identity_admin_or_reviewer');
+ const {OPERATIONS_LEAD_TITLES,assertGrantForOrganization,identityCommandSchema}=await import('../src/lib/enterprise/identity/contracts');
+ const ops=org('operations','operations');
+ assert.throws(()=>assertGrantForOrganization(ops,['operations','operations_lead']));
+ for(const title of OPERATIONS_LEAD_TITLES){
+   const position=organizationSchema.parse({...ops,title,canTakeDesignTasks:false,managedGroups:[],reviewGroups:[]});
+   assert(!organizationSchema.safeParse({...position,homeGroup:'ui'}).success);
+   assert(!organizationSchema.safeParse({...position,managedGroups:['ui']}).success);
+   assert(!organizationSchema.safeParse({...position,reviewGroups:['packaging']}).success);
+   assert(!organizationSchema.safeParse({...position,canTakeDesignTasks:true}).success);
+   assert.throws(()=>assertGrantForOrganization(position,['operations_lead']));
+   assert.throws(()=>assertGrantForOrganization(position,['operations','operations_lead','admin']));
+   assertGrantForOrganization(position,['operations']);
+   assertGrantForOrganization(position,[]);
+ }
+ const orgForOps={...renderDesigner,title:'operations_supervisor' as const,homeGroup:'operations' as const,canTakeDesignTasks:false};
+ const current=(await identityProjection(consumer)).members.find(m=>m.subjectId===saved.subjectId)!;
+ const promote=identityCommandSchema.parse({...command(designer,renderDesigner,current.organizationVersion),organization:orgForOps,
+   productConfiguration:{expectedVersion:current.grantVersion,enabled:true,roles:['operations','operations_lead']}});
+ await mutateIdentity(a,promote);
+ const promoted=(await identityProjection(consumer)).members.find(m=>m.subjectId===saved.subjectId)!;
+ assert.deepEqual(promoted.roles,['operations','operations_lead']);
+ assert.equal(promoted.organization.title,'operations_supervisor');
+ await assert.rejects(mutateIdentity(a,{...promote,id:randomUUID()}),{status:409});
+ await mutateIdentity(a,{...grant,id:randomUUID(),email:designer,expectedVersion:promoted.grantVersion,roles:['operations']});
+ const afterRevocation=(await identityProjection(consumer)).members.find(m=>m.subjectId===saved.subjectId)!;
+ assert.deepEqual(afterRevocation.roles,['operations']);
+ assert.equal(afterRevocation.organization.title,'operations_supervisor');
+ pass('operations_title_requires_explicit_scoped_grant_with_cas_and_revocation');
  const after=(await p.query('SELECT email,role,password_hash,credits_total,credits_used FROM app_users ORDER BY email')).rows;assert.deepEqual(after,before);
  pass('native_roles_passwords_wallet_and_original_primary_keys_unchanged');
  console.log(`CENTRAL_IDENTITY_PASS checks=${checks} live_writes=0 provider_calls=0`);

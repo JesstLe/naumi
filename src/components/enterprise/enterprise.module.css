@@ -271,7 +271,7 @@
 .legacyNotice { font-size:12px; color:#806730; background:#fffaee; border:1px solid #f0e3c5; border-radius:6px; padding:10px 13px; margin:0 0 12px; line-height:1.7; }
 .legacyUsage { background:#fff; border:1px solid var(--line); border-radius:8px; padding:18px; }.legacyUsage > summary { font-size:15px; cursor:pointer; font-weight:600; }.legacyUsage[open] > summary { margin-bottom:16px; }
 .settingsCard { max-width:860px; }.settingsList { margin:0; }.settingsList > div { display:grid; grid-template-columns:150px minmax(0,1fr); gap:20px; padding:14px 0; border-bottom:1px solid #eaf0f6; font-size:13px; }.settingsList dt { color:#7489a7; }.settingsList dd { margin:0; overflow-wrap:anywhere; color:#243b5a; }.settingsList code { font:inherit; }
-.profileForm { display:flex; flex-direction:column; align-items:flex-start; gap:15px; padding:22px 0; }.profileForm label { width:min(440px,100%); }.changePreview p { color:#556b88; font-size:13px; overflow-wrap:anywhere; }.changePreview button { margin-right:10px; }.workflowLink { display:inline-flex; align-items:center; gap:8px; margin-top:18px; color:#1762dc; font-size:13px; text-decoration:none; }
+.profileForm { display:flex; flex-direction:column; align-items:flex-start; gap:15px; padding:22px 0; }.profileForm label { width:min(440px,100%); }.changePreview p { color:#556b88; font-size:13px; overflow-wrap:anywhere; }.changePreview button { margin-right:10px; }
 .dialog { border-radius:10px; max-height:calc(100dvh - 32px); overflow:auto; }.dialog label { font-size:13px; }.dialog input,.dialog select { width:100%; }.dialog .check input { width:16px; }.dialog button:focus-visible { outline:3px solid #74a8ff; outline-offset:3px; }
 .notice { padding:8px 0; }
 @media (max-width:1280px) {
