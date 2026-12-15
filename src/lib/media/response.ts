@@ -6,7 +6,10 @@ import path from "path";
 import { fetchStoredObject, MEDIA_DIR, storageDriver, privateMedia, remoteMediaAccess, presignStoredObject,hasVerifiedStoredMirror } from "@/lib/object-storage/runtime";
 import {authenticatedEmail} from "@/lib/request-auth";
 import { canReadMedia } from "@/lib/media-assets";
+import { getMediaAssets } from "@/lib/media-assets-reader";
+import { nativeUserEmail } from "@/lib/native-session-token";
 import {resolveMediaRepresentation} from './representation';
+import {verifyMediaTicket} from './signed-token';
 
 // 本地磁盘存储的图片对外伺服(STORAGE_DRIVER=local 时用)。
 // R2/OSS 部署下图片走绝对 CDN URL,不会打到这里 —— 此路由留着无害。
@@ -51,27 +54,68 @@ export async function serveMedia(request:Request,segs:string[],options:{skipMirr
 
   let rel = segs.join("/"),registeredContentType:string|undefined,remoteVersion:string|undefined,remoteFailure=false,remoteReadable=false,remoteMissing=false,verifiedMirror=false;
   if(rel.toLowerCase().startsWith("image-job-results/"))return new Response("Not found",{status:404,headers:{"cache-control":"no-store"}});
-  const variant=new URL(request.url).searchParams.get('variant');
+  const reqUrl=new URL(request.url);
+  const variant=reqUrl.searchParams.get('variant');
   // Manifest and byte response must select the same representation even in
   // public-local mode. Private sources still authorize BEFORE reading metadata.
   if (privateMedia || variant==='thumbnail' || variant==='preview') {
     try {
-      const owner=privateMedia?await authenticatedEmail(request):null;
-      if(privateMedia&&!await canReadMedia(rel,owner)) return new Response("Not found",{status:owner?404:401,headers:{"cache-control":"no-store"}});
-      const representation=await resolveMediaRepresentation(rel,variant,{owner:owner||undefined});
-      rel=representation.key;const {asset}=representation;
-      registeredContentType=asset?.content_type;
-      remoteReadable=!!asset?.remote_ready;
-      remoteVersion=storageDriver!=="local"&&asset?.remote_ready ? asset.sha256 : undefined;
-      const requestedVersion=new URL(request.url).searchParams.get("cacheVersion");
-      if(remoteVersion&&requestedVersion&&requestedVersion!==remoteVersion)return new Response("Media changed",{status:409,headers:{"cache-control":"no-store"}});
-      verifiedMirror=!options.skipMirror&&privateMedia&&await hasVerifiedStoredMirror(rel,asset);
-      // Keep manifest URLs on the authenticated App origin so their relative
-      // segment/key references resolve through the same per-file authorization.
-      if(privateMedia&&remoteMediaAccess==='redirect'&&asset?.remote_ready && storageDriver!=='local'&&!/\.(m3u8|mpd)$/i.test(rel)) {
-        const filename=new URL(request.url).searchParams.get('download') || undefined;
-        return new Response(null,{status:307,headers:{location:await presignStoredObject('GET',rel,300,undefined,filename),
-          'cache-control':filename?'private, no-store':'private, max-age=240','vary':'Cookie, Authorization','referrer-policy':'no-referrer'}});
+      const rawTicket = privateMedia && !reqUrl.searchParams.get('download') ? reqUrl.searchParams.get('mt') : null;
+      const cookieEmail = rawTicket ? nativeUserEmail(request) : null;
+      const ticket = rawTicket && cookieEmail ? verifyMediaTicket(rawTicket, cookieEmail, rel, variant) : null;
+      let resolvedByTicket = false;
+      if (ticket) {
+        if (!variant && !ticket.rr && storageDriver === "local") {
+          // Local original with valid account-bound 60s manifest ticket: 0 DB queries.
+          // Disk stat() below still validates live cacheVersion (409 on replacement).
+          rel = ticket.r;
+          registeredContentType = ticket.ct;
+          remoteReadable = false;
+          remoteVersion = undefined;
+          verifiedMirror = false;
+          resolvedByTicket = true;
+        } else {
+          // Remote/variant with valid account-bound 60s manifest ticket: skip user & ACL
+          // queries, and do a single PK lookup so live version/variant rotation still 409s.
+          const keys = ticket.r === rel ? [rel] : [rel, ticket.r];
+          const batch = await getMediaAssets(keys);
+          const canonical = batch.get(rel);
+          if (canonical) {
+            const representation = await resolveMediaRepresentation(rel, variant, { asset: canonical, variants: batch, owner: ticket.a });
+            rel = representation.key;
+            const { asset } = representation;
+            registeredContentType = asset?.content_type;
+            remoteReadable = !!asset?.remote_ready;
+            remoteVersion = storageDriver !== "local" && asset?.remote_ready ? asset.sha256 : undefined;
+            const requestedVersion = reqUrl.searchParams.get("cacheVersion");
+            if (remoteVersion && requestedVersion && requestedVersion !== remoteVersion) return new Response("Media changed", { status: 409, headers: { "cache-control": "no-store" } });
+            verifiedMirror = !options.skipMirror && privateMedia && await hasVerifiedStoredMirror(rel, asset);
+            if (privateMedia && remoteMediaAccess === 'redirect' && asset?.remote_ready && storageDriver !== 'local' && !/\.(m3u8|mpd)$/i.test(rel)) {
+              return new Response(null, { status: 307, headers: { location: await presignStoredObject('GET', rel, 300),
+                'cache-control': 'private, max-age=240', 'vary': 'Cookie, Authorization', 'referrer-policy': 'no-referrer' } });
+            }
+            resolvedByTicket = true;
+          }
+        }
+      }
+      if (!resolvedByTicket) {
+        const owner=privateMedia?await authenticatedEmail(request):null;
+        if(privateMedia&&!await canReadMedia(rel,owner)) return new Response("Not found",{status:owner?404:401,headers:{"cache-control":"no-store"}});
+        const representation=await resolveMediaRepresentation(rel,variant,{owner:owner||undefined});
+        rel=representation.key;const {asset}=representation;
+        registeredContentType=asset?.content_type;
+        remoteReadable=!!asset?.remote_ready;
+        remoteVersion=storageDriver!=="local"&&asset?.remote_ready ? asset.sha256 : undefined;
+        const requestedVersion=reqUrl.searchParams.get("cacheVersion");
+        if(remoteVersion&&requestedVersion&&requestedVersion!==remoteVersion)return new Response("Media changed",{status:409,headers:{"cache-control":"no-store"}});
+        verifiedMirror=!options.skipMirror&&privateMedia&&await hasVerifiedStoredMirror(rel,asset);
+        // Keep manifest URLs on the authenticated App origin so their relative
+        // segment/key references resolve through the same per-file authorization.
+        if(privateMedia&&remoteMediaAccess==='redirect'&&asset?.remote_ready && storageDriver!=='local'&&!/\.(m3u8|mpd)$/i.test(rel)) {
+          const filename=reqUrl.searchParams.get('download') || undefined;
+          return new Response(null,{status:307,headers:{location:await presignStoredObject('GET',rel,300,undefined,filename),
+            'cache-control':filename?'private, no-store':'private, max-age=240','vary':'Cookie, Authorization','referrer-policy':'no-referrer'}});
+        }
       }
     } catch {return new Response('Storage unavailable',{status:503,headers:{'cache-control':'no-store'}});}
   }
@@ -108,7 +152,7 @@ export async function serveMedia(request:Request,segs:string[],options:{skipMirr
         headers.set("cache-control", "public, max-age=31536000, immutable");
       }
       if(privateMedia){headers.set("cache-control","private, max-age=300");headers.set("vary","Cookie, Authorization");headers.set("x-content-type-options","nosniff");}
-      const filename=new URL(request.url).searchParams.get("download");
+      const filename=reqUrl.searchParams.get("download");
       if(filename) {headers.set("content-disposition",`attachment; filename="${filename.replace(/[^\w.\-]/g,"_").slice(0,160)}"`);headers.set("cache-control","private, no-store");}
       return new Response(upstream.body, {
         status: upstream.status,
@@ -131,7 +175,6 @@ export async function serveMedia(request:Request,segs:string[],options:{skipMirr
   try {
     const info = await stat(full);
     if (!info.isFile()) return new Response("Not found", { status: 404 });
-    const reqUrl = new URL(request.url);
     const expected = reqUrl.searchParams.get('cacheVersion');
     const localVersion = remoteVersion || `local:${info.size}:${info.mtimeMs}`;
     if(expected && expected!==localVersion) return new Response('Media changed',{status:409,headers:{'cache-control':'no-store'}});

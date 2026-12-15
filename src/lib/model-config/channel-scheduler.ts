@@ -75,8 +75,10 @@ export function compareChannels(a: {
 export async function claimChannel(pool: Pool, publicId: string, policy: ChannelPolicy, targets: ChannelTarget[], visited: Set<string>, operationKey?: string) {
     await ensureModelSchema(pool);
     const key = createHash("sha256").update(imageModelDisplayId(publicId) + JSON.stringify({ mode: policy.mode, channels: targets.map(c => ({ key: channelHealthKey(c), enabled: c.enabled, priority: c.priority, weight: c.weight })) })).digest("hex"), tx = await pool.connect();
+    let advisoryLocked = false;
     try {
         await tx.query("SELECT pg_advisory_lock(hashtextextended($1,0))", ["naumi-channel-select:" + key]);
+        advisoryLocked = true;
         const pinned = await readChannelOperationPin(tx, publicId, targets, operationKey);
         const live = pinned ? undefined : await readLiveChannels(tx, publicId, targets);
         const allowed = pinned ? targets.filter(c => c.upstreamId === pinned.upstream_id) : targets.filter(c => c.enabled && channelStillEnabled(live!, c));
@@ -85,13 +87,22 @@ export async function claimChannel(pool: Pool, publicId: string, policy: Channel
         const counts = new Map((await tx.query("SELECT channel_key,served::text FROM app_model_channel_balances WHERE schedule_key=$1", [key])).rows.map(r => [r.channel_key, BigInt(r.served)]));
         const randomSeed = policy.mode === "random" ? operationKey || randomUUID() : "";
         const sorted = allowed.map((c, index) => ({ ...c, index, served: counts.get(channelHealthKey(c)) || BigInt(0), randomScore: policy.mode === "random" ? channelRandomScore(randomSeed, channelHealthKey(c), c.weight) : 0 })).filter(c => !visited.has(c.upstreamId)).sort((a, b) => policy.mode === "random" ? a.priority - b.priority || a.randomScore - b.randomScore || a.index - b.index : compareChannels(a, b, policy.mode));
+        // Batch-fetch health for all candidate channels in one query instead of N+1 inside the loop.
+        const healthByKey = pinned || !sorted.length
+            ? new Map<string, { failures: number; needs_probe: boolean; opened: boolean; probing: boolean }>()
+            : new Map(
+                (await tx.query<{ key: string; failures: number; needs_probe: boolean; opened: boolean; probing: boolean }>(
+                    "SELECT key,failures,open_until IS NOT NULL needs_probe,open_until>now() opened,probe_until>now() probing FROM app_model_channel_health WHERE key=ANY($1)",
+                    [[...new Set(sorted.map(c => channelHealthKey(c)))]]
+                )).rows.map(row => [row.key, row])
+            );
         for (const c of sorted) {
-            const healthKey = channelHealthKey(c), health = pinned ? undefined : (await tx.query("SELECT failures,open_until IS NOT NULL needs_probe,open_until>now() opened,probe_until>now() probing FROM app_model_channel_health WHERE key=$1", [healthKey])).rows[0];
+            const healthKey = channelHealthKey(c), health = pinned ? undefined : healthByKey.get(healthKey);
             if (!pinned && (health?.opened || health?.probing)) {
                 continue;
             }
             let probeToken: string | undefined;
-            if (!pinned && (health?.needs_probe || health?.failures >= 2)) {
+            if (!pinned && (health?.needs_probe || (health?.failures ?? 0) >= 2)) {
                 probeToken = randomUUID();
                 if (!(await tx.query("UPDATE app_model_channel_health SET probe_until=now()+($2*interval '1 millisecond'),probe_token=$3 WHERE key=$1 AND (probe_until IS NULL OR probe_until<=now()) AND (open_until IS NULL OR open_until<=now()) RETURNING key", [healthKey, c.scope.connection.timeoutMs + 60000, probeToken])).rows.length)
                     continue;
@@ -123,8 +134,16 @@ export async function claimChannel(pool: Pool, publicId: string, policy: Channel
         throw new ModelConfigError("PROVIDER_BUSY", "所有兼容供应通道繁忙或暂时停用，本次尚未提交上游", 429);
     }
     finally {
-        await tx.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", ["naumi-channel-select:" + key]);
-        tx.release();
+        let broken = false;
+        if (advisoryLocked) {
+            try {
+                await tx.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", ["naumi-channel-select:" + key]);
+            } catch {
+                // Discard broken connection so the session advisory lock drops with it and the pool slot never leaks.
+                broken = true;
+            }
+        }
+        tx.release(broken);
     }
 }
 export async function recordChannelOutcome(pool: Pool, c: ChannelTarget, success: boolean, status?: number, detail: ChannelFailure & { startedAt?: string } = {}) {

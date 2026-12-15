@@ -114,15 +114,38 @@ export function createProviderCapacity(pool: Pool) {
     try {
       await tx.query("BEGIN");
       await tx.query("SELECT pg_advisory_xact_lock_shared(hashtextextended('naumi-model-capacity-accounts',0))");
-      identity = (await tx.query("SELECT identity FROM app_model_capacity_accounts WHERE alias=$1", [logical])).rows[0]?.identity || logical;
-      // The row lock serializes claims across app replicas and retained versions. Credential rotation keeps the same budget.
-      const budget = (await tx.query("INSERT INTO app_model_provider_budgets(identity,max_concurrent) VALUES($1,$2) ON CONFLICT(identity) DO UPDATE SET identity=EXCLUDED.identity RETURNING max_concurrent", [identity, input.maxConcurrent])).rows[0];
-      await tx.query("DELETE FROM app_model_provider_leases WHERE identity=$1 AND expires_at<=now()", [identity]);
-      const count = Number((await tx.query("SELECT count(*) AS n FROM app_model_provider_leases WHERE identity=$1", [identity])).rows[0].n);
-      allowed = count < budget.max_concurrent;
-      if (allowed) await tx.query("INSERT INTO app_model_provider_leases(identity,token,expires_at) VALUES($1,$2,now()+($3 * interval '1 millisecond'))", [identity, token, input.timeoutMs + 60000]);
+      // Hot path: lock the existing budget row via SELECT FOR UPDATE (zero dead tuples/WAL on app_model_provider_budgets)
+      // while resolving the alias in the same statement under the shared account lock.
+      let budget = (await tx.query<{ identity: string; max_concurrent: number }>(
+        "SELECT identity, max_concurrent FROM app_model_provider_budgets WHERE identity = COALESCE((SELECT identity FROM app_model_capacity_accounts WHERE alias=$1), $1) FOR UPDATE",
+        [logical]
+      )).rows[0];
+      if (!budget) {
+        identity = (await tx.query("SELECT identity FROM app_model_capacity_accounts WHERE alias=$1", [logical])).rows[0]?.identity || logical;
+        await tx.query("INSERT INTO app_model_provider_budgets(identity,max_concurrent) VALUES($1,$2) ON CONFLICT(identity) DO NOTHING", [identity, input.maxConcurrent]);
+        budget = (await tx.query<{ identity: string; max_concurrent: number }>("SELECT identity, max_concurrent FROM app_model_provider_budgets WHERE identity=$1 FOR UPDATE", [identity])).rows[0];
+      } else {
+        identity = budget.identity;
+      }
+      // Single atomic statement prunes expired leases, counts live leases (using expires_at>now() under the shared statement snapshot), and inserts when under cap.
+      const claim = await tx.query<{ admitted: boolean }>(
+        `WITH pruned AS (
+           DELETE FROM app_model_provider_leases WHERE identity=$1 AND expires_at<=now()
+         ), active AS (
+           SELECT count(*)::int AS n FROM app_model_provider_leases WHERE identity=$1 AND expires_at>now()
+         ), ins AS (
+           INSERT INTO app_model_provider_leases(identity,token,expires_at)
+           SELECT $1,$2,now()+($3 * interval '1 millisecond')
+           FROM active
+           WHERE active.n < $4
+           RETURNING token
+         )
+         SELECT EXISTS(SELECT 1 FROM ins) AS admitted`,
+        [identity, token, input.timeoutMs + 60000, budget.max_concurrent]
+      );
+      allowed = Boolean(claim.rows[0]?.admitted);
       await tx.query("COMMIT");
-    } catch (error) { await tx.query("ROLLBACK"); throw error; } finally { if(!connection)tx.release(); }
+    } catch (error) { await tx.query("ROLLBACK").catch(() => {}); throw error; } finally { if(!connection)tx.release(); }
     if (!allowed) throw new ModelConfigError("PROVIDER_BUSY", "当前模型通道繁忙，请稍后再试；本次未提交上游", 429);
     let released = false;
     return { token, async release() {

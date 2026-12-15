@@ -3,10 +3,19 @@ import {createHmac,timingSafeEqual} from "crypto";
 import {getPool} from "@/platform/db/pool";
 import {ensureSchema} from "@/lib/persistence/schema";
 import {settingsSecret} from "@/lib/settings-secret";
+import {
+  USER_COOKIE,
+  USER_TTL_MS,
+  signUserSession,
+  verifyUserSession,
+  readSessionCookie,
+  nativeUserEmail,
+} from "@/lib/native-session-token";
 
 // Compatibility exports; production mode and billing callers use their owners.
 export {MULTI_USER_SETTING,multiUserEnabled} from "./accounts/mode";
 export {CREDITS_METERING_SETTING,creditsMeteringOn} from "./billing/metering";
+export {USER_COOKIE,USER_TTL_MS,signUserSession,verifyUserSession,nativeUserEmail};
 
 
 // ---------------------------------------------------------------------------
@@ -17,41 +26,8 @@ export {CREDITS_METERING_SETTING,creditsMeteringOn} from "./billing/metering";
 // 仅在「无 Supabase + 已激活 Pro + 站长后台打开多用户开关」时启用。
 // ---------------------------------------------------------------------------
 
-export const USER_COOKIE = "nv_user";
-export const USER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
 function secret(): string {
   return settingsSecret();
-}
-
-// 会话令牌:"<emailB64url>.<exp>.<hmacHex>"。无状态:签名 + 过期时间自证。
-export function signUserSession(email: string, now: number): string {
-  const exp = now + USER_TTL_MS;
-  const eb = Buffer.from(email).toString("base64url");
-  const mac = createHmac("sha256", secret())
-    .update(`user:${eb}.${exp}`)
-    .digest("hex");
-  return `${eb}.${exp}.${mac}`;
-}
-
-export function verifyUserSession(value: string, now: number): string | null {
-  try {
-    const parts = value.split(".");
-    if (parts.length !== 3) return null;
-    const [eb, expStr, mac] = parts;
-    if (!/^[a-f0-9]{64}$/.test(mac)) return null;
-    const exp = Number(expStr);
-    if (!Number.isFinite(exp) || exp < now) return null;
-    const expected = createHmac("sha256", secret())
-      .update(`user:${eb}.${expStr}`)
-      .digest("hex");
-    const a = Buffer.from(mac, "hex");
-    const b = Buffer.from(expected, "hex");
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-    return Buffer.from(eb, "base64url").toString();
-  } catch {
-    return null;
-  }
 }
 
 // 密码重置令牌:"<emailB64url>.<exp>.<hmacHex>",30 分钟有效。用邮件发给用户点开重设密码。
@@ -86,25 +62,6 @@ export function verifyResetToken(value: string, now: number): string | null {
   }
 }
 
-function readCookie(request: Request, name: string): string | null {
-  const raw = request.headers.get("cookie") || "";
-  for (const part of raw.split(/; */)) {
-    const eq = part.indexOf("=");
-    if (eq < 0) continue;
-    if (part.slice(0, eq).trim() === name) {
-      try { return decodeURIComponent(part.slice(eq + 1)); } catch { return null; }
-    }
-  }
-  return null;
-}
-
-/** 从请求 cookie 解析已登录的原生用户邮箱;会话有效则返回,否则 null。 */
-export function nativeUserEmail(request: Request): string | null {
-  const tok = readCookie(request, USER_COOKIE);
-  if (!tok) return null;
-  return verifyUserSession(tok, Date.now());
-}
-
 const activeNativeEmailByRequest = new WeakMap<Request, Promise<string | null>>();
 
 /** Database enforcement keeps existing cookies from bypassing bans/password resets.
@@ -115,7 +72,7 @@ export function activeNativeUserEmail(request: Request): Promise<string | null> 
   if (existing) return existing;
   const email = nativeUserEmail(request);
   if (!email) return Promise.resolve(null);
-  const issuedAt = Number(readCookie(request, USER_COOKIE)?.split(".")[1]) - USER_TTL_MS;
+  const issuedAt = Number(readSessionCookie(request, USER_COOKIE)?.split(".")[1]) - USER_TTL_MS;
   const pending = activeNativeAccountEmail(email, issuedAt);
   activeNativeEmailByRequest.set(request, pending);
   void pending.catch(() => {
