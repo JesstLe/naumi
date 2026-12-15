@@ -28,7 +28,7 @@ import { getPaymentStatus } from "@/lib/settings";
 import { officialSite } from "@/lib/edition";
 import { isConfigured } from "@/lib/setup";
 import { BRAND, BRAND_FAVICON } from "@/lib/brand";
-import { Suspense } from "react";
+import { cache, Suspense } from "react";
 import { AuthModalProvider } from "@/lib/auth-modal-context";
 import { AuthModal } from "@/components/auth-modal";
 import { ToastProvider } from "@/components/ui/toast";
@@ -67,8 +67,10 @@ const platformMetadata: Metadata = {
   icons: { icon: BRAND_FAVICON, shortcut: BRAND_FAVICON, apple: BRAND_FAVICON },
 };
 
+const getCachedSiteProfile = cache(() => siteProfile());
+
 export async function generateMetadata(): Promise<Metadata> {
-  const site = await siteProfile();
+  const site = await getCachedSiteProfile();
   return site.mode === 'enterprise'
     ? {
         title: site.policy.brand,
@@ -92,14 +94,16 @@ export default async function RootLayout({
     redirect("/setup");
   }
 
-  const locale = await getServerLocale();
-
   // 后台 DB(开关 + 已配收款)→ env 兜底,SSR 注入前端门控,两站一套代码。
-  const rechargeEnabled =
-    publicCommerceEnabled && (await getPaymentStatus()).enabled;
   // 运行时品牌(白标):DB site_name/brand_logo 覆盖 → env 默认兜底;DB 无覆盖时与现状一致。
-  const brand = await getRuntimeBrand();
-  const site = await siteProfile();
+  const [locale, paymentStatus, brand, site, publicDiscovery] = await Promise.all([
+    getServerLocale(),
+    publicCommerceEnabled ? getPaymentStatus() : Promise.resolve({ enabled: false, configured: false }),
+    getRuntimeBrand(),
+    getCachedSiteProfile(),
+    publicSeoEnabled(),
+  ]);
+  const rechargeEnabled = publicCommerceEnabled && paymentStatus.enabled;
   return (
     <html lang={locale === "en" ? "en" : "zh-CN"} className={GeistSans.variable} suppressHydrationWarning>
       <head>
@@ -112,7 +116,7 @@ export default async function RootLayout({
             pricingVisible={pricingVisible}
             rechargeEnabled={rechargeEnabled}
             official={officialSite}
-            publicDiscovery={await publicSeoEnabled()}
+            publicDiscovery={publicDiscovery}
           >
           <BrandProvider
             name={site.mode === 'enterprise' ? site.policy.brand : brand.name}

@@ -1,5 +1,5 @@
 import "server-only";
-import {getSetting} from "@/lib/settings/repository";
+import {getSettings} from "@/lib/settings/repository";
 import {dbEnabled} from "@/platform/db/pool";
 import { SITE_NAME_SETTING } from "@/lib/setup";
 import { BRAND, BRAND_LOGO, BRAND_LOGO_HAS_TEXT } from "@/lib/brand";
@@ -45,13 +45,11 @@ export async function getRuntimeBrand(): Promise<RuntimeBrand> {
   let dbLogo = "";
   if (dbEnabled) {
     try {
-      dbName = (await getSetting(SITE_NAME_SETTING))?.trim() || "";
+      const settings = await getSettings([SITE_NAME_SETTING, BRAND_LOGO_SETTING]);
+      dbName = settings[SITE_NAME_SETTING]?.trim() || "";
+      dbLogo = settings[BRAND_LOGO_SETTING]?.trim() || "";
     } catch {
       dbName = "";
-    }
-    try {
-      dbLogo = (await getSetting(BRAND_LOGO_SETTING))?.trim() || "";
-    } catch {
       dbLogo = "";
     }
   }

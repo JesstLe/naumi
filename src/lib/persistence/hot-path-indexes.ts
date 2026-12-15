@@ -25,4 +25,6 @@ export const HOT_PATH_INDEXES = [
   // Recent supplier activity by published provider. Keep mutable attempt state
   // outside the index so finishing an attempt need not update it.
   {name:"app_model_execution_stages_provider_created",sql:`CREATE INDEX CONCURRENTLY IF NOT EXISTS app_model_execution_stages_provider_created ON app_model_execution_stages(provider_id,created_at)`},
+  // invoicesFor(email) runs on every getUser() / session load; app_invoices had only id PK.
+  {name:"app_invoices_email_created",sql:`CREATE INDEX CONCURRENTLY IF NOT EXISTS app_invoices_email_created ON app_invoices(email,created_at DESC)`},
 ] as const;

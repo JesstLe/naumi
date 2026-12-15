@@ -1,3 +1,4 @@
+import {cachedRequestFormData,cachedRequestJson} from "../request-body-cache";
 import {currentCreationContext} from "../saas/creation-scope";
 import {currentImagegenStep} from "../imagegen/context";
 import { featureForRequest } from "./feature-path";
@@ -21,18 +22,18 @@ export {modelConfigurationEnabled} from "./availability";
 async function requestFacts(request: Request) {
   let body: Record<string, any> = {}, references = 0;
   if (!["POST", "PUT"].includes(request.method)) return { body, references };
-  const copy = request.clone();
   try {
     if (request.headers.get("content-type")?.includes("multipart/form-data")) {
-      const form = await copy.formData();
+      const form = await cachedRequestFormData(request);
       for (const [key, value] of Array.from(form.entries())) {
         if (/mask/i.test(key) && typeof value !== "string") body.needsMask = true;
         if (typeof value === "string") body[key] = value;
         else if (!/mask/i.test(key) && (value.type.startsWith("image/") || /image|reference|original|product|file|^(ref|top|bottom)$/i.test(key))) references++;
       }
     } else if (request.headers.get("content-type")?.includes("json")) {
-      const parsed = await copy.json();
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed;
+      const parsed = await cachedRequestJson(request);
+      // Shallow-copy so downstream enrichment (e.g., artwork resolution) never mutates the shared cached object.
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = { ...(parsed as Record<string, any>) };
       references = Array.isArray(body.images) ? body.images.length : Array.isArray(body.sourceIds) ? body.sourceIds.length : Array.isArray(body.contextIds) ? body.contextIds.length : body.anchorId ? 1 : body.image || body.imageUrl || body.originalUrl || body.artworkId ? 1 : 0;
       if(new URL(request.url).pathname==="/api/canvas/storyboards/review")references=Array.isArray(body.samples)?body.samples.length:1;
       if (new URL(request.url).pathname === "/api/canvas/text-generate") {

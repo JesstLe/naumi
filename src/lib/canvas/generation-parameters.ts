@@ -1,3 +1,4 @@
+import {cachedRequestFormData,cachedRequestJson} from "../request-body-cache";
 import {frameRatio} from "../imagegen/frame-ratio";
 
 import { IMAGE_RATIO_OPTIONS as CANVAS_RATIO_OPTIONS, IMAGE_RESOLUTIONS as CANVAS_RESOLUTIONS, validImageRatio as validCanvasRatio } from "../imagegen/parameter-options";
@@ -48,9 +49,8 @@ export async function canvasParameterError(request: Request): Promise<Response |
   let body: Record<string, unknown>;
   let duplicateParameter = false;
   try {
-    const copy = request.clone();
     if (request.headers.get("content-type")?.includes("multipart/form-data")) {
-      const form = await copy.formData();
+      const form = await cachedRequestFormData(request);
       body = {};
       for (const [key, value] of Array.from(form.entries())) {
         if (typeof value !== "string") continue;
@@ -59,7 +59,7 @@ export async function canvasParameterError(request: Request): Promise<Response |
       }
       if (form.getAll("origin").includes("canvas")) body.origin = "canvas";
     } else {
-      body = await copy.json();
+      body = (await cachedRequestJson(request)) as Record<string, unknown>;
     }
   } catch { return null; /* Route owns malformed-body handling. */ }
   if (!body || typeof body !== "object") return null;

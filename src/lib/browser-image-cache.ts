@@ -8,6 +8,17 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { currentWorkspaceRevision, WORKSPACE_SELECTION } from './saas/workspace-client';
 
+/** Hardware-accelerated off-main-thread SHA-256 via WebCrypto when available;
+ * falls back to @noble/hashes on non-secure origins where crypto.subtle is absent. */
+async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const subtle = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto.subtle : undefined;
+  if (subtle) {
+    const digest = await subtle.digest('SHA-256', buffer);
+    return bytesToHex(new Uint8Array(digest));
+  }
+  return bytesToHex(sha256(new Uint8Array(buffer)));
+}
+
 const NAME='naumi-image-bytes-v1', STORE='images', META='metadata';
 const MAX_BYTES=128*1024*1024, MAX_IMAGE=MAX_BYTES, MAX_ITEMS=400, MAX_AGE=7*86400000;
 type Row={id:string;account:string;source:string;version:string;blob:Blob;at:number;created:number;bytes:number};
@@ -246,7 +257,7 @@ async function imageBlob(source:string,signal?:AbortSignal,options?:BrowserImage
       // A source-keyed disk hit may be shared only after its actual digest and
       // length match this freshly authorized descriptor. Never trust IDB alone.
       let verified=false;
-      try{verified=!contentKey||bytesToHex(sha256(new Uint8Array(await cached.blob.arrayBuffer())))===info.version;}catch{/* unreadable local bytes are a cache miss */}
+      try{verified=!contentKey||(await sha256Hex(await cached.blob.arrayBuffer()))===info.version;}catch{/* unreadable local bytes are a cache miss */}
       if(!verified)void discard(id);
       if(verified){void touch(cached,generation);if(byteKey&&valid(owner,generation)&&!controller.signal.aborted){verifiedContent.remember(byteKey,cached.blob);rememberSource(id);}return cached.blob;}
     }
@@ -263,7 +274,7 @@ async function imageBlob(source:string,signal?:AbortSignal,options?:BrowserImage
     const reader=response.body?.getReader();if(!reader)throw new Error('素材响应为空');const parts:Uint8Array<ArrayBuffer>[]=[];let total=0;
     for(;;){const chunk=await reader.read();if(chunk.done)break;total+=chunk.value.length;if(total>MAX_IMAGE){await reader.cancel();throw new Error('素材超过缓存上限');}parts.push(new Uint8Array(chunk.value));}
     const blob=new Blob(parts,{type:info.contentType});if(!blob.size||(info.bytes>0&&blob.size!==info.bytes))throw new Error('素材版本已改变');
-    if(/^[a-f0-9]{64}$/.test(info.version) && bytesToHex(sha256(new Uint8Array(await blob.arrayBuffer())))!==info.version)throw new Error('素材版本校验失败');
+    if(/^[a-f0-9]{64}$/.test(info.version) && (await sha256Hex(await blob.arrayBuffer()))!==info.version)throw new Error('素材版本校验失败');
     if(downloadSignal.aborted||!valid(owner,generation))throw new ImageCacheDenied('登录状态已改变');
     return blob;
     }finally{releaseSlot();}

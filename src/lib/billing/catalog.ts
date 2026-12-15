@@ -23,7 +23,8 @@ type Row = {
     actor: string;
     request_fingerprint: string;
 };
-const selectCurrent = (client: Pick<Pool,"query">) => client.query<Row>("SELECT v.version,v.config,v.actor,v.request_fingerprint FROM app_settings s JOIN app_billing_config_versions v ON v.version::text=s.v WHERE s.k=$1", [POINTER]);
+const selectCurrent = (client: Pick<Pool,"query">) => client.query<Row>("SELECT v.version,v.config,v.actor,v.request_fingerprint FROM app_settings s JOIN app_billing_config_versions v ON v.version=(CASE WHEN s.v ~ '^[1-9][0-9]{0,17}$' THEN s.v::bigint END) WHERE s.k=$1", [POINTER]);
+const selectCurrentVersion = (client: Pick<Pool,"query">) => client.query<{version:string|number}>("SELECT v.version FROM app_settings s JOIN app_billing_config_versions v ON v.version=(CASE WHEN s.v ~ '^[1-9][0-9]{0,17}$' THEN s.v::bigint END) WHERE s.k=$1", [POINTER]);
 /** Read-only surface for an already initialized catalogue. */
 export async function readPublishedBillingConfig(client:Pick<Pool,"query">):Promise<ConfigSnapshot>{
     const row=(await selectCurrent(client)).rows[0];
@@ -52,6 +53,11 @@ function validateWrite(id: string, actor: string, reason: string, version: numbe
 export function createConfigRuntime(deps: Deps): ConfigRuntime {
     // Frozen versions are append-only. The mutable current pointer stays fresh.
     const immutableVersions = new Map<number, Promise<ConfigSnapshot>>();
+    const rememberVersion = (version: number, pending: Promise<ConfigSnapshot>) => {
+        immutableVersions.delete(version);
+        immutableVersions.set(version, pending);
+        if (immutableVersions.size > 64) immutableVersions.delete(immutableVersions.keys().next().value!);
+    };
     const ensure = async () => { await deps.ensureSchema(); await ensureBillingSchema(deps.pool); };
     const locked = async <T>(run: (tx: PoolClient) => Promise<T>) => {
         const tx = await deps.pool.connect();
@@ -80,7 +86,7 @@ export function createConfigRuntime(deps: Deps): ConfigRuntime {
         const config = validateBillingConfig(input.config);
         const hash = fingerprint({ ...input, config, ...(restoreTarget === undefined ? {} : { restoreTarget }) });
         await ensure();
-        return locked(async (tx) => {
+        const result = await locked(async (tx) => {
             const previous = (await tx.query<Row>("SELECT * FROM app_billing_config_versions WHERE operation_id=$1", [input.id])).rows[0];
             if (previous) {
                 if (previous.actor !== input.actor || previous.request_fingerprint !== hash)
@@ -94,6 +100,8 @@ export function createConfigRuntime(deps: Deps): ConfigRuntime {
             if(input.expectedModelVersion!==undefined){const model=(await tx.query("SELECT active_version FROM app_model_config_state WHERE singleton=true FOR SHARE")).rows[0];if(Number(model?.active_version)!==input.expectedModelVersion)throw new BillingError("CONFIG_CONFLICT","模型配置已更新，请刷新后重新设置积分",409);}
             return insert(tx, input.id, hash, input.actor, input.reason, config);
         });
+        rememberVersion(result.version, Promise.resolve(result));
+        return structuredClone(result);
     };
     const initializeCurrent = async (tx: PoolClient) => {
         const row = (await selectCurrent(tx)).rows[0];
@@ -109,14 +117,32 @@ export function createConfigRuntime(deps: Deps): ConfigRuntime {
                 // Task transitions have already ensured schema before BEGIN.
                 // Never check out a second connection while retaining their first.
                 if (!tx) await ensure();
-                const found = (await selectCurrent(tx ?? deps.pool)).rows[0];
-                if (found)
-                    return snapshot(found);
+                const sql = tx ?? deps.pool;
+                const ptr = (await selectCurrentVersion(sql)).rows[0];
+                if (ptr) {
+                    const ver = Number(ptr.version);
+                    if (Number.isSafeInteger(ver) && ver >= 1) {
+                        const cached = immutableVersions.get(ver);
+                        if (cached) {
+                            rememberVersion(ver, cached);
+                            return structuredClone(await cached);
+                        }
+                    }
+                    const found = (await selectCurrent(sql)).rows[0];
+                    if (found) {
+                        const decoded = snapshot(found);
+                        // Only committed reads seed the shared immutable version cache.
+                        if (!tx) rememberVersion(decoded.version, Promise.resolve(decoded));
+                        return structuredClone(decoded);
+                    }
+                }
                 if (tx) {
                     await tx.query("SELECT pg_advisory_xact_lock(hashtext('naumi-billing-config'))");
                     return await initializeCurrent(tx);
                 }
-                return await locked(initializeCurrent);
+                const initialized = await locked(initializeCurrent);
+                rememberVersion(initialized.version, Promise.resolve(initialized));
+                return structuredClone(initialized);
             }
             catch {
                 throw new BillingError("CONFIG_UNAVAILABLE", "计费配置暂时不可用，请稍后重试", 503);
@@ -136,10 +162,9 @@ export function createConfigRuntime(deps: Deps): ConfigRuntime {
                     if (immutableVersions.get(version) === pending) immutableVersions.delete(version);
                     throw error;
                 });
-                immutableVersions.set(version, pending);
-                if (immutableVersions.size > 64) immutableVersions.delete(immutableVersions.keys().next().value!);
+                rememberVersion(version, pending);
             } else {
-                immutableVersions.delete(version); immutableVersions.set(version, pending);
+                rememberVersion(version, pending);
             }
             // Never expose the retained value to a caller's local mutations.
             return structuredClone(await pending);

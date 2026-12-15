@@ -106,12 +106,25 @@ export function localAdminOk(request: Request): boolean {
   return verifySessionToken(tok, Date.now());
 }
 
-export async function adminPasswordState(request: Request): Promise<{ configured: boolean; authenticated: boolean }> {
+const adminPasswordStateByRequest = new WeakMap<Request, Promise<{ configured: boolean; authenticated: boolean }>>();
+const requireAdminByRequest = new WeakMap<Request, Promise<boolean>>();
+const resolveUserEmailByRequest = new WeakMap<Request, Promise<string | null>>();
+
+export function adminPasswordState(request: Request): Promise<{ configured: boolean; authenticated: boolean }> {
+  const existing = adminPasswordStateByRequest.get(request);
+  if (existing) return existing;
   // An unavailable database must not downgrade password protection to an
   // email-only login. Let callers fail closed instead of treating errors as unset.
-  const hash = dbEnabled ? await getSetting(ADMIN_PW_HASH_SETTING) : null;
-  const token = readCookie(request, ADMIN_COOKIE);
-  return { configured: !!hash, authenticated: !!token && verifySessionToken(token, Date.now(), hash || undefined) };
+  const pending = (async () => {
+    const hash = dbEnabled ? await getSetting(ADMIN_PW_HASH_SETTING) : null;
+    const token = readCookie(request, ADMIN_COOKIE);
+    return { configured: !!hash, authenticated: !!token && verifySessionToken(token, Date.now(), hash || undefined) };
+  })();
+  adminPasswordStateByRequest.set(request, pending);
+  void pending.catch(() => {
+    if (adminPasswordStateByRequest.get(request) === pending) adminPasswordStateByRequest.delete(request);
+  });
+  return pending;
 }
 
 export async function authenticateAdminPassword(password: string, now = Date.now()): Promise<string | null> {
@@ -124,29 +137,39 @@ export async function authenticateAdminPassword(password: string, now = Date.now
 /**
  * 统一管理员校验:**本地会话 或 Supabase 管理员 token** 任一通过。
  * 所有 admin 接口用它替代裸 isAdminToken,兼容"官方云 Supabase"与"自托管本地口令"。
+ * 仅在单次 Request 生命周期内去重,绝不跨请求缓存。
  */
-export async function requireAdmin(request: Request): Promise<boolean> {
-  // Dedicated-site owners are enterprise administrators, never platform operators.
-  if (enterpriseSiteIdentity()) return false;
-  let access;
-  try { access = await adminPasswordState(request); } catch { return false; }
-  if (access.authenticated) return true;
-  if (access.configured) return false;
-  // 原生多用户:站长邮箱账号(app_users.role=admin)的会话也算管理员——
-  // 站长与官方站一致地用邮箱+密码从普通登录框登录,即拥有后台权限。
-  if (!supabaseEnabled) {
-    try {
-      const { activeNativeUserEmail } = await import("@/lib/native-auth");
-      const nu = await activeNativeUserEmail(request);
-      if (nu) {
-        const {getUserRole} = await import("@/lib/accounts/repository");
-        if ((await getUserRole(nu)) === "admin") return true;
+export function requireAdmin(request: Request): Promise<boolean> {
+  const existing = requireAdminByRequest.get(request);
+  if (existing) return existing;
+  const pending = (async () => {
+    // Dedicated-site owners are enterprise administrators, never platform operators.
+    if (enterpriseSiteIdentity()) return false;
+    let access;
+    try { access = await adminPasswordState(request); } catch { return false; }
+    if (access.authenticated) return true;
+    if (access.configured) return false;
+    // 原生多用户:站长邮箱账号(app_users.role=admin)的会话也算管理员——
+    // 站长与官方站一致地用邮箱+密码从普通登录框登录,即拥有后台权限。
+    if (!supabaseEnabled) {
+      try {
+        const { activeNativeUserEmail } = await import("@/lib/native-auth");
+        const nu = await activeNativeUserEmail(request);
+        if (nu) {
+          const {getUserRole} = await import("@/lib/accounts/repository");
+          if ((await getUserRole(nu)) === "admin") return true;
+        }
+      } catch {
+        /* 查失败按非管理员处理 */
       }
-    } catch {
-      /* 查失败按非管理员处理 */
     }
-  }
-  return isAdminToken(bearer(request));
+    return isAdminToken(bearer(request));
+  })();
+  requireAdminByRequest.set(request, pending);
+  void pending.catch(() => {
+    if (requireAdminByRequest.get(request) === pending) requireAdminByRequest.delete(request);
+  });
+  return pending;
 }
 
 /**
@@ -156,22 +179,32 @@ export async function requireAdmin(request: Request): Promise<boolean> {
  *      → 返回当前内部操作者邮箱,让生图 / 工具等对"登录后的站长"放行。
  *   3) 都不满足 → null(未登录,路由返回 401)。
  * 这样开源版单用户 = 站长用密码登录后即可正常使用所有功能;随便访问的人(无 cookie)仍被挡。
+ * 仅在单次 Request 生命周期内去重,绝不跨请求缓存。
  */
-export async function resolveUserEmail(
+export function resolveUserEmail(
   request: Request
 ): Promise<string | null> {
-  const tokenEmail = await emailFromToken(bearer(request));
-  if (tokenEmail) return tokenEmail;
-  if (!supabaseEnabled) {
-    // 原生多用户:已登录用户的会话 cookie。
-    const { activeNativeUserEmail } = await import("@/lib/native-auth");
-    const nu = await activeNativeUserEmail(request);
-    if (nu) return nu;
-    // 单用户:登录后的站长(admin cookie)。
-    if (readCookie(request, ADMIN_COOKIE) && (await adminPasswordState(request)).authenticated) {
-      const {getLocalOperatorEmail} = await import("@/lib/accounts/repository");
-      return getLocalOperatorEmail();
+  const existing = resolveUserEmailByRequest.get(request);
+  if (existing) return existing;
+  const pending = (async () => {
+    const tokenEmail = await emailFromToken(bearer(request));
+    if (tokenEmail) return tokenEmail;
+    if (!supabaseEnabled) {
+      // 原生多用户:已登录用户的会话 cookie。
+      const { activeNativeUserEmail } = await import("@/lib/native-auth");
+      const nu = await activeNativeUserEmail(request);
+      if (nu) return nu;
+      // 单用户:登录后的站长(admin cookie)。
+      if (readCookie(request, ADMIN_COOKIE) && (await adminPasswordState(request)).authenticated) {
+        const {getLocalOperatorEmail} = await import("@/lib/accounts/repository");
+        return getLocalOperatorEmail();
+      }
     }
-  }
-  return null;
+    return null;
+  })();
+  resolveUserEmailByRequest.set(request, pending);
+  void pending.catch(() => {
+    if (resolveUserEmailByRequest.get(request) === pending) resolveUserEmailByRequest.delete(request);
+  });
+  return pending;
 }

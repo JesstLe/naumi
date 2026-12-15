@@ -544,15 +544,28 @@ export async function getPaymentSettings(): Promise<PaymentSettings> {
   let wxpayAppid = (process.env.WXPAY_APPID ?? "").trim();
   if (dbEnabled) {
     const {getBillingRuntime} = await import("@/lib/billing/runtime");
-    payEnabled = (await (await getBillingRuntime()).config.current()).config.switches.recharge;
-    const aAppid = await getSetting(ALIPAY_APPID);
-    const aPrivEnc = await getSetting(ALIPAY_PRIVATE_KEY_ENC);
-    const aPub = await getSetting(ALIPAY_PUBLIC_KEY);
-    const wMch = await getSetting(WXPAY_MCHID);
-    const wApiEnc = await getSetting(WXPAY_APIV3_ENC);
-    const wCertEnc = await getSetting(WXPAY_CERT_ENC);
-    const wSerial = await getSetting(WXPAY_CERT_SERIAL);
-    const wAppid = await getSetting(WXPAY_APPID);
+    const [billingSnap, settings] = await Promise.all([
+      getBillingRuntime().then(rt => rt.config.current()),
+      getSettings([
+        ALIPAY_APPID,
+        ALIPAY_PRIVATE_KEY_ENC,
+        ALIPAY_PUBLIC_KEY,
+        WXPAY_MCHID,
+        WXPAY_APIV3_ENC,
+        WXPAY_CERT_ENC,
+        WXPAY_CERT_SERIAL,
+        WXPAY_APPID,
+      ]),
+    ]);
+    payEnabled = billingSnap.config.switches.recharge;
+    const aAppid = settings[ALIPAY_APPID];
+    const aPrivEnc = settings[ALIPAY_PRIVATE_KEY_ENC];
+    const aPub = settings[ALIPAY_PUBLIC_KEY];
+    const wMch = settings[WXPAY_MCHID];
+    const wApiEnc = settings[WXPAY_APIV3_ENC];
+    const wCertEnc = settings[WXPAY_CERT_ENC];
+    const wSerial = settings[WXPAY_CERT_SERIAL];
+    const wAppid = settings[WXPAY_APPID];
     // pay_enabled:DB 显式存了 "1"/"0" 时以 DB 为准,否则按默认兜底。
     if (aAppid) alipayAppid = aAppid;
     const aPriv = aPrivEnc ? decryptAtRest(aPrivEnc) : null;

@@ -105,12 +105,23 @@ export function nativeUserEmail(request: Request): string | null {
   return verifyUserSession(tok, Date.now());
 }
 
-/** Database enforcement keeps existing cookies from bypassing bans/password resets. */
-export async function activeNativeUserEmail(request: Request): Promise<string | null> {
+const activeNativeEmailByRequest = new WeakMap<Request, Promise<string | null>>();
+
+/** Database enforcement keeps existing cookies from bypassing bans/password resets.
+ * Memoized strictly per Request instance (never across requests) so middleware,
+ * billing, BI and route handlers do not query app_users multiple times for one HTTP call. */
+export function activeNativeUserEmail(request: Request): Promise<string | null> {
+  const existing = activeNativeEmailByRequest.get(request);
+  if (existing) return existing;
   const email = nativeUserEmail(request);
-  if (!email) return null;
+  if (!email) return Promise.resolve(null);
   const issuedAt = Number(readCookie(request, USER_COOKIE)?.split(".")[1]) - USER_TTL_MS;
-  return activeNativeAccountEmail(email,issuedAt);
+  const pending = activeNativeAccountEmail(email, issuedAt);
+  activeNativeEmailByRequest.set(request, pending);
+  void pending.catch(() => {
+    if (activeNativeEmailByRequest.get(request) === pending) activeNativeEmailByRequest.delete(request);
+  });
+  return pending;
 }
 
 /** Account eligibility for an already-authenticated in-process actor; not a login endpoint. */

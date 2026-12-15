@@ -15,6 +15,26 @@ import { supplierCostFetch } from "../supplier-cost/collect";
 import {noteImageSupplierDispatch} from "../image-gateway";
 import type { ModelExecutionScope } from "./context";
 
+const proxyAgentPool = new Map<string, HttpsProxyAgent<string>>();
+function getPooledProxyAgent(proxy: URL): HttpsProxyAgent<string> {
+  const key = proxy.href;
+  let agent = proxyAgentPool.get(key);
+  if (agent) {
+    proxyAgentPool.delete(key);
+    proxyAgentPool.set(key, agent);
+    return agent;
+  }
+  agent = new HttpsProxyAgent(proxy, { keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+  proxyAgentPool.set(key, agent);
+  if (proxyAgentPool.size > 16) {
+    const oldestKey = proxyAgentPool.keys().next().value!;
+    const evicted = proxyAgentPool.get(oldestKey);
+    proxyAgentPool.delete(oldestKey);
+    evicted?.destroy();
+  }
+  return agent;
+}
+
 /** Pins validated DNS answers for the actual connection; redirects never carry supplier credentials. */
 export function modelEndpointFetch(baseUrl: string, options: ValidationOptions = {}, provider?: { providerId: string; maxConcurrent?: number; timeoutMs: number; apiKey?: string; wireModel?: string; protocol?: string; credentialRef?: string; costScope?: ModelExecutionScope; costDisabled?: boolean; actor?:{userEmail:string;feature:string} }, responsePolicy?:{redirectResponse?:boolean}): typeof fetch {
   const base = new URL(validateModelEndpoint(baseUrl, options));
@@ -25,7 +45,7 @@ export function modelEndpointFetch(baseUrl: string, options: ValidationOptions =
   if (base.protocol === "https:" && proxyOrigins.includes(base.origin) && process.env.MODEL_CONFIG_PROXY_URL) {
     const proxy = new URL(process.env.MODEL_CONFIG_PROXY_URL);
     if (!["http:", "https:"].includes(proxy.protocol) || proxy.search || proxy.hash || modelMetadataHost(proxy.hostname)) throw new ModelConfigError("INVALID_ENDPOINT", "服务端模型代理配置无效");
-    proxyAgent = new HttpsProxyAgent(proxy);
+    proxyAgent = getPooledProxyAgent(proxy);
   }
   const transport: typeof fetch = async (input, init) => {
     const request = new Request(input, init);

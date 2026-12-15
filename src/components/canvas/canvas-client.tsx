@@ -2627,6 +2627,39 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     };
   }, [ready, user, browsing]);
 
+  const nodeContextHandlersRef = useRef({
+    onPendUpload,
+    onPendRemove,
+    removeTextNode,
+    showCopyTip,
+    changeTextNodeContent,
+    commitTextNodeContent,
+    resizeTextNode,
+    toggleTextNodeExpand,
+  });
+  nodeContextHandlersRef.current = {
+    onPendUpload,
+    onPendRemove,
+    removeTextNode,
+    showCopyTip,
+    changeTextNodeContent,
+    commitTextNodeContent,
+    resizeTextNode,
+    toggleTextNodeExpand,
+  };
+  const pendContextValue = useMemo(() => ({
+    onUpload: (id: string) => nodeContextHandlersRef.current.onPendUpload(id),
+    onRemove: (id: string) => nodeContextHandlersRef.current.onPendRemove(id),
+  }), []);
+  const textNodeContextValue = useMemo(() => ({
+    onRemove: (id: string) => void nodeContextHandlersRef.current.removeTextNode(id),
+    onCopy: (value: string) => void copyText(value).then((ok) => ok && nodeContextHandlersRef.current.showCopyTip()),
+    onContentChange: (id: string, content: string) => nodeContextHandlersRef.current.changeTextNodeContent(id, content),
+    onContentCommit: (id: string, content: string, initialContent?: string) => nodeContextHandlersRef.current.commitTextNodeContent(id, content, initialContent),
+    onResize: (id: string, bounds: { x: number; y: number; width: number; height: number }) => nodeContextHandlersRef.current.resizeTextNode(id, bounds),
+    onToggleExpand: (id: string) => nodeContextHandlersRef.current.toggleTextNodeExpand(id),
+  }), []);
+
   if (!ready) {
     return (
       <div className="container py-20 text-sm text-muted-foreground">
@@ -2686,17 +2719,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const recoveryCurrent=()=>recoveryAccount===canvasAccountRef.current&&recoveryEpoch===canvasContextEpochRef.current&&recoveryScope.workspace===currentWorkspace()&&recoveryScope.project===(activeProjectRef.current?.key||"workspace");
   return (
     <SurfaceAppearanceProvider value={lightCanvas ? "light" : "dark"}>
-    <PendContext.Provider value={{ onUpload: onPendUpload, onRemove: onPendRemove }}>
-    <TextNodeContext.Provider
-      value={{
-        onRemove: (id) => void removeTextNode(id),
-        onCopy: (value) => void copyText(value).then((ok) => ok && showCopyTip()),
-        onContentChange: changeTextNodeContent,
-        onContentCommit: commitTextNodeContent,
-        onResize: resizeTextNode,
-        onToggleExpand: toggleTextNodeExpand,
-      }}
-    >
+    <PendContext.Provider value={pendContextValue}>
+    <TextNodeContext.Provider value={textNodeContextValue}>
     <div className={cn(
       "flex h-dvh min-h-[100svh] flex-col overflow-hidden bg-background text-foreground",
       lightCanvas ? "canvas-ui-light" : "dark canvas-ui-dark"
