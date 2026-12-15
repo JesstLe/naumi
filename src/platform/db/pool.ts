@@ -72,6 +72,9 @@ function pool(kind: 'business' | 'tick'): Pool {
       } : {
         // Native pg checkout removes timed-out waiters; never replay a tx.
         connectionTimeoutMillis:12000,
+        // Guardrail against leaked/stuck idle-in-transaction sessions starving the pool
+        // (active running queries are unaffected; overridable via NAUMI_DB_IDLE_IN_TX_MS).
+        idle_in_transaction_session_timeout: positiveInteger(process.env, 'NAUMI_DB_IDLE_IN_TX_MS', 60000),
       }),
     });
     if (kind === 'tick') {

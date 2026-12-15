@@ -1,7 +1,6 @@
 "use client";
 import {CANVAS_TEXT_RESULT_LIMIT} from "@/lib/canvas/text-output-policy";
 import {REMOVE_BACKGROUND_PROMPT} from "@/lib/imagegen/background-removal";
-import {SharedAssetLibrary} from "@/components/shared-assets/shared-asset-library";
 import {CanvasCollaborationActions} from "@/components/collaboration/collaboration-entry";
 import {useCollaboration} from "@/components/collaboration/collaboration-context";
 import {useImagePromptSync} from "./use-image-prompt-sync";
@@ -151,7 +150,7 @@ import {appendCanvasImageReferences,type CanvasImageGenerationOptions} from "@/l
 import {generateCanvasVideo} from "@/lib/video/canvas-submission";
 import {videoResultComposerNode} from "@/lib/canvas/video-result-composer";
 import {readVideoReceipt,clearVideoReceipt} from "@/lib/video/canvas-receipts";
-import {VideoSettingsDialog,type VideoNodeDraft} from "./video/settings-dialog";
+import type { VideoNodeDraft } from "./video/settings-dialog";
 import {StoryboardPanel} from "./video/storyboard-panel";
 import {storyboardPlanningRequest} from "@/lib/video/storyboard-client";
 import {VideoNodeToolbar} from "./video/node-toolbar";
@@ -161,11 +160,10 @@ import {useVideoNodes} from "./video/use-video-nodes";
 import {useDirectorNodes,DirectorClientError} from "./director/use-director-nodes";
 import {useVideoTasks} from "./video/use-video-tasks";
 import { type VideoPlayerAction } from "./video/player";
-import {MediaActionsDialog,type MediaInputChoice} from "./video/media-actions";
+import type { MediaInputChoice } from "./video/media-actions";
 import {useMediaJobs} from "./video/use-media-jobs";
 import {videoHistoryDraft} from "@/lib/video/client-history";
 import {useVideoAssets,VideoAssetImportError} from "./video/use-video-assets";
-import {VideoHistoryPicker} from "./video/history-picker";
 import type {CanvasVideoNode} from "@/lib/canvas/video-node-schema";
 import { videoNodeCreationDefaults, type VideoInputChoice } from "@/lib/video/client-settings";
 
@@ -192,7 +190,6 @@ import {useCanvasKeyboard} from "./use-canvas-keyboard";
 import type {CanvasKeyboardAction} from "@/lib/canvas/keyboard-command";
 import { shouldVirtualizeCanvas } from '@/lib/canvas/virtualization';
 import { CanvasActionMenu, CanvasActionPanel } from "./canvas-action-menu";
-import { CanvasHelpDialog } from "./canvas-help-dialog";
 import { ContextMenuSurface, ContextMenuSubmenu, ContextMenuItem as Item } from "./context-menu-surface";
 import { selectionRunTargets } from "@/lib/canvas/selection-run";
 import { BatchSelectionToolbar } from "./batch-selection-toolbar";
@@ -204,7 +201,6 @@ import {useCanvasLocalImageEdits} from "./use-canvas-local-image-edits";
 import {canvasImageToolState} from "@/lib/canvas/image-tool-state";
 import {useCanvasStitch} from "./use-canvas-stitch";
 import type {CanvasLocalImageEditPorts} from "@/lib/canvas/local-image-edits";
-import { CanvasAssistantPanel } from "./canvas-assistant-panel";
 import { useWorkflowPaste } from "./use-workflow-paste";
 import type { ImportedManifest } from "@/lib/canvas/workflow-clipboard";
 import { CanvasAgentToggle } from "./canvas-agent-toggle";
@@ -258,6 +254,12 @@ const PsdNodeEditor = dynamic(() => import("./psd-node-editor").then(module => m
 const NodePropertiesPanel = dynamic(() => import("./node-properties-panel").then(module => module.NodePropertiesPanel), { ssr: false, loading: panelLoading });
 const AnnotateEditorModal = dynamic(() => import("./annotate-editor").then(module => module.AnnotateEditorModal), { ssr: false, loading: panelLoading });
 const CanvasComfyDialog = dynamic(() => import("./canvas-comfy-dialog").then(module => module.CanvasComfyDialog), { ssr: false, loading: panelLoading });
+const SharedAssetLibrary = dynamic(() => import("@/components/shared-assets/shared-asset-library").then(module => module.SharedAssetLibrary), { ssr: false, loading: panelLoading });
+const CanvasAssistantPanel = dynamic(() => import("./canvas-assistant-panel").then(module => module.CanvasAssistantPanel), { ssr: false, loading: panelLoading });
+const VideoSettingsDialog = dynamic(() => import("./video/settings-dialog").then(module => module.VideoSettingsDialog), { ssr: false, loading: panelLoading });
+const MediaActionsDialog = dynamic(() => import("./video/media-actions").then(module => module.MediaActionsDialog), { ssr: false, loading: panelLoading });
+const VideoHistoryPicker = dynamic(() => import("./video/history-picker").then(module => module.VideoHistoryPicker), { ssr: false, loading: panelLoading });
+const CanvasHelpDialog = dynamic(() => import("./canvas-help-dialog").then(module => module.CanvasHelpDialog), { ssr: false, loading: panelLoading });
 import { usePaymentConfig } from "@/lib/payment-context";
 import { useRecharge } from "@/lib/recharge-modal-context";
 import {
@@ -2627,6 +2629,39 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     };
   }, [ready, user, browsing]);
 
+  const nodeContextHandlersRef = useRef({
+    onPendUpload,
+    onPendRemove,
+    removeTextNode,
+    showCopyTip,
+    changeTextNodeContent,
+    commitTextNodeContent,
+    resizeTextNode,
+    toggleTextNodeExpand,
+  });
+  nodeContextHandlersRef.current = {
+    onPendUpload,
+    onPendRemove,
+    removeTextNode,
+    showCopyTip,
+    changeTextNodeContent,
+    commitTextNodeContent,
+    resizeTextNode,
+    toggleTextNodeExpand,
+  };
+  const pendContextValue = useMemo(() => ({
+    onUpload: (id: string) => nodeContextHandlersRef.current.onPendUpload(id),
+    onRemove: (id: string) => nodeContextHandlersRef.current.onPendRemove(id),
+  }), []);
+  const textNodeContextValue = useMemo(() => ({
+    onRemove: (id: string) => void nodeContextHandlersRef.current.removeTextNode(id),
+    onCopy: (value: string) => void copyText(value).then((ok) => ok && nodeContextHandlersRef.current.showCopyTip()),
+    onContentChange: (id: string, content: string) => nodeContextHandlersRef.current.changeTextNodeContent(id, content),
+    onContentCommit: (id: string, content: string, initialContent?: string) => nodeContextHandlersRef.current.commitTextNodeContent(id, content, initialContent),
+    onResize: (id: string, bounds: { x: number; y: number; width: number; height: number }) => nodeContextHandlersRef.current.resizeTextNode(id, bounds),
+    onToggleExpand: (id: string) => nodeContextHandlersRef.current.toggleTextNodeExpand(id),
+  }), []);
+
   if (!ready) {
     return (
       <div className="container py-20 text-sm text-muted-foreground">
@@ -2686,17 +2721,8 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const recoveryCurrent=()=>recoveryAccount===canvasAccountRef.current&&recoveryEpoch===canvasContextEpochRef.current&&recoveryScope.workspace===currentWorkspace()&&recoveryScope.project===(activeProjectRef.current?.key||"workspace");
   return (
     <SurfaceAppearanceProvider value={lightCanvas ? "light" : "dark"}>
-    <PendContext.Provider value={{ onUpload: onPendUpload, onRemove: onPendRemove }}>
-    <TextNodeContext.Provider
-      value={{
-        onRemove: (id) => void removeTextNode(id),
-        onCopy: (value) => void copyText(value).then((ok) => ok && showCopyTip()),
-        onContentChange: changeTextNodeContent,
-        onContentCommit: commitTextNodeContent,
-        onResize: resizeTextNode,
-        onToggleExpand: toggleTextNodeExpand,
-      }}
-    >
+    <PendContext.Provider value={pendContextValue}>
+    <TextNodeContext.Provider value={textNodeContextValue}>
     <div className={cn(
       "flex h-dvh min-h-[100svh] flex-col overflow-hidden bg-background text-foreground",
       lightCanvas ? "canvas-ui-light" : "dark canvas-ui-dark"
@@ -4202,7 +4228,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
         <input ref={replaceInputRef} data-testid="canvas-replace-image-input" type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
           onChange={event=>{const file=event.currentTarget.files?.[0];event.currentTarget.value="";if(file)void localEdits.replace(file);}} />
         {/* 助手作为画布的并列侧栏：桌面让出空间，窄屏浮层；OCR仍互斥。 */}
-        {!browsing && !readOnly && canFeature("agent") && (() => {
+        {assistantVisible && !browsing && !readOnly && canFeature("agent") && (() => {
           const anchor = active?.members.find(artwork => artwork.id === assistantArtworkId);
           return <CanvasAssistantPanel open={assistantVisible} focusInput={assistantFocusInput} contextReady={true} modelControl={<TextModelSelect feature="canvas.assistant" compact composer dark={!lightCanvas} />} key={`assistant:${activeKey || "empty"}`} historyScopeKey={activeKey||"workspace"} light={lightCanvas} anchorTitle={anchor?.title || (locale==="en"?"Text conversation":"文本对话")}
             contextImages={currentAssistantReferences().map(artwork => ({ id: artwork.id, title: artwork.title, image: cdnUrl(artwork.image) }))}

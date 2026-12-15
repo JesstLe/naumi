@@ -15,6 +15,8 @@ import {teamArtwork,teamArtworkPreviewSources} from '@/lib/teams/server';
 import {enterpriseAuthorize} from '@/lib/enterprise/access';
 import {enterpriseArtwork,enterpriseArtworkPreviewSources} from '@/lib/enterprise/server';
 import {resolveMediaRepresentation} from '@/lib/media/representation';
+import {signMediaTicket} from '@/lib/media/signed-token';
+import {nativeUserEmail} from '@/lib/native-session-token';
 
 const headers = {'cache-control':'private, no-store', vary:'Cookie, Authorization', 'x-content-type-options':'nosniff'};
 const mime: Record<string,string> = {png:'image/png', jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',avif:'image/avif',gif:'image/gif'};
@@ -109,6 +111,8 @@ export async function imageCacheManifest(request:Request,publicOnly:boolean){
     const assets=await getMediaAssets([...sources.values()].filter(s=>!s.startsWith('/api/')).map(s=>decodeURIComponent(new URL(s,origin).pathname.slice(7))),signal);
     const variants=await getMediaAssets([...assets.values()].flatMap(a=>[a.thumbnail_key,a.preview_key].filter((k):k is string=>!!k)),signal);
     const previewVersion=publicOnly?new Map<string,string>():await previewVersions(request,sources,origin);
+    const nativeCookieEmail = privateMedia && !publicOnly ? nativeUserEmail(request)?.trim().toLowerCase() || null : null;
+    const canIssueTicket = Boolean(nativeCookieEmail && nativeCookieEmail === account.toLowerCase());
     // Bounded batches, no unbounded parallel object reads or model calls.
     for(const raw of requested) {
       signal.throwIfAborted();
@@ -134,13 +138,23 @@ export async function imageCacheManifest(request:Request,publicOnly:boolean){
       if(!contentType || !/^image\/(png|jpeg|webp|avif|gif)$/.test(contentType))continue;
       let version=asset?.sha256,bytes=Number(asset?.bytes);
       let fetchUrl=source;
-      if(asset?.remote_ready && storageDriver!=='local') { if(remoteMediaAccess==='redirect') fetchUrl=await presignStoredObject('GET',resolved,300); else fetchUrl+=(fetchUrl.includes('?')?'&':'?')+'cacheVersion='+encodeURIComponent(version!); }
+      let redirected=false;
+      if(asset?.remote_ready && storageDriver!=='local') {
+        if(remoteMediaAccess==='redirect') { fetchUrl=await presignStoredObject('GET',resolved,300); redirected=true; }
+        else fetchUrl+=(fetchUrl.includes('?')?'&':'?')+'cacheVersion='+encodeURIComponent(version!);
+      }
       else {
         const base=path.resolve(MEDIA_DIR),full=path.resolve(base,resolved);
         if(!full.startsWith(base+path.sep))continue;
         try {const file=await stat(full);if(!file.isFile())continue;bytes=file.size;version=`local:${file.size}:${file.mtimeMs}`;fetchUrl+=(fetchUrl.includes('?')?'&':'?')+'cacheVersion='+encodeURIComponent(version);}catch{continue;}
       }
       if(!version || !Number.isSafeInteger(bytes)||bytes<=0)continue;
+      if(canIssueTicket && !redirected) {
+        try {
+          const ticket=signMediaTicket({a:account,k:key,v:variant||undefined,r:resolved,ct:asset?.content_type,rr:!!asset?.remote_ready});
+          fetchUrl+=(fetchUrl.includes('?')?'&':'?')+'mt='+encodeURIComponent(ticket);
+        } catch { /* fallback to standard live auth when secret is unavailable */ }
+      }
       results[raw]={account,source,version,fetchUrl,bytes,contentType};
     }
     signal.throwIfAborted();return Response.json({account,results},{headers});

@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -13,6 +14,7 @@ import { BRAND } from "@/lib/brand";
 import { supabaseEnabled } from "@/lib/auth-mode";
 import { activateBrowserData, invalidateBrowserData, installBrowserDataObserver } from "@/lib/browser-data-cache";
 import { activateBrowserImages, clearBrowserImages, configureBrowserImageCache } from "@/lib/browser-image-cache";
+import { fetchPublicConfig, invalidatePublicConfigCache } from "@/lib/client-config-fetch";
 import { authHeader } from "@/lib/supabase";
 import { activateFeatureCatalogIdentity } from "@/lib/model-config/feature-catalog-browser";
 
@@ -157,7 +159,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [persist]);
 
   useEffect(() => {
-    const clear = () => { identityEpoch.current++; clearBrowserImages(); persist(null); };
+    const clear = () => { identityEpoch.current++; invalidatePublicConfigCache(); clearBrowserImages(); persist(null); };
     window.addEventListener("naumi:cache-session-ended", clear);
     return () => window.removeEventListener("naumi:cache-session-ended", clear);
   }, [persist]);
@@ -203,7 +205,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
-        const cfg = await fetch("/api/config").then((r) => r.json());
+        const headers = await authHeader();
+        const configPromise = fetchPublicConfig({ headers });
+        // In non-Supabase modes, prefetch /api/auth/session in parallel with /api/config
+        // to eliminate one full serial RTT on every page load.
+        const sessionPromise = !supabaseEnabled
+          ? fetch("/api/auth/session", { cache: "no-store" })
+              .then((r) => (r.ok ? r.json() : { user: null }))
+              .catch(() => null)
+          : null;
+        const cfg = await configPromise;
         if(current() && typeof cfg?.db==='boolean')configureBrowserImageCache(cfg.db);
         if (current() && cfg?.db) {
           serverRef.current = true;
@@ -214,11 +225,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           multiUserRef.current = true;
           setMultiUser(true);
           try {
-            const s = await fetch("/api/auth/session", { cache: "no-store" }).then((r) => r.ok ? r.json() : { user: null });
-            if (current()) {
+            const s = sessionPromise
+              ? await sessionPromise
+              : await fetch("/api/auth/session", { cache: "no-store" }).then((r) => r.ok ? r.json() : { user: null });
+            if (current() && s !== null) {
               if (s?.user) verifiedPersist(s.user as SessionUser);
               else {
                 // 会话无效 → 清掉可能残留的本地态
+                invalidatePublicConfigCache();
                 activateBrowserData(null); activateBrowserImages(null);
                 activateFeatureCatalogIdentity(null, true);
                 setUser(null);
@@ -237,8 +251,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // 不依赖 localStorage —— 覆盖「只从 /admin 登录、主站 auth-context 未 signIn」
           // 的情况(否则主站 user=null,作品/历史全拉不出)。
           try {
-            const s = await fetch("/api/auth/session", { cache: "no-store" }).then((r) => r.ok ? r.json() : { user: null });
-            if (current()) {
+            const s = sessionPromise
+              ? await sessionPromise
+              : await fetch("/api/auth/session", { cache: "no-store" }).then((r) => r.ok ? r.json() : { user: null });
+            if (current() && s !== null) {
               if (s?.user) {
                 verifiedPersist(s.user as SessionUser);
               } else if (lastEmail) {
@@ -277,6 +293,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const startSession = useCallback(
     (name: string, email: string) => {
       const requestEpoch = ++identityEpoch.current;
+      invalidatePublicConfigCache();
       activateBrowserData(null); activateBrowserImages(null);
       activateFeatureCatalogIdentity(null, true);
       setReady(true);
@@ -311,6 +328,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     (identity: Identity | null) => {
       if (!identity || !identity.email) {
         identityEpoch.current++;
+        invalidatePublicConfigCache();
         activateBrowserData(null); activateBrowserImages(null);
         activateFeatureCatalogIdentity(null, true);
         setUser(null);
@@ -328,6 +346,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signOut = useCallback(() => {
+    invalidatePublicConfigCache();
     activateFeatureCatalogIdentity(null, true);
     clearBrowserImages();
     identityEpoch.current++;
@@ -408,24 +427,41 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const remaining = user ? user.creditsTotal - user.creditsUsed : 0;
 
+  const contextValue = useMemo(
+    () => ({
+      user,
+      ready,
+      remaining,
+      persistMode,
+      multiUser,
+      signUp,
+      signIn,
+      signOut,
+      changePlan,
+      consumeCredits,
+      applyServerUser,
+      syncIdentity,
+      bindSignOut,
+    }),
+    [
+      user,
+      ready,
+      remaining,
+      persistMode,
+      multiUser,
+      signUp,
+      signIn,
+      signOut,
+      changePlan,
+      consumeCredits,
+      applyServerUser,
+      syncIdentity,
+      bindSignOut,
+    ]
+  );
+
   return (
-    <AuthContext.Provider
-      value={{
-        user,
-        ready,
-        remaining,
-        persistMode,
-        multiUser,
-        signUp,
-        signIn,
-        signOut,
-        changePlan,
-        consumeCredits,
-        applyServerUser,
-        syncIdentity,
-        bindSignOut,
-      }}
-    >
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

@@ -102,7 +102,11 @@ export function apimartImagesFetch(scope: ModelExecutionScope, options: Validati
     const attemptId=createHash("sha256").update(p?`apimart-preset:${scope.frozen.modelVersion}:${unit}`:JSON.stringify(["apimart-images-v1",scope.frozen.modelVersion,scope.frozen.publicModelId,c.providerId,c.wireModel,unit])).digest("hex");
     const procurement=p?p.prices.find(v=>v.quality===params.effective.quality&&v.resolution===params.effective.resolution)?.procurement:scope.procurement;
     const row=await ledger.begin({...context,attemptId,accountId,providerId:c.providerId,model:c.wireModel,procurement,fx:p?.fx?{currency:"USD",...p.fx}:null});
-    const requestHash=createHash("sha256").update(JSON.stringify({model:c.wireModel,version:p?p.versionParameter:scope.parameterMap.version,params,n,prompt:body.prompt,images:await Promise.all(files.map(async f=>createHash("sha256").update(Buffer.from(await f.arrayBuffer())).digest("hex"))),mask:mask?createHash("sha256").update(Buffer.from(await mask.arrayBuffer())).digest("hex"):null})).digest("hex");
+    const [fileBuffers, maskBuffer] = await Promise.all([
+      Promise.all(files.map(async f => Buffer.from(await f.arrayBuffer()))),
+      mask ? mask.arrayBuffer().then(ab => Buffer.from(ab)) : Promise.resolve(null),
+    ]);
+    const requestHash=createHash("sha256").update(JSON.stringify({model:c.wireModel,version:p?p.versionParameter:scope.parameterMap.version,params,n,prompt:body.prompt,images:fileBuffers.map(buf=>createHash("sha256").update(buf).digest("hex")),mask:maskBuffer?createHash("sha256").update(maskBuffer).digest("hex"):null})).digest("hex");
     // Claim the only paid POST with a persisted marker. A crashed marker without
     // task ID is unknown, never a license to submit again (even after key expiry).
     // Pin the channel before uploads/marker, including competing family selections.
@@ -121,10 +125,33 @@ export function apimartImagesFetch(scope: ModelExecutionScope, options: Validati
     let adapterStage="upload";
     try {
       if(!taskId) {
-        const image_urls:string[]=[];
-        for(const file of files){const form=new FormData();form.set("file",file);const upload=await json("/v1/uploads/images",{method:"POST",body:form,signal:request.signal});if(typeof upload.url!=="string"||!/^https:\/\//.test(upload.url))throw new Error("APIMart upload receipt missing URL");image_urls.push(upload.url);}
+        const image_urls:string[]=new Array(files.length);
+        const uploadConcurrency=Math.min(4,files.length);
+        if(uploadConcurrency>0){
+          const uploadAbort=new AbortController();
+          const uploadSignal=AbortSignal.any([request.signal,uploadAbort.signal]);
+          let nextUpload=0;
+          try{
+            await Promise.all(Array.from({length:uploadConcurrency},async()=>{
+              while(nextUpload<files.length&&!uploadSignal.aborted){
+                const idx=nextUpload++;
+                const form=new FormData();form.set("file",files[idx]);
+                try{
+                  const upload=await json("/v1/uploads/images",{method:"POST",body:form,signal:uploadSignal});
+                  if(typeof upload.url!=="string"||!/^https:\/\//.test(upload.url))throw new Error("APIMart upload receipt missing URL");
+                  image_urls[idx]=upload.url;
+                }catch(error){
+                  uploadAbort.abort();
+                  throw error;
+                }
+              }
+            }));
+          }finally{
+            uploadAbort.abort();
+          }
+        }
         let mask_url:string|undefined;
-        if(mask)mask_url=`data:image/png;base64,${Buffer.from(await mask.arrayBuffer()).toString("base64")}`;
+        if(maskBuffer)mask_url=`data:image/png;base64,${maskBuffer.toString("base64")}`;
         // Generic async channels send only configured fields. Gemini uses this
         // field as response transport (url), not the locally exported PNG format.
         // Keep the historical GPT preset's explicit contract and administrator maps.
@@ -191,29 +218,43 @@ export function apimartImagesFetch(scope: ModelExecutionScope, options: Validati
           const urls=raw.data?.result?.images?.flatMap((g:any)=>Array.isArray(g.url)?g.url:[])||[];
           if(!urls.length)throw new Error("APIMart returned no images");
           if(urls.length!==n)deliveryNotices.push("output-count-differs");
-          const data=[],actualDimensions:{width?:number;height?:number}[]=[];
-          for(const url of urls.slice(0,n)) {
-           try{
-            adapterStage="download";
-            const parsed=new URL(url);
-            if(parsed.protocol!=="https:"&&!options.trustedOrigins?.includes(parsed.origin))throw new Error("untrusted image protocol");
-            const fetchMedia=overrides?.media||modelEndpointFetch(parsed.origin,options);
-            let bytes:Buffer|undefined;
-            for(let attempt=0;attempt<2;attempt++)try{
-              const response=await fetchMedia(url,{signal:AbortSignal.any([request.signal,AbortSignal.timeout(30000)]),redirect:"error",cache:"no-store"});
-              if(!response.ok){await response.body?.cancel();throw new Error("APIMart image download failed");}
-              bytes=Buffer.from(await readBoundedBytes(response,32*1024*1024));break;
-            }catch(error){if(attempt===1||request.signal.aborted)throw error;}
-            if(!bytes)throw new Error("APIMart image download empty");
-            await sharp(bytes,{failOn:"error",limitInputPixels:100_000_000}).resize(1,1).raw().toBuffer();
-            const meta=await sharp(bytes).metadata();
-            const expected=p?(params.nativeRatio&&params.nativeResolution?p.outputDimensions?.[`${requested.resolution}:${requested.ratio}`]:undefined)
-              : "expectedPixels" in params ? params.expectedPixels : undefined;
-            if(expected&&(meta.width!==expected.width||meta.height!==expected.height))
-              deliveryNotices.push("actual-pixels-differ");
-            actualDimensions.push({width:meta.width,height:meta.height});
-            data.push({b64_json:bytes.toString("base64")});
-           }catch(error){if(request.signal.aborted)throw error;deliveryNotices.push("output-download-incomplete");}
+          const targetUrls=urls.slice(0,n);
+          const expected=p?(params.nativeRatio&&params.nativeResolution?p.outputDimensions?.[`${requested.resolution}:${requested.ratio}`]:undefined)
+            : "expectedPixels" in params ? params.expectedPixels : undefined;
+          type DownloadOutcome={item:{b64_json:string};dims:{width?:number;height?:number};notices:string[]}|null;
+          const outcomes:DownloadOutcome[]=new Array(targetUrls.length).fill(null);
+          const downloadConcurrency=Math.min(4,targetUrls.length);
+          let nextDownload=0;
+          adapterStage="download";
+          await Promise.all(Array.from({length:downloadConcurrency},async()=>{
+            while(nextDownload<targetUrls.length){
+              const idx=nextDownload++;
+              const url=targetUrls[idx];
+              try{
+                const parsed=new URL(url);
+                if(parsed.protocol!=="https:"&&!options.trustedOrigins?.includes(parsed.origin))throw new Error("untrusted image protocol");
+                const fetchMedia=overrides?.media||modelEndpointFetch(parsed.origin,options);
+                let bytes:Buffer|undefined;
+                for(let attempt=0;attempt<2;attempt++)try{
+                  const response=await fetchMedia(url,{signal:AbortSignal.any([request.signal,AbortSignal.timeout(30000)]),redirect:"error",cache:"no-store"});
+                  if(!response.ok){await response.body?.cancel();throw new Error("APIMart image download failed");}
+                  bytes=Buffer.from(await readBoundedBytes(response,32*1024*1024));break;
+                }catch(error){if(attempt===1||request.signal.aborted)throw error;}
+                if(!bytes)throw new Error("APIMart image download empty");
+                await sharp(bytes,{failOn:"error",limitInputPixels:100_000_000}).resize(1,1).raw().toBuffer();
+                const meta=await sharp(bytes).metadata();
+                const itemNotices:string[]=[];
+                if(expected&&(meta.width!==expected.width||meta.height!==expected.height))
+                  itemNotices.push("actual-pixels-differ");
+                outcomes[idx]={item:{b64_json:bytes.toString("base64")},dims:{width:meta.width,height:meta.height},notices:itemNotices};
+              }catch(error){if(request.signal.aborted)throw error;outcomes[idx]=null;}
+            }
+          }));
+          const data:{b64_json:string}[]=[],actualDimensions:{width?:number;height?:number}[]=[];
+          for(const outcome of outcomes){
+            if(!outcome){deliveryNotices.push("output-download-incomplete");continue;}
+            data.push(outcome.item);actualDimensions.push(outcome.dims);
+            for(const notice of outcome.notices)deliveryNotices.push(notice);
           }
           if(!data.length)throw new Error("APIMart no decodable output downloaded");
           adapterStage="deliver";

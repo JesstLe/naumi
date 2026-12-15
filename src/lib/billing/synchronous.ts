@@ -1,5 +1,6 @@
 import "server-only";
 import {createHash} from "node:crypto";
+import {cachedRequestFormData,cachedRequestJson,cachedRequestText} from "../request-body-cache";
 import {submissionFingerprint} from "./submission-identity";
 import {acceptedModelVersions} from "../model-config/accepted-context";
 import {getModelAdministration} from "../model-config/server";
@@ -20,10 +21,10 @@ import {withSynchronousOperation,type SynchronousResult} from "./synchronous-ope
 export {checkpointSynchronousResult,currentSynchronousBilling,recordBillingUsage,markBillingUpstream,exposeAbandonedBillingOperations,synchronousCost,settleSynchronous,configuredToolCost,synchronousChargedCredits,completeSynchronousStream,failSynchronousStream} from "./synchronous-operation";
 
 export async function billingRequestIdentity(request: Request) {
-    const copy = request.clone(), entries: unknown[] = [];
+    const entries: unknown[] = [];
     let body: Record<string, unknown> = {};
     if ((request.headers.get("content-type") || "").includes("multipart/form-data")) {
-        const form = await copy.formData();
+        const form = await cachedRequestFormData(request);
         const creation=currentCreationContext();if(creation){
             const text=form.get('userPrompt')||form.get('prompt')||form.get('instruction')||form.get('requirements');if(typeof text==='string')creation.requestText=text.slice(0,50000);
             creation.parameters={...creation.parameters,...Object.fromEntries(['ratio','resolution','quality','count','size','mode'].filter(k=>form.has(k)).map(k=>[k,form.get(k)]))};
@@ -39,11 +40,11 @@ export async function billingRequestIdentity(request: Request) {
         body = { billingVersion: form.get("billingVersion") ?? undefined, billingCredits: form.get("billingCredits") ?? undefined };
     }
     else if ((request.headers.get("content-type") || "").includes("json")) {
-        body = await copy.json();
+        body = (await cachedRequestJson(request)) as Record<string, unknown>;
         entries.push(Object.fromEntries(Object.entries(body).filter(([k]) => k !== "billingVersion" && k !== "billingCredits").sort(([a], [b]) => a.localeCompare(b))));
     }
     else
-        entries.push(await copy.text());
+        entries.push(await cachedRequestText(request));
     const path=new URL(request.url).pathname,audio=/^\/api\/canvas\/audio-operations\/(?:speech|transcribe)$/.test(path)||path==="/api/canvas/storyboards/review-audio";
     // Image/text defaults belong to their own operations, not this saved line.
     // All entries bind the same explicit audio public model and exact body.

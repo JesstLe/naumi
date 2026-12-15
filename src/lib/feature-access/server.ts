@@ -7,8 +7,7 @@ export {FeatureAccessError,ensureFeatureAccessSchema,policyFromRow,userFeaturePo
 export type {PolicyCommand} from "./repository";
 
 export async function requestFeaturePolicy(request: Request,options:{site?:boolean}={}) {
-  const email = await resolveUserEmail(request);
-  const admin = await requireAdmin(request);
+  const [email, admin] = await Promise.all([resolveUserEmail(request), requireAdmin(request)]);
   if (admin) return { email, admin: true, policy: { ...DEFAULT_POLICY } };
   return { email, admin: false, policy: email ? await userFeaturePolicy(email,options) : null };
 }

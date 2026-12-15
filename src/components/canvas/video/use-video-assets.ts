@@ -1,5 +1,5 @@
 "use client";
-import {useCallback,useEffect,useRef,useState} from "react";
+import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {clientIntentKey} from "@/lib/billing/client-intent";
 import {browserRandomUUID} from "@/lib/browser-crypto";
 import type {VideoAssetView} from "@/lib/video/assets";
@@ -27,5 +27,7 @@ export function useVideoAssets({email,request,readOnly=false}:{email?:string;req
     }}catch(cause){throw new VideoAssetImportError(cause instanceof Error?cause.message:"素材导入失败",current(expected)?result:[]);}
     for(const receipt of receipts)if(localStorage.getItem(receipt.key)===receipt.operationId)localStorage.removeItem(receipt.key);return result;
   },[email,readOnly,revision,request,merge,current]);
-  return {assets,choices:assets.map(videoAssetChoice),error,refresh,upload,nextCursor,loadMore:()=>nextCursor?refresh(nextCursor):Promise.resolve()};
+  const choices=useMemo(()=>assets.map(videoAssetChoice),[assets]);
+  const loadMore=useCallback(()=>nextCursor?refresh(nextCursor):Promise.resolve(),[nextCursor,refresh]);
+  return {assets,choices,error,refresh,upload,nextCursor,loadMore};
 }

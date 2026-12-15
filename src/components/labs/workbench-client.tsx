@@ -8,7 +8,6 @@ import { CachedImage } from "@/components/cached-image";
 // 界面文案固定中文,不接 i18n。
 
 import { useCallback, useMemo, useRef, useState } from "react";
-import JSZip from "jszip";
 import { ChevronRight, Download, Loader2, Plus, RefreshCw, Upload } from "lucide-react";
 import { authHeader } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth-context";
@@ -324,6 +323,7 @@ export function WorkbenchClient() {
     }
     setNotice("正在打包下载…");
     try {
+      const { default: JSZip } = await import("jszip");
       const zip = new JSZip();
       let n = 0;
       for (const p of targets) {

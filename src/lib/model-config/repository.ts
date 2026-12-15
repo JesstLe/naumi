@@ -76,13 +76,38 @@ export function createModelRepository(deps: ValidationOptions & { pool: Pool; in
     catch (error) { await tx.query("ROLLBACK"); throw error; } finally { tx.release(); }
   };
   const snapshot = (row: any): ModelSnapshot => decodeModelSnapshot(row,deps);
+  const rememberVersion = (version: number, pending: Promise<ModelSnapshot>) => {
+    immutableVersions.delete(version);
+    immutableVersions.set(version, pending);
+    if (immutableVersions.size > 64) immutableVersions.delete(immutableVersions.keys().next().value!);
+  };
   const selectCurrent = async (sql: Pool | PoolClient) => (await sql.query("SELECT v.* FROM app_model_config_state s JOIN app_model_config_versions v ON v.version=s.active_version WHERE singleton=true")).rows[0];
+  // Pointer-only read: skips transferring/detoasting JSONB, Zod validation and SHA-256 on warm cache hits.
+  const selectCurrentMeta = async (sql: Pool | PoolClient) => (await sql.query("SELECT v.version,v.digest FROM app_model_config_state s JOIN app_model_config_versions v ON v.version=s.active_version WHERE singleton=true")).rows[0];
   const selectPublication = async (sql: Pool | PoolClient, id: string) => (await sql.query("SELECT p.*,v.digest FROM app_model_publications p JOIN app_model_config_versions v ON p.version=v.version WHERE p.id=$1", [id])).rows[0];
   const repo: ModelConfigRepository = {
     async current() {
       try {
-        await ensure(); const existing = await selectCurrent(deps.pool); if (existing) return snapshot(existing);
-        return await transaction(async tx => {
+        await ensure();
+        const meta = await selectCurrentMeta(deps.pool);
+        if (meta) {
+          const ver = Number(meta.version);
+          if (Number.isSafeInteger(ver) && ver >= 1) {
+            const cached = immutableVersions.get(ver);
+            if (cached) {
+              rememberVersion(ver, cached);
+              const resolved = await cached;
+              if (resolved.digest === meta.digest) return structuredClone(resolved);
+            }
+          }
+          const existing = await selectCurrent(deps.pool);
+          if (existing) {
+            const decoded = snapshot(existing);
+            rememberVersion(decoded.version, Promise.resolve(decoded));
+            return structuredClone(decoded);
+          }
+        }
+        const initialized = await transaction(async tx => {
           const found = await selectCurrent(tx); if (found) return snapshot(found);
           if ((await tx.query("SELECT 1 FROM app_model_config_state WHERE singleton=true")).rowCount) throw new Error("missing active version");
           const config = validateModelConfig(await deps.initialize(tx), deps); await checkCredentials(tx, config);
@@ -94,6 +119,8 @@ export function createModelRepository(deps: ValidationOptions & { pool: Pool; in
           await freezeVideo(tx,snapshot(row));
           return snapshot(row);
         }, true);
+        rememberVersion(initialized.version, Promise.resolve(initialized));
+        return structuredClone(initialized);
       } catch (error) {
         if (error instanceof ModelConfigError && error.code === "CONFIG_NOT_READY") throw error;
         throw new ModelConfigError("CONFIG_UNAVAILABLE", "模型配置暂时不可用，请稍后重试", 503);
@@ -103,10 +130,9 @@ export function createModelRepository(deps: ValidationOptions & { pool: Pool; in
       requireVersion(version); await ensure();
       let pending = immutableVersions.get(version);
       if (!pending) {
-        pending = deps.pool.query("SELECT * FROM app_model_config_versions WHERE version=$1", [version]).then(result => snapshot(result.rows[0])).catch(error => { immutableVersions.delete(version); throw error; });
-        immutableVersions.set(version,pending);
-        if (immutableVersions.size > 64) immutableVersions.delete(immutableVersions.keys().next().value!);
-      } else { immutableVersions.delete(version); immutableVersions.set(version,pending); }
+        pending = deps.pool.query("SELECT * FROM app_model_config_versions WHERE version=$1", [version]).then(result => snapshot(result.rows[0])).catch(error => { if (immutableVersions.get(version) === pending) immutableVersions.delete(version); throw error; });
+        rememberVersion(version, pending);
+      } else { rememberVersion(version, pending); }
       // Versions are append-only; the active pointer is always read separately.
       // Return a private copy so callers cannot mutate another task's retained state.
       return structuredClone(await pending);

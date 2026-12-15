@@ -1,5 +1,5 @@
 "use client";
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { authHeader } from "@/lib/supabase";
 import { allows, pageFeature, DEFAULT_POLICY, type AccessPolicy } from "./catalog";
@@ -38,7 +38,8 @@ export function FeatureAccessProvider({ children }: { children: React.ReactNode 
   const ready = !!policy || (!!email && failed === email);
   const can = useCallback((id: string) => !!policy && allows(policy, id), [policy]);
   const canPage = useCallback((href: string) => { const id = pageFeature(href); return !id || can(id); }, [can]);
-  return <Context.Provider value={{ ready, can, canPage }}>{children}</Context.Provider>;
+  const value = useMemo(() => ({ ready, can, canPage }), [ready, can, canPage]);
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useFeatureAccess() { return useContext(Context); }
 export function FeatureVisible({ feature, children }: { feature: string; children: React.ReactNode }) {

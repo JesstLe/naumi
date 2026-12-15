@@ -106,18 +106,35 @@ export async function consumePostgresRateLimitUpTo(pool: Pool, digest: string, l
   const cleanup: { claim?: { now: number; full: boolean } } = {};
   try {
     const result = await transaction(pool, async client => {
-    // ON CONFLICT locks the existing row before RETURNING evaluates the DB
-    // clock. Concurrent calls cannot base admission on a pre-lock timestamp.
-    const { rows: [bucket] } = await client.query<{ hits: string[]; window_ms: string; now: string }>(`
-      INSERT INTO app_rate_limit_buckets (key_hash, hits, window_ms, expires_at) VALUES ($1, '{}', $2, 0)
-      ON CONFLICT (key_hash) DO UPDATE SET key_hash = EXCLUDED.key_hash
-      RETURNING hits, window_ms, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now`, [digest, windowMs]);
-    const now = Number(bucket.now), retention = Math.max(Number(bucket.window_ms), windowMs);
+    // Hot path: lock existing row via MATERIALIZED SELECT FOR UPDATE so
+    // clock_timestamp() is strictly evaluated AFTER acquiring the row lock,
+    // without emitting an extra dead tuple/WAL write before the UPDATE.
+    // Cold miss falls back to atomic INSERT ... ON CONFLICT DO UPDATE.
+    let fromSelect = true;
+    let { rows: [bucket] } = await client.query<{ hits: string[]; window_ms: string; expires_at: string; now: string }>(`
+      WITH locked AS MATERIALIZED (
+        SELECT hits, window_ms, expires_at FROM app_rate_limit_buckets WHERE key_hash = $1 FOR UPDATE
+      )
+      SELECT hits, window_ms, expires_at, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now
+      FROM locked`, [digest]);
+    if (!bucket) {
+      fromSelect = false;
+      ({ rows: [bucket] } = await client.query<{ hits: string[]; window_ms: string; expires_at: string; now: string }>(`
+        INSERT INTO app_rate_limit_buckets (key_hash, hits, window_ms, expires_at) VALUES ($1, '{}', $2, 0)
+        ON CONFLICT (key_hash) DO UPDATE SET key_hash = EXCLUDED.key_hash
+        RETURNING hits, window_ms, expires_at, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now`, [digest, windowMs]));
+    }
+    const now = Number(bucket.now), prevWindow = Number(bucket.window_ms), retention = Math.max(prevWindow, windowMs);
     const hits = bucket.hits.map(Number).filter(hit => hit >= now - retention);
     const allowed = Math.min(requested, Math.max(0, limit - hits.filter(hit => hit >= now - windowMs).length));
     for (let i=0;i<allowed;i++) hits.push(now);
-    await client.query('UPDATE app_rate_limit_buckets SET hits=$2::bigint[], window_ms=$3, expires_at=$4 WHERE key_hash=$1',
-      [digest, hits, retention, hits[hits.length - 1] + retention]);
+    const nextExpiresAt = hits[hits.length - 1] + retention;
+    // Skip redundant UPDATE on denied flood when hits, retention and expiry are unchanged.
+    const unchanged = fromSelect && allowed === 0 && hits.length === bucket.hits.length && retention === prevWindow && Number(bucket.expires_at) === nextExpiresAt;
+    if (!unchanged) {
+      await client.query('UPDATE app_rate_limit_buckets SET hits=$2::bigint[], window_ms=$3, expires_at=$4 WHERE key_hash=$1',
+        [digest, hits, retention, nextExpiresAt]);
+    }
     // One bounded batch per admission, at most one in flight per pool. A full
     // batch leaves cleanup due for a later request; only an incomplete batch
     // earns the idle cooldown. Never loop over the backlog in one request.
