@@ -131,17 +131,27 @@ export async function serveMedia(request:Request,segs:string[],options:{skipMirr
   try {
     const info = await stat(full);
     if (!info.isFile()) return new Response("Not found", { status: 404 });
-    const expected=new URL(request.url).searchParams.get('cacheVersion');
-    if(expected && expected!==(remoteVersion || `local:${info.size}:${info.mtimeMs}`)) return new Response('Media changed',{status:409,headers:{'cache-control':'no-store'}});
+    const reqUrl = new URL(request.url);
+    const expected = reqUrl.searchParams.get('cacheVersion');
+    const localVersion = remoteVersion || `local:${info.size}:${info.mtimeMs}`;
+    if(expected && expected!==localVersion) return new Response('Media changed',{status:409,headers:{'cache-control':'no-store'}});
     const ext = (rel.split(".").pop() || "").toLowerCase();
-    const commonHeaders = {
+    const downloadParam = reqUrl.searchParams.get('download');
+    const etag = `"${localVersion}"`;
+    const commonHeaders: Record<string, string> = {
       "content-type": registeredContentType || TYPES[ext] || "application/octet-stream",
-      "cache-control": privateMedia ? "private, max-age=300" : "public, max-age=31536000, immutable",
+      "cache-control": downloadParam ? "private, no-store" : privateMedia ? "private, max-age=300" : "public, max-age=31536000, immutable",
       ...(privateMedia?{"vary":"Cookie, Authorization","x-content-type-options":"nosniff"}:{}),
       "accept-ranges": "bytes",
-      ...(new URL(request.url).searchParams.get('download') ? {"content-disposition":`attachment; filename="${new URL(request.url).searchParams.get('download')!.replace(/[^\w.\-]/g,'_').slice(0,160)}"`,"cache-control":"private, no-store"} : {}),
+      ...(downloadParam ? {"content-disposition":`attachment; filename="${downloadParam.replace(/[^\w.\-]/g,'_').slice(0,160)}"`} : {"etag": etag}),
     };
     const range = request.headers.get("range");
+    if (!range && !downloadParam) {
+      const inm = request.headers.get("if-none-match");
+      if (inm && inm.split(",").some((tag) => tag.trim() === etag || tag.trim() === `W/${etag}` || tag.trim() === "*")) {
+        return new Response(null, { status: 304, headers: commonHeaders });
+      }
+    }
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
       if (!match) {

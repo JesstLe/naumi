@@ -14,8 +14,10 @@ import { useToast } from "@/components/ui/toast";
 import { authHeader } from "@/lib/supabase";
 import { fmtCredits } from "@/lib/mock-data";
 import { usePaymentConfig } from "@/lib/payment-context";
+import dynamic from "next/dynamic";
 import { useI18n } from "@/lib/i18n/locale-context";
-import { PayQrModal } from "@/components/credits/pay-qr-modal";
+
+const PayQrModal = dynamic(() => import("@/components/credits/pay-qr-modal").then((m) => m.PayQrModal), { ssr: false });
 
 type PayMethod = "alipay" | "wechat";
 

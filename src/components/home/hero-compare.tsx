@@ -36,19 +36,42 @@ export function HeroCompare({
     }
     let raf = 0;
     let visible = true;
-    const observer = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; });
-    if (ref.current) observer.observe(ref.current);
     const start = performance.now();
+    const stop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
     const loop = (now: number) => {
+      raf = 0;
+      if (!visible || document.hidden) return;
       const e = (now - start) / 1000;
       const target = 50 + Math.sin(e * 0.8) * 26; // ~24%–76%,约 8s 一个来回
-      if (visible && !document.hidden && !dragging.current) {
+      if (!dragging.current) {
         updateSplit(pos.current + (target - pos.current) * 0.06);
       }
       raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
-    return () => { cancelAnimationFrame(raf); observer.disconnect(); };
+    const sync = () => {
+      if (visible && !document.hidden) {
+        if (!raf) raf = requestAnimationFrame(loop);
+      } else {
+        stop();
+      }
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      sync();
+    });
+    if (ref.current) observer.observe(ref.current);
+    document.addEventListener("visibilitychange", sync);
+    sync();
+    return () => {
+      stop();
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", sync);
+    };
   }, []);
 
   const fromX = (clientX: number) => {

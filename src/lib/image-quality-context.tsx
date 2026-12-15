@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { CANVAS_QUALITIES, normalizeCanvasQuality } from "@/lib/canvas/generation-parameters";
 import { IMAGE_QUALITY_IDS, type ImageQualityId } from "@/lib/image-quality";
 import {useBilling} from "@/lib/billing/client";
@@ -8,6 +8,7 @@ import {usePathname} from "next/navigation";
 import {CATEGORY_FEATURES} from "@/lib/billing/feature-map";
 import type {FeatureId} from "@/lib/billing/types";
 import { updateCurrentImageQuality } from "@/lib/image-quality-preference";
+import { fetchPublicConfig } from "./client-config-fetch";
 import { authHeader } from "./supabase";
 import { useFeatureModels, useFeatureCatalogScope, currentFeatureCatalogScope } from "./model-config/feature-client";
 import { availableImageQualities, rememberModelCatalogVersion, MODEL_CATALOG_REFRESH, type PublicImageConfiguration } from "./model-config/public-client";
@@ -29,21 +30,19 @@ export function ImageQualityProvider({ children }: { children: ReactNode }) {
   const [configuration, setConfiguration] = useState<{scope:string;value:PublicImageConfiguration} | null>(null);
   const modelConfig = configuration?.scope === scope ? configuration.value : null;
   const capable = !!modelConfig?.imageQualityCapable, experimental = !!modelConfig?.imageQualityExperimental;
-  function setQuality(value: string) {
+  const setQuality = useCallback((value: string) => {
     const next = IMAGE_QUALITY_IDS.includes(value as ImageQualityId) ? value as ImageQualityId : "medium";
     updateQuality(next);
     updateCurrentImageQuality(next);
     try { localStorage.setItem(IMAGE_QUALITY_STORAGE_KEY, next); } catch { /* Optional preference. */ }
-  }
+  }, []);
   useEffect(() => {
     let cancelled = false;
     let revision = 0;
-    const load = () => { const request = ++revision;
+    const load = (force = false) => { const request = ++revision;
       const current = () => !cancelled && scope === currentFeatureCatalogScope() && request === revision;
       void (async () => { const headers = await authHeader(); if (!current()) return;
-      const res = await fetch("/api/config", { cache: "no-store", headers });
-      if (!res.ok) throw new Error("模型列表暂不可用");
-      const config = await res.json();
+      const config = await fetchPublicConfig({ headers, force }) as PublicImageConfiguration;
       if (!current()) return;
       setConfiguration({scope,value:config});
       rememberModelCatalogVersion(config.modelVersion);
@@ -53,12 +52,14 @@ export function ImageQualityProvider({ children }: { children: ReactNode }) {
       setQuality(allowed.includes(saved as ImageQualityId) ? saved : allowed[0]);
       })().catch(() => { if (current()) setQuality("medium"); });
     };
-    load(); window.addEventListener(MODEL_CATALOG_REFRESH, load);
-    return () => { cancelled = true; window.removeEventListener(MODEL_CATALOG_REFRESH, load); };
-  }, [scope]);
+    const onRefresh = () => load(true);
+    load(false); window.addEventListener(MODEL_CATALOG_REFRESH, onRefresh);
+    return () => { cancelled = true; window.removeEventListener(MODEL_CATALOG_REFRESH, onRefresh); };
+  }, [scope, setQuality]);
   const {catalog}=useBilling();
-  const imageCost = (resolution = "1K") => catalog?.features["image.generate"].prices[quality]?.[resolution]??0;
-  return <QualityContext.Provider value={{ quality, setQuality, capable, experimental, modelConfig, costPerImage: imageCost(), imageCost }}>{children}</QualityContext.Provider>;
+  const imageCost = useCallback((resolution = "1K") => catalog?.features["image.generate"].prices[quality]?.[resolution]??0, [catalog, quality]);
+  const contextValue = useMemo(() => ({ quality, setQuality, capable, experimental, modelConfig, costPerImage: imageCost(), imageCost }), [quality, setQuality, capable, experimental, modelConfig, imageCost]);
+  return <QualityContext.Provider value={contextValue}>{children}</QualityContext.Provider>;
 }
 
 export function useImageQuality(feature?:FeatureId, modelId?: string, purpose?: string) {

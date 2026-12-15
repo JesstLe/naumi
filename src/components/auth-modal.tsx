@@ -2,10 +2,12 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
+import dynamic from "next/dynamic";
 import { X } from "lucide-react";
-import { AuthForm } from "@/components/auth-form";
-import { AuthPanel } from "@/components/supabase-auth";
 import { authMode } from "@/lib/auth-mode";
+
+const AuthForm = dynamic(() => import("@/components/auth-form").then((m) => m.AuthForm), { ssr: false });
+const AuthPanel = dynamic(() => import("@/components/supabase-auth").then((m) => m.AuthPanel), { ssr: false });
 import { useAuth } from "@/lib/auth-context";
 import { useAuthModal } from "@/lib/auth-modal-context";
 import { useI18n } from "@/lib/i18n/locale-context";

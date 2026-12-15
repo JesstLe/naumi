@@ -148,7 +148,7 @@ jobs:
             org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
             io.naumi.build.flavor=${{ matrix.flavor }}
           cache-from: type=gha,scope=naumi-${{ matrix.flavor }}-media1
-          cache-to: type=gha,scope=naumi-${{ matrix.flavor }}-media1,mode=min
+          cache-to: type=gha,scope=naumi-${{ matrix.flavor }}-media1,mode=max
       - name: Inspect published image and optionally export offline package
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
