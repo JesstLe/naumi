@@ -37,22 +37,30 @@ export async function expireDueBatches(emailRaw: string): Promise<void> {
 /** 跑过期 → 算余额 → 把 credits_total 同步成该余额(后台列表直读)。返回余额。 */
 export async function refreshBalance(emailRaw: string): Promise<number> {
   const email = emailRaw.toLowerCase();
-  // Lock-free fast path: skip expireDueBatches + app_users FOR UPDATE write when
-  // no batch is past due and credits_total already matches live principal.
-  const { rows: probe } = await getPool().query<{ stored: number; live: number; has_due_expiry: boolean }>(
-    `SELECT u.credits_total::int AS stored,
-            (${liveWalletPrincipalSql('$1')}) AS live,
-            EXISTS (
-              SELECT 1 FROM app_credit_batches
-               WHERE email = $1 AND expires_at <= now() AND remaining > 0 AND expired = false
-            ) AS has_due_expiry
-       FROM app_users u
-      WHERE u.email = $1`,
-    [email]
-  );
-  if (probe[0] && !probe[0].has_due_expiry && Number(probe[0].stored) === Number(probe[0].live)) {
-    return Number(probe[0].live);
-  }
+  // Fast read path: take FOR SHARE on app_users so reads still wait for any
+  // concurrent wallet writer (FOR UPDATE) without blocking other readers or
+  // writing dead tuples when credits_total already matches live principal.
+  const fastBalance = await withBillingTransaction(getPool(), async tx => {
+    const { rows: userRows } = await tx.query<{ stored: number }>(
+      "SELECT credits_total::int AS stored FROM app_users WHERE email=$1 FOR SHARE",
+      [email]
+    );
+    if (!userRows[0]) return null;
+    // Statement 2 takes a fresh READ COMMITTED snapshot strictly AFTER FOR SHARE unblocks.
+    const { rows: [state] } = await tx.query<{ live: number; has_due_expiry: boolean }>(
+      `SELECT (${liveWalletPrincipalSql('$1')}) AS live,
+              EXISTS (
+                SELECT 1 FROM app_credit_batches
+                 WHERE email = $1 AND expires_at <= now() AND remaining > 0 AND expired = false
+              ) AS has_due_expiry`,
+      [email]
+    );
+    if (!state.has_due_expiry && Number(userRows[0].stored) === Number(state.live)) {
+      return Number(state.live);
+    }
+    return null;
+  });
+  if (fastBalance !== null) return fastBalance;
   await expireDueBatches(email);
   return withBillingTransaction(getPool(),async tx=>{
     // Read principal after the wallet lock has been acquired. A value read before
