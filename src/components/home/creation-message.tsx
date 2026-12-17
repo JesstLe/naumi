@@ -8,7 +8,7 @@ import { CreationActivity } from "./creation-activity";
 import { createContext,useContext,useEffect,useRef,useState,type ComponentPropsWithoutRef } from "react";
 import { Download, Ellipsis, Expand, Loader2, Palette, PanelsTopLeft, RotateCcw, ScanEye, Scissors, Shirt, SquarePen, Sun, Blend, X } from "lucide-react";
 import { useWorkspaceRouter } from "@/lib/desktop/navigation";
-import { agentMediaUrl } from "@/lib/agent/media-policy";
+import { agentMediaUrl, extractMarkdownImageDestination } from "@/lib/agent/media-policy";
 import { downloadImage } from "@/lib/download";
 import { useFeatureAccess } from "@/lib/feature-access/client";
 import { CachedImage } from "@/components/cached-image";
@@ -81,6 +81,45 @@ const MESSAGE_COMPONENTS:Components={
   img:MarkdownResultImage,
 };
 
+const READ_ONLY_MEDIA_TOOL = /^(?:verify_|inspect_|list_|get_|search_)/;
+
+function mediaDedupeKey(url: string): string {
+  try {
+    const base = typeof window !== "undefined" ? window.location.origin : "http://agent.invalid";
+    const parsed = new URL(url, base);
+    return parsed.origin === base ? parsed.pathname : parsed.href;
+  } catch {
+    return url;
+  }
+}
+
+function extractRenderedMediaUrls(markdown: string): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  let scan = 0;
+  while (scan < markdown.length) {
+    const start = markdown.indexOf("![", scan);
+    if (start < 0) break;
+    const labelEnd = markdown.indexOf("]", start + 2);
+    if (labelEnd < 0) break;
+    scan = labelEnd + 1;
+    if (markdown[scan] !== "(") continue;
+    const bodyStart = scan + 1;
+    const end = markdown.indexOf(")", bodyStart);
+    if (end < 0) break;
+    scan = end + 1;
+    const candidate = extractMarkdownImageDestination(markdown.slice(bodyStart, end));
+    const safe = candidate ? agentMediaUrl(candidate) : "";
+    if (!safe) continue;
+    const key = mediaDedupeKey(safe);
+    if (!seen.has(key)) {
+      seen.add(key);
+      urls.push(safe);
+    }
+  }
+  return urls;
+}
+
 export function CreationMessage({message,previous,port,onPreview}:{message:WorkbenchMessage;previous?:WorkbenchMessage;port:CreationWorkbenchPort;onPreview:(url:string)=>void}) {
   if(message.role==="user") {
     const refs=messageReferences(message.content);
@@ -90,11 +129,25 @@ export function CreationMessage({message,previous,port,onPreview}:{message:Workb
     </div>;
   }
   const source=previous?.role==="user"?previous.content:"",prompt=messagePrompt(source);
-  const images=message.content.split("\n").flatMap(line=>{const m=line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);return m&&agentMediaUrl(m[2])&&!/\.(mp4|webm|mov|m4v)(\?|$)/i.test(m[2])?[m[2]]:[];});
+  const markdown=message.content.replace(/^视频链接\s*[:：]\s*(\S+)$/gm,"![视频]($1)");
+  const renderedMedia=extractRenderedMediaUrls(markdown);
+  const renderedKeys=new Set(renderedMedia.map(mediaDedupeKey));
+  const fallbackKeys=new Set<string>();
+  const fallbackOutputs=(message.steps||[])
+    .filter(step=>step.status!=="error"&&!READ_ONLY_MEDIA_TOOL.test(step.tool))
+    .flatMap(step=>step.outputs||[])
+    .filter(url=>{
+      if(!agentMediaUrl(url))return false;
+      const key=mediaDedupeKey(url);
+      if(renderedKeys.has(key)||fallbackKeys.has(key))return false;
+      fallbackKeys.add(key);
+      return true;
+    });
+  const images=[...renderedMedia,...fallbackOutputs].filter(url=>!/\.(mp4|webm|mov|m4v)(\?|$)/i.test(url));
   return <div className={styles.assistantMessage}>
     {(message.pending||!!message.steps?.length)&&<CreationActivity steps={message.steps||[]} pending={message.pending}/>}
-    <div className={styles.responseMarkdown}><ResultContext.Provider value={{prompt,port,onPreview}}><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={[rehypeKatex]} components={MESSAGE_COMPONENTS}>{message.content.replace(/^视频链接\s*[:：]\s*(\S+)$/gm,"![视频]($1)")}</ReactMarkdown></ResultContext.Provider></div>
-    {message.pending&&message.steps?.flatMap(step=>step.outputs||[]).filter((url,index,urls)=>urls.indexOf(url)===index&&!images.includes(url)).map(url=>/\.(mp4|webm|mov|m4v)(\?|$)/i.test(url)?<video key={url} controls playsInline src={url} className={styles.resultVideo}/>:<ResultImage key={url} url={url} alt="生成图片" prompt={prompt} port={port} onPreview={onPreview}/>)}
+    <div className={styles.responseMarkdown}><ResultContext.Provider value={{prompt,port,onPreview}}><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={[rehypeKatex]} components={MESSAGE_COMPONENTS}>{markdown}</ReactMarkdown></ResultContext.Provider></div>
+    {fallbackOutputs.map(url=>/\.(mp4|webm|mov|m4v)(\?|$)/i.test(url)?<video key={url} controls playsInline preload="metadata" src={url} className={styles.resultVideo}/>:<ResultImage key={url} url={url} alt="生成图片" prompt={prompt} port={port} onPreview={onPreview}/>)}
     {!message.pending&&prompt&&<div className={styles.resultActions}>
       <button type="button" disabled={port.busy||port.unavailable} onClick={()=>port.stage(prompt,images.length?[images[0]]:messageReferences(source))}><SquarePen/>重新编辑</button>
       <button type="button" disabled={port.busy||port.unavailable} onClick={()=>port.regenerate(prompt,messageReferences(source),message.creationSettings||previous?.creationSettings,message.agentModel||previous?.agentModel)}><RotateCcw/>重新生成</button>
