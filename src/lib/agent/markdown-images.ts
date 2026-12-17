@@ -1,4 +1,4 @@
-import { agentMediaUrl } from "./media-policy";
+import { agentMediaUrl, extractMarkdownImageDestination } from "./media-policy";
 
 /** Preserve the Harness's deliberately small Markdown contract, not a general
  * Markdown parser. Each pass skips a failed label as a unit: every nested ![
@@ -20,8 +20,9 @@ function replaceImages(text: string, reference: boolean): string {
     // Inline URLs require at least one character; reference IDs may be empty.
     if (!reference && end === bodyStart) continue;
     const alt = text.slice(start + 2, labelEnd);
-    const allowed = !reference && agentMediaUrl(text.slice(bodyStart, end), process.env.INTERNAL_APP_ORIGIN);
-    parts.push(text.slice(copied, start), allowed ? text.slice(start, end + 1) : `[${alt || "图片"}]`);
+    const candidate = reference ? "" : extractMarkdownImageDestination(text.slice(bodyStart, end));
+    const allowed = candidate ? agentMediaUrl(candidate, process.env.INTERNAL_APP_ORIGIN) : "";
+    parts.push(text.slice(copied, start), allowed ? `![${alt}](${allowed})` : `[${alt || "图片"}]`);
     copied = scan = end + 1;
   }
   if (!parts.length) return text;

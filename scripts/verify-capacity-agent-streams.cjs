@@ -219,8 +219,8 @@ async function markdownTests() {
     check(r.status === 0, 'bounded-actual-output-buffer-' + bytes, { input: '"![".repeat(' + bytes / 2 + ')', exit: r.status, signal: r.signal, error: r.error?.code, stdout: r.stdout.trim() });
   }
   const { AgentHarness } = require(file), h = new AgentHarness('owner@fixture.test', 'ag-differential');
-  const { agentMediaUrl } = require(await bundle('src/lib/agent/media-policy.ts', 'media-policy'));
-  const baseline = text => text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (full, alt, url) => agentMediaUrl(url) ? full : `[${alt || '图片'}]`).replace(/!\[([^\]]*)\]\[[^\]]*\]/g, (_full, alt) => `[${alt || '图片'}]`);
+  const { agentMediaUrl, extractMarkdownImageDestination } = require(await bundle('src/lib/agent/media-policy.ts', 'media-policy'));
+  const baseline = text => text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_full, alt, body) => { const dest = extractMarkdownImageDestination(body); const allowed = dest ? agentMediaUrl(dest) : ''; return allowed ? `![${alt}](${allowed})` : `[${alt || '图片'}]`; }).replace(/!\[([^\]]*)\]\[[^\]]*\]/g, (_full, alt) => `[${alt || '图片'}]`);
   const samples = ['![a](/media/a.png)', '![a](https://outside.invalid/a.png)', '![]()', '![][ref]', '![a![b](x)', '![a](x ![b](y)', '![a]wrong![b](x)', '![a](![b][ref])', '保留 “原文”\n\n![商品图](/media/a.png)'];
   let seed = 169029;
   const parts = ['![', ']', '[', '(', ')', 'x', '\n', '中文', '/media/a.png', 'https://outside.invalid/x', ' '];
