@@ -7,28 +7,54 @@ export function BiTooltip() {
   );
   useEffect(() => {
     let anchor: HTMLElement | null = null;
-    const show = (target: EventTarget | null, x?: number, y?: number) => {
-      anchor =
-        target instanceof Element
-          ? target.closest<HTMLElement>("[data-bi-tip]")
-          : null;
+    let frame = 0;
+    let pendingPoint: { x: number; y: number } | null = null;
+    const cancelFrame = () => {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      pendingPoint = null;
+    };
+    const show = (next: HTMLElement | null, x?: number, y?: number) => {
+      anchor = next;
       if (!anchor) {
-        setTip(null);
+        cancelFrame();
+        setTip((prev) => (prev ? null : prev));
         return;
       }
-      const rect = anchor.getBoundingClientRect();
-      setTip({
-        text: anchor.dataset.biTip || "",
-        x: Math.max(8, Math.min((x ?? rect.left) + 12, innerWidth - 320)),
-        y: Math.max(8, Math.min((y ?? rect.top) + 18, innerHeight - 245)),
+      const rect = x === undefined || y === undefined ? anchor.getBoundingClientRect() : null;
+      const text = anchor.dataset.biTip || "";
+      const nx = Math.max(8, Math.min((x ?? rect!.left) + 12, innerWidth - 320));
+      const ny = Math.max(8, Math.min((y ?? rect!.top) + 18, innerHeight - 245));
+      setTip((prev) => (prev && prev.text === text && prev.x === nx && prev.y === ny ? prev : { text, x: nx, y: ny }));
+    };
+    const over = (e: PointerEvent) => {
+      const next = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-bi-tip]") : null;
+      if (next !== anchor) show(next, e.clientX, e.clientY);
+    };
+    const move = (e: PointerEvent) => {
+      if (!anchor) return;
+      pendingPoint = { x: e.clientX, y: e.clientY };
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (!anchor || !pendingPoint) return;
+        const { x, y } = pendingPoint;
+        pendingPoint = null;
+        show(anchor, x, y);
       });
     };
-    const pointer = (e: PointerEvent) => show(e.target, e.clientX, e.clientY);
-    const focus = (e: FocusEvent) => show(e.target);
-    const hide = () => {
-      anchor = null;
-      setTip(null);
+    const out = (e: PointerEvent) => {
+      if (!anchor) return;
+      const related = e.relatedTarget instanceof Element ? e.relatedTarget.closest<HTMLElement>("[data-bi-tip]") : null;
+      if (!related) show(null);
     };
+    const focus = (e: FocusEvent) => {
+      const next = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-bi-tip]") : null;
+      show(next);
+    };
+    const hide = () => show(null);
     const scroll = () => {
       const active = document.activeElement;
       if (active instanceof HTMLElement && active.matches("[data-bi-tip]"))
@@ -38,14 +64,19 @@ export function BiTooltip() {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") hide();
     };
-    document.addEventListener("pointermove", pointer);
+    document.addEventListener("pointerover", over, { passive: true });
+    document.addEventListener("pointermove", move, { passive: true });
+    document.addEventListener("pointerout", out, { passive: true });
     document.addEventListener("focusin", focus);
     document.addEventListener("focusout", hide);
     document.addEventListener("keydown", key);
     window.addEventListener("scroll", scroll, true);
     window.addEventListener("blur", hide);
     return () => {
-      document.removeEventListener("pointermove", pointer);
+      cancelFrame();
+      document.removeEventListener("pointerover", over);
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerout", out);
       document.removeEventListener("focusin", focus);
       document.removeEventListener("focusout", hide);
       document.removeEventListener("keydown", key);

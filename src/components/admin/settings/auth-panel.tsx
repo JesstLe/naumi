@@ -51,7 +51,9 @@ const [wxpayCertInput, setWxpayCertInput] = useState("");
  useEffect(()=>{setWxpayMchid(view.wxpayMchid??"");},[view.wxpayMchid]);
  useEffect(()=>{setWxpayAppid(view.wxpayAppid??"");},[view.wxpayAppid]);
  useEffect(()=>{setWxpayCertSerial(view.wxpayCertSerial??"");},[view.wxpayCertSerial]);
- useEffect(()=>{const abort=new AbortController();void fetch("/api/admin/owner-account",{headers:{Authorization:`Bearer ${token}`},signal:abort.signal}).then(async response=>{const data=await response.json().catch(()=>null);if(!abort.signal.aborted&&response.ok){setOwnerEmail(data?.ownerEmail||null);setOwnerReauthRequired(data?.reauthRequired===true);}}).catch(()=>{});return()=>abort.abort();},[token]);
+ const [authVisited, setAuthVisited] = useState(section === "auth");
+ useEffect(() => { if (section === "auth") setAuthVisited(true); }, [section]);
+ useEffect(()=>{if(!authVisited)return;const abort=new AbortController();void fetch("/api/admin/owner-account",{headers:{Authorization:`Bearer ${token}`},signal:abort.signal}).then(async response=>{const data=await response.json().catch(()=>null);if(!abort.signal.aborted&&response.ok){setOwnerEmail(data?.ownerEmail||null);setOwnerReauthRequired(data?.reauthRequired===true);}}).catch(()=>{});return()=>abort.abort();},[token,authVisited]);
 async function saveWechatLogin() {
     await postSettings(
       {

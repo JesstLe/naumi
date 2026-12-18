@@ -61,7 +61,7 @@ function csvForUsers(rows: UsageUser[]) {
 /** System usage/output evidence only: does not infer employee performance or working hours. */
 export function UserUsage({ embedded = false, enterpriseId, refreshRevision = 0 }: Props) {
   const router = useRouter(), pathname = usePathname() ?? "", params = useSearchParams();
-  const { user, ready } = useAuth();
+  const { user } = useAuth();
   const [defaults] = useState(() => recentDates(30));
   const prefix = embedded ? "usage" : "";
   const key = (name: string) => prefix ? prefix + name[0].toUpperCase() + name.slice(1) : name;
@@ -85,7 +85,7 @@ export function UserUsage({ embedded = false, enterpriseId, refreshRevision = 0 
   const endpoint = enterpriseId ? "/api/enterprise/usage" : "/api/admin/bi/usage";
   const apiQuery = queryParameters(filter, enterpriseId).toString();
   const requestUrl = `${endpoint}?${apiQuery}`;
-  const requestKey = `${ready ? user?.email || "local-admin" : "auth-pending"}\0${requestUrl}`;
+  const requestKey = `${user?.email || "local-admin"}\0${requestUrl}`;
   // Rendering is identity-bound too: a new filter never gets even one render of old results.
   const data = snapshot?.key === requestKey ? snapshot.body : null;
   const busy = request?.key !== requestKey || request.busy;
@@ -106,7 +106,7 @@ export function UserUsage({ embedded = false, enterpriseId, refreshRevision = 0 
       if (current && !controller.signal.aborted) setRequest(previous => previous?.key === requestKey ? { ...previous, busy: false } : previous);
     });
     return () => { current = false; controller.abort(); exportAbort.current?.abort(); };
-  }, [requestKey, requestUrl, ready, reload, refreshRevision]);
+  }, [requestKey, requestUrl, reload, refreshRevision]);
 
   function navigate(next: Partial<Filter>) {
     const updated = { ...filter, ...next }, search = new URLSearchParams(parameterText);

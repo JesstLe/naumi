@@ -62,7 +62,19 @@ function summary(r:Record<string,any>):TenantSummary {
     featurePolicy:r.feature_policy,version:r.version,activeMembers:r.active_members,
     createdAt:iso(r.created_at)!,updatedAt:iso(r.updated_at)!,creationCount:null,lastActivityAt:null};
 }
-async function creationTable(tx:PoolClient) {return !!(await tx.query("SELECT to_regclass('app_creation_records') IS NOT NULL AS present")).rows[0].present;}
+const presentTablesByPool = new WeakMap<object, Set<string>>();
+async function tablePresent(tx: PoolClient, name: string) {
+  const pool = getPool();
+  const cached = presentTablesByPool.get(pool);
+  if (cached?.has(name)) return true;
+  const present = !!(await tx.query("SELECT to_regclass($1) IS NOT NULL AS present", [name])).rows[0].present;
+  if (present) {
+    if (cached) cached.add(name);
+    else presentTablesByPool.set(pool, new Set([name]));
+  }
+  return present;
+}
+async function creationTable(tx:PoolClient) {return tablePresent(tx, 'app_creation_records');}
 async function attachTenantActivity(tx:PoolClient,items:TenantSummary[],dates:TenantDateWindow,creationExists?:boolean) {
   if(!items.length||!(creationExists??await creationTable(tx)))return;
   const activity=await readTenantPageActivity(tx,items.map(t=>t.tenantId),dates);
@@ -75,12 +87,21 @@ export function tenantDates(filters:Pick<TenantFilters,'from'|'to'>) {
   return {from,to,start:new Date(`${from}T00:00:00+08:00`).toISOString(),end:new Date(Date.parse(`${to}T00:00:00+08:00`)+day).toISOString()};
 }
 async function tenantList(tx:PoolClient,filters:TenantFilters,dates:TenantDateWindow,creationExists?:boolean):Promise<TenantList> {
-    const q=`%${filters.q.replace(/[\\%_]/g,'\\$&')}%`;
-    const source=`WITH tenants AS (${projection}) SELECT * FROM tenants WHERE (name ILIKE $1 OR owner_email ILIKE $1 OR owner_name ILIKE $1) AND ($2::text IS NULL OR status=$2 OR ($2='expiring' AND status='active' AND authorized_until>now() AND authorized_until<=now()+interval '7 days'))`;
+    const hasQuery = filters.q.length > 0;
+    const q = hasQuery ? `%${filters.q.replace(/[\\%_]/g,'\\$&')}%` : '';
+    const baseWhere = `${hasQuery ? '(t.name ILIKE $1 OR t.owner_email ILIKE $1 OR u.name ILIKE $1)' : '$1::text=$1::text'} AND ($2::text IS NULL
+      OR ($2='suspended' AND (NOT t.enabled OR NOT COALESCE(s.enabled,true)))
+      OR ($2='expired' AND t.enabled AND COALESCE(s.enabled,true) AND t.authorized_until IS NOT NULL AND t.authorized_until<=now())
+      OR ($2='active' AND t.enabled AND COALESCE(s.enabled,true) AND (t.authorized_until IS NULL OR t.authorized_until>now()))
+      OR ($2='expiring' AND t.enabled AND COALESCE(s.enabled,true) AND t.authorized_until>now() AND t.authorized_until<=now()+interval '7 days'))`;
     const params=[q,filters.status||null];
-    const total=Number((await tx.query(`SELECT count(*)::int n FROM (${source}) filtered`,params)).rows[0].n);
-    const order=filters.sort==='name'?'lower(name),id':'created_at DESC,id';
-    const rows=(await tx.query(`${source} ORDER BY ${order} LIMIT $3 OFFSET $4`,[...params,filters.size,(filters.page-1)*filters.size])).rows;
+    const total=Number((await tx.query(`SELECT count(*)::int n FROM app_account_teams t JOIN app_users u ON u.email=t.owner_email JOIN app_enterprise_settings s ON s.team_id=t.id WHERE ${baseWhere}`,params)).rows[0].n);
+    const order=filters.sort==='name'?'lower(t.name),t.id':'t.created_at DESC,t.id';
+    const offset=(filters.page-1)*filters.size;
+    const rows=offset>=total?[]:(await tx.query(`WITH paged AS MATERIALIZED (
+      SELECT t.id FROM app_account_teams t JOIN app_users u ON u.email=t.owner_email JOIN app_enterprise_settings s ON s.team_id=t.id
+      WHERE ${baseWhere} ORDER BY ${order} LIMIT $3 OFFSET $4
+    ) ${projection} JOIN paged p ON p.id=t.id ORDER BY ${order}`,[...params,filters.size,offset])).rows;
     const items=rows.map(summary);await attachTenantActivity(tx,items,dates,creationExists);
     return {items,total,page:filters.page,size:filters.size,appliedFilters:filters,generatedAt:new Date().toISOString(),scope:'platform',availability:'available'};
 }
@@ -101,7 +122,7 @@ export async function tenantDetail(id:string,projectionKind:Exclude<TenantDetail
     let consumedCredits:number|null=null;
     const recorded=full&&await creationTable(tx);
     if(recorded)await attachTenantActivity(tx,[tenant],tenantDates({}),true);
-    if(recorded&&(await tx.query("SELECT to_regclass('app_creation_links') IS NOT NULL AS present")).rows[0].present){
+    if(recorded&&await tablePresent(tx,'app_creation_links')){
       const money=(await tx.query(`SELECT sum(b.charged_credits)::int AS n FROM app_billing_operations b
         WHERE b.state='settled' AND EXISTS(SELECT 1 FROM app_creation_links l JOIN app_creation_records c ON c.id=l.creation_id
           WHERE c.tenant_id=$1 AND c.scope_kind='tenant' AND l.target_type='billing' AND l.target_id=b.id AND c.payer_account_id=b.email)`,[id])).rows[0];

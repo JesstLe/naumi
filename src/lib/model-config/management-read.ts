@@ -70,9 +70,10 @@ export async function readManagementView(ports:ManagementReadPorts,signal:AbortS
     return {snapshot,billing,metadataRows,managed,channelHealth,providerCapacity,catalogs,modelRows,videoDefaults};
   });
   const {snapshot,billing,metadataRows,managed,channelHealth,providerCapacity,catalogs,modelRows,videoDefaults}=result;
+        const parsedMetadata = new WeakMap<import("pg").QueryResultRow, import("../supplier-models/types").SupplierMetadata>();
         const [defaults,resolutionDefaults,imagegenDefaults] = await Promise.all([
-          readQualityDefaults(ports.pool,snapshot.config,metadataRows),readResolutionDefaults(ports.pool,snapshot.config,metadataRows),
-          readImagegenDefaults(ports.pool,snapshot.config,metadataRows),
+          readQualityDefaults(ports.pool,snapshot.config,metadataRows,parsedMetadata),readResolutionDefaults(ports.pool,snapshot.config,metadataRows,parsedMetadata),
+          readImagegenDefaults(ports.pool,snapshot.config,metadataRows,parsedMetadata),
         ]);
         for(const row of modelRows)if(row.modality==="image")row.imagegenConfig={routes:[...new Set(row.routes.map(r=>r.upstreamId))].map(upstreamId=>{const u=snapshot.config.upstreamModels.find(u=>u.id===upstreamId)!,d=imagegenDefaults.get(upstreamId);return {upstreamId,capabilities:u.capabilities.imagegen??d?.capabilities??{},wireMap:u.parameterMap.imagegen??d?.wireMap??{},...(d?{metadataRef:d.metadataRef}:{})};})};
         for(const row of modelRows)if(row.modality==="video")row.videoConfig={routes:[...new Set(row.routes.map(route=>route.upstreamId))].map(id=>{

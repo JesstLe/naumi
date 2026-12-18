@@ -3,6 +3,40 @@ import { useEffect, useRef, useState } from "react";
 import type { BiRow } from "@/lib/bi/contracts";
 import styles from "./artwork-media.module.css";
 
+const MAX_PREVIEW_CONCURRENCY = 4;
+let activePreviews = 0;
+const previewQueue: Array<() => void> = [];
+
+function schedulePreviewSlot(signal: AbortSignal, run: () => Promise<void>) {
+  const launch = () => {
+    if (signal.aborted) {
+      drainPreviewQueue();
+      return;
+    }
+    activePreviews++;
+    void run().finally(() => {
+      activePreviews--;
+      drainPreviewQueue();
+    });
+  };
+  if (activePreviews < MAX_PREVIEW_CONCURRENCY) {
+    launch();
+    return () => {};
+  }
+  previewQueue.push(launch);
+  return () => {
+    const idx = previewQueue.indexOf(launch);
+    if (idx !== -1) previewQueue.splice(idx, 1);
+  };
+}
+
+function drainPreviewQueue() {
+  while (activePreviews < MAX_PREVIEW_CONCURRENCY && previewQueue.length) {
+    const next = previewQueue.shift()!;
+    next();
+  }
+}
+
 function Picture({ src, label, detail, onOpen }: { src: string; label: string; detail: boolean; onOpen?: () => void }) {
   const figure = useRef<HTMLElement>(null);
   const [preview, setPreview] = useState<{ source: string; url?: string; failed?: boolean } | null>(null);
@@ -10,27 +44,30 @@ function Picture({ src, label, detail, onOpen }: { src: string; label: string; d
     const controller = new AbortController();
     let objectUrl = "", started = false;
     let observer: IntersectionObserver | undefined;
+    let cancelQueued: (() => void) | undefined;
     const load = () => {
       if (started || controller.signal.aborted) return;
       started = true;
       observer?.disconnect();
-      // Private BI previews stay out of the shared persistent image cache.
-      void fetch(src, { cache: "no-store", signal: controller.signal }).then(response => {
-        if (!response.ok) throw new Error("Preview unavailable");
-        return response.blob();
-      }).then(blob => {
-        if (controller.signal.aborted) return;
-        objectUrl = URL.createObjectURL(blob);
-        setPreview({ source: src, url: objectUrl });
-      }).catch(() => {
-        if (!controller.signal.aborted) setPreview({ source: src, failed: true });
-      });
+      // Private BI previews stay out of the shared persistent image cache and share a bounded concurrency queue.
+      cancelQueued = schedulePreviewSlot(controller.signal, () =>
+        fetch(src, { cache: "no-store", signal: controller.signal }).then(response => {
+          if (!response.ok) throw new Error("Preview unavailable");
+          return response.blob();
+        }).then(blob => {
+          if (controller.signal.aborted) return;
+          objectUrl = URL.createObjectURL(blob);
+          setPreview({ source: src, url: objectUrl });
+        }).catch(() => {
+          if (!controller.signal.aborted) setPreview({ source: src, failed: true });
+        }),
+      );
     };
     if (figure.current && typeof IntersectionObserver !== "undefined") {
       observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) load(); }, { rootMargin: "160px" });
       observer.observe(figure.current);
     } else load();
-    return () => { observer?.disconnect(); controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    return () => { observer?.disconnect(); cancelQueued?.(); controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [src]);
   const current = preview?.source === src ? preview : null;
   const image = current?.failed ? <span className={styles.unavailable}>图片暂不可读</span> : current?.url ?

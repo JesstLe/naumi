@@ -15,12 +15,10 @@ export default async function AdminCenterPage({ searchParams }: { searchParams: 
   // The SaaS summary cards stay on top; the full operations overview
   // (consumption / revenue / artwork metrics, date-filtered trend and drill-down)
   // renders below so the pre-redesign data panels remain on the landing page.
-  return section === "overview" ? (
-    <AdminCenterShell active="overview">
-      <Suspense><PlatformConsole embedded /></Suspense>
-      <Suspense><BiDashboard initialSection="overview" embedded /></Suspense>
+  return (
+    <AdminCenterShell active={section}>
+      {section === "overview" && <Suspense><PlatformConsole embedded /></Suspense>}
+      <Suspense><BiDashboard initialSection={section} embedded /></Suspense>
     </AdminCenterShell>
-  ) : (
-    <BiDashboard initialSection={section} />
   );
 }

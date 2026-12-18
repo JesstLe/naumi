@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { authHeader } from "@/lib/supabase";
 import { publicationNotStaged } from "@/lib/model-config/publication-result";
 import type {
@@ -234,10 +234,13 @@ export function ModelConfigurationManager({ billingMode = false, initialTab }: {
   const lock = useRef(false),
     mounted = useRef(true),
     dialog = useRef<HTMLElement>(null);
-  const dirty =
-    !!config &&
-    !!state &&
-    configurationChanges(state.draft.config, config).length > 0;
+  const dirty = useMemo(
+    () =>
+      !!config &&
+      !!state &&
+      configurationChanges(state.draft.config, config).length > 0,
+    [config, state],
+  );
   const pending =
     !!operation &&
     (!operation.publication ||

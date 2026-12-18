@@ -27,8 +27,10 @@ export async function readProviderCatalog(pool:Pool,providers:ModelProvider[]){
   return readProviderCatalogFrom(pool,providers);
 }
 export async function readProviderCatalogFrom(pool:Pick<Pool,"query">,providers:ModelProvider[]){
-  const rows=(await pool.query('SELECT * FROM app_model_provider_catalog WHERE fingerprint=ANY($1::text[])',[providers.map(fingerprint)])).rows;
-  return providers.map(p=>entry(rows.find(r=>r.fingerprint===fingerprint(p)),p));
+  const keys=providers.map(fingerprint);
+  const rows=(await pool.query("SELECT fingerprint,provider_id,result-'sourceModels' AS result,updated_at,last_success_at FROM app_model_provider_catalog WHERE fingerprint=ANY($1::text[])",[keys])).rows;
+  const byKey=new Map(rows.map(r=>[String(r.fingerprint),r]));
+  return providers.map((p,i)=>entry(byKey.get(keys[i]),p));
 }
 type CacheRow={revision:string;result:ProviderCatalogResult;updated_at:Date;last_success_at:Date|null};
 const cacheRow=async (tx:PoolClient,key:string)=>(await tx.query<CacheRow>(

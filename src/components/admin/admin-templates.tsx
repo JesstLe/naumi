@@ -1,8 +1,8 @@
 "use client";
 import { CachedImage } from "@/components/cached-image";
 
-import { cdnUrl } from "@/lib/cdn";
-import { useEffect, useMemo, useState } from "react";
+import { cdnThumb, cdnUrl } from "@/lib/cdn";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import {
   Loader2,
   Pencil,
@@ -138,8 +138,9 @@ export function AdminTemplates({ token }: Props) {
     void load(token);
   }, [token]);
 
+  const deferredQuery = useDeferredValue(query);
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
       (t) =>
@@ -149,7 +150,7 @@ export function AdminTemplates({ token }: Props) {
         t.industry.toLowerCase().includes(q) ||
         t.prompt.toLowerCase().includes(q)
     );
-  }, [list, query]);
+  }, [list, deferredQuery]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE));
   const visible = filtered.slice(page * PAGE, (page + 1) * PAGE);
@@ -290,7 +291,7 @@ export function AdminTemplates({ token }: Props) {
                     <td className="px-4 py-2">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <CachedImage
-                        src={cdnUrl(t.image)}
+                        src={cdnThumb(t.image, 256)}
                         alt=""
                         loading="lazy"
                         className="h-10 w-14 rounded border border-border object-cover"

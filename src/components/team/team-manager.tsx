@@ -51,27 +51,36 @@ export function TeamManager({ admin = false, standalone = false, initialTeamId =
   const [content, setContent] = useState<ContentPage | null>(null), [contentError, setContentError] = useState(""), [contentLoading, setContentLoading] = useState(false);
   const [conversation, setConversation] = useState<{ row: ContentRow; page: number } | null>(null);
   const [messages, setMessages] = useState<{ total: number; messages: { role: string; text: string; truncated: boolean }[]; page: number; size: number } | null>(null);
-  const command = useRef<{ payload: string; id: string } | null>(null), loadSeq = useRef(0);
+  const command = useRef<{ payload: string; id: string } | null>(null), loadSeq = useRef(0), teamIdRef = useRef(initialTeamId);
+  teamIdRef.current = teamId;
   const createTeamId = useRef("");
   const selectedEmail = selected?.email, scopeId = data.team?.id;
   const invalidateLoads = useCallback(() => { ++loadSeq.current; }, []);
-  const load = useCallback(async (id = teamId) => {
+  const load = useCallback(async (id?: string, skipTeamList = false) => {
     const seq = ++loadSeq.current; setLoading(true); setError("");
+    let targetId = id !== undefined ? id : teamIdRef.current;
     try {
-      if (admin) {
+      if (admin && !skipTeamList) {
         const list = await json<TeamSnapshot>("/api/admin/teams"); if (seq !== loadSeq.current) return;
         setTeams(list.teams || []);
-        if (!id) id = list.teams?.[0]?.id || "";
+        if (!targetId) targetId = list.teams?.[0]?.id || "";
       }
-      const result = await json<TeamSnapshot>(`/api/team${id ? `?teamId=${id}` : ""}`);
+      const result = await json<TeamSnapshot>(`/api/team${targetId ? `?teamId=${targetId}` : ""}`);
       if (seq !== loadSeq.current) return;
-      setData(result); setTeamId(result.team?.id || id);
+      const resolvedId = result.team?.id || targetId;
+      teamIdRef.current = resolvedId;
+      setData(result); setTeamId(resolvedId);
       setSelected(old => old ? result.members.find(m => m.email === old.email) || null : null);
     } catch (e) { if (seq === loadSeq.current) { setError((e as Error).message); setTeams([]); setEditor(null); setPassword(""); setData({ team: null, members: [] }); setSelected(null); setContent(null); setConversation(null); setMessages(null); } }
     finally { if (seq === loadSeq.current) setLoading(false); }
-  }, [admin, teamId]);
-  useEffect(() => { void load(); return invalidateLoads; }, [load, invalidateLoads, user?.email]);
-  useEffect(() => { setTeams([]); setData({ team: null, members: [] }); setSelected(null); setContent(null); setConversation(null); setMessages(null); setEditor(null); setPassword(""); }, [user?.email, initialTeamId]);
+  }, [admin]);
+  useEffect(() => {
+    teamIdRef.current = initialTeamId;
+    setTeamId(initialTeamId);
+    setTeams([]); setData({ team: null, members: [] }); setSelected(null); setContent(null); setConversation(null); setMessages(null); setEditor(null); setPassword("");
+    void load(initialTeamId);
+    return invalidateLoads;
+  }, [load, invalidateLoads, user?.email, initialTeamId]);
   useEffect(() => {
     if (!selectedEmail || !scopeId) { setContent(null); return; }
     const controller = new AbortController(); setContentLoading(true); setContentError(""); setContent(null); setConversation(null); setMessages(null);
@@ -111,7 +120,7 @@ export function TeamManager({ admin = false, standalone = false, initialTeamId =
     <header className={styles.header}><div>{(!admin || standalone) && <Link className={styles.back} href="/dashboard"><ArrowLeft size={16} />工作台</Link>}<h1><Building2 size={25} />{admin ? "团队与子账号" : data.team?.name || "团队管理"}</h1></div><div className={styles.actions}><button onClick={() => void load()} disabled={loading || pending}><RefreshCw size={16} />刷新</button>{admin && <button className={styles.primary} onClick={() => openEditor({ kind: "create" })}><Plus size={16} />新建团队</button>}</div></header>
     {error && <div role="alert" className={styles.error}>{error}{error === "请先登录" && <button onClick={() => openAuth()}>登录</button>}</div>}
     {notice && <p role="status" className={styles.notice}>{notice}</p>}
-    {admin && teams.length > 0 && <label className={styles.teamSelect}>团队<select aria-label="选择团队" value={teamId} disabled={pending} onChange={e => { setSelected(null); setData({ team: null, members: [] }); setTeamId(e.target.value); }}>{teams.map(t => <option key={t.id} value={t.id}>{t.name} · {identity(t.owner_email)}</option>)}</select></label>}
+    {admin && teams.length > 0 && <label className={styles.teamSelect}>团队<select aria-label="选择团队" value={teamId} disabled={pending} onChange={e => { const nextId = e.target.value; setSelected(null); setData({ team: null, members: [] }); setTeamId(nextId); void load(nextId, true); }}>{teams.map(t => <option key={t.id} value={t.id}>{t.name} · {identity(t.owner_email)}</option>)}</select></label>}
     {loading ? <div className={styles.empty}>加载中…</div> : data.team ? <>
       <div className={styles.stats}><div><Users size={20} /><span>子账号<strong>{data.members.length}</strong></span></div><div><ShieldCheck size={20} /><span>负责人<strong>{identity(data.team.owner_email)}</strong></span></div><div><Clock3 size={20} /><span>授权上限<strong>{datetime(data.team.authorized_until)}</strong></span></div></div>
       {admin && <div className={styles.actions}><button onClick={() => openEditor({ kind: "team" })}>编辑授权{!data.team.enabled && "（已停用）"}</button><button onClick={() => openEditor({ kind: "attach" })}><Plus size={16} />绑定账号</button></div>}

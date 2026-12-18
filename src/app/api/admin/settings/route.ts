@@ -55,7 +55,8 @@ export async function GET(req: Request) {
   const blocked = await guard(req);
   if (blocked) return blocked;
   try {
-    return NextResponse.json({ ...await getAdminView(), modelConfigurationActive: await modelConfigurationEnabled() });
+    const [view, modelConfigurationActive] = await Promise.all([getAdminView(), modelConfigurationEnabled()]);
+    return NextResponse.json({ ...view, modelConfigurationActive });
   } catch (error) {
     return NextResponse.json({ error: error instanceof ModelConfigError ? error.message : "管理设置暂时不可用" }, { status: 503 });
   }

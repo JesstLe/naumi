@@ -84,14 +84,25 @@ export async function mutateGrant(actor: TeamActor, command: z.infer<typeof gran
   } catch (error) { await tx.query("ROLLBACK"); throw error; } finally { tx.release(); }
 }
 export async function listGrants(search: string, page: number) {
-  await ensureTeamSchema(); const pool = getPool(), q = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
-  const where = "(u.email ILIKE $1 OR u.name ILIKE $1)";
-  const rows = (await pool.query(`SELECT u.email,u.name,u.role,u.banned,u.account_expires_at,g.scope,g.starts_at,g.expires_at,g.enabled,g.revoked_at,g.version,g.updated_at,
-    t.name AS team_name,t.id AS team_id,m.team_id AS member_team_id FROM app_users u
-    LEFT JOIN app_team_access_grants g ON g.email=u.email LEFT JOIN app_account_teams t ON t.owner_email=u.email
-    LEFT JOIN app_account_team_members m ON m.email=u.email WHERE ${where}
-    ORDER BY (g.email IS NOT NULL) DESC,u.name,u.email LIMIT 20 OFFSET $2`, [q,(page-1)*20])).rows;
-  const total = Number((await pool.query(`SELECT count(*) FROM app_users u WHERE ${where}`, [q])).rows[0].count);
+  await ensureTeamSchema(); const pool = getPool(), hasSearch = search.length > 0;
+  const q = `%${search.replace(/[\\%_]/g, "\\$&")}%`, offset = (page - 1) * 20;
+  const [rowsResult, countResult] = await Promise.all([
+    hasSearch
+      ? pool.query(`SELECT u.email,u.name,u.role,u.banned,u.account_expires_at,g.scope,g.starts_at,g.expires_at,g.enabled,g.revoked_at,g.version,g.updated_at,
+          t.name AS team_name,t.id AS team_id,m.team_id AS member_team_id FROM app_users u
+          LEFT JOIN app_team_access_grants g ON g.email=u.email LEFT JOIN app_account_teams t ON t.owner_email=u.email
+          LEFT JOIN app_account_team_members m ON m.email=u.email WHERE (u.email ILIKE $1 OR u.name ILIKE $1)
+          ORDER BY (g.email IS NOT NULL) DESC,u.name,u.email LIMIT 20 OFFSET $2`, [q, offset])
+      : pool.query(`SELECT u.email,u.name,u.role,u.banned,u.account_expires_at,g.scope,g.starts_at,g.expires_at,g.enabled,g.revoked_at,g.version,g.updated_at,
+          t.name AS team_name,t.id AS team_id,m.team_id AS member_team_id FROM app_users u
+          LEFT JOIN app_team_access_grants g ON g.email=u.email LEFT JOIN app_account_teams t ON t.owner_email=u.email
+          LEFT JOIN app_account_team_members m ON m.email=u.email
+          ORDER BY (g.email IS NOT NULL) DESC,u.name,u.email LIMIT 20 OFFSET $1`, [offset]),
+    hasSearch
+      ? pool.query(`SELECT count(*) FROM app_users u WHERE (u.email ILIKE $1 OR u.name ILIKE $1)`, [q])
+      : pool.query(`SELECT count(*) FROM app_users`),
+  ]);
+  const rows = rowsResult.rows, total = Number(countResult.rows[0].count);
   return { rows:rows.map(r=>({ ...r,status:r.scope ? grantStatus(r) : "ungranted" })),total,page,size:20 };
 }
 export async function grantAudit(email: string, page: number) {

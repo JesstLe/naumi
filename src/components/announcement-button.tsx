@@ -9,13 +9,19 @@ import styles from "./announcement-button.module.css";
 const validVersion=(value:string)=>/^[1-9]\d{8,10}$/.test(value);
 const watermark=(value:string|null)=>value&&validVersion(value)?value:"0";
 type Notes={version:string;entries:PublicReleaseNote[];status:"loading"|"ready"|"error"};
+const notesCache=new Map<string,PublicReleaseNote[]>();
+const notesInFlight=new Map<string,Promise<PublicReleaseNote[]>>();
 
 /** Public announcements follow the live version, even when an old canvas stays open. */
 export function AnnouncementButton({endpoint,publishedVersion,loadedVersion,refreshKey=0,english=false,onOpen,placement="above"}:{endpoint:string;publishedVersion:string;loadedVersion:string;refreshKey?:number;english?:boolean;onOpen?:()=>void;placement?:"above"|"below"}){
  const {user,ready}=useAuth(),L=(zh:string,en:string)=>english?en:zh;
  const storageKey=`naumi:announcements:read:${encodeURIComponent(user?.email.toLowerCase()||"guest")}`;
+ const cacheKey=`${endpoint}\0${publishedVersion}`;
  const [read,setRead]=useState({key:"",version:"0"}),[open,setOpen]=useState(false),[retry,setRetry]=useState(0);
- const [notes,setNotes]=useState<Notes>({version:"",entries:[],status:"loading"});
+ const [notes,setNotes]=useState<Notes>(()=>{
+  const cached=validVersion(publishedVersion)?notesCache.get(cacheKey):undefined;
+  return cached?{version:publishedVersion,entries:cached,status:"ready"}:{version:"",entries:[],status:"loading"};
+ });
  const root=useRef<HTMLDivElement>(null),trigger=useRef<HTMLButtonElement>(null),close=useRef<HTMLButtonElement>(null);
  useEffect(()=>{
   if(!ready)return;
@@ -24,17 +30,23 @@ export function AnnouncementButton({endpoint,publishedVersion,loadedVersion,refr
   window.addEventListener("storage",sync);return()=>window.removeEventListener("storage",sync);
  },[ready,storageKey]);
  useEffect(()=>{
-  const controller=new AbortController();let active=true;
+  let active=true;
   if(!validVersion(publishedVersion)){setNotes({version:publishedVersion,entries:[],status:"ready"});return;}
+  if(retry===0){
+   const cached=notesCache.get(cacheKey);
+   if(cached){setNotes({version:publishedVersion,entries:cached,status:"ready"});return;}
+  }
   setNotes(previous=>previous.version===publishedVersion&&previous.status==="ready"?previous:{version:publishedVersion,entries:[],status:"loading"});
-  const timer=setTimeout(()=>controller.abort(),10000);
-  void fetch(`${endpoint}?version=${encodeURIComponent(publishedVersion)}`,{cache:"no-store",signal:controller.signal})
-   .then(async response=>{if(!response.ok)throw Error("Unavailable");const body=await response.json();if(body.version!==publishedVersion)throw Error("Version mismatch");const entries=validatePublicReleaseNotes(body.entries);if(entries.some(n=>Number(n.version)>Number(publishedVersion)))throw Error("Unpublished note");return entries;})
+  const existing=retry===0?notesInFlight.get(cacheKey):undefined;
+  const promise=existing??fetch(`${endpoint}?version=${encodeURIComponent(publishedVersion)}`,{cache:"no-store",signal:AbortSignal.timeout(10000)})
+   .then(async response=>{if(!response.ok)throw Error("Unavailable");const body=await response.json();if(body.version!==publishedVersion)throw Error("Version mismatch");const entries=validatePublicReleaseNotes(body.entries);if(entries.some(n=>Number(n.version)>Number(publishedVersion)))throw Error("Unpublished note");notesCache.set(cacheKey,entries);return entries;})
+   .finally(()=>{if(notesInFlight.get(cacheKey)===promise)notesInFlight.delete(cacheKey);});
+  if(!existing)notesInFlight.set(cacheKey,promise);
+  void promise
    .then(entries=>{if(active)setNotes({version:publishedVersion,entries,status:"ready"});})
-   .catch(()=>{if(active)setNotes({version:publishedVersion,entries:[],status:"error"});})
-   .finally(()=>clearTimeout(timer));
-  return()=>{active=false;clearTimeout(timer);controller.abort();};
- },[endpoint,publishedVersion,retry,refreshKey]);
+   .catch(()=>{if(active)setNotes({version:publishedVersion,entries:[],status:"error"});});
+  return()=>{active=false;};
+ },[endpoint,publishedVersion,cacheKey,retry,refreshKey]);
  useEffect(()=>{
   if(!open)return;close.current?.focus();
   const outside=(event:PointerEvent)=>{if(!root.current?.contains(event.target as Node))setOpen(false);};

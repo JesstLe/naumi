@@ -18,8 +18,11 @@ export async function GET(request: Request) {
   }
   try {
     request.signal.throwIfAborted();
-    await logBiAccess(auth.actor, "view", query.section, query.email);
-    return biJson(await queryBi(query, undefined, request.signal));
+    const [, data] = await Promise.all([
+      logBiAccess(auth.actor, "view", query.section, query.email),
+      queryBi(query, undefined, request.signal),
+    ]);
+    return biJson(data);
   } catch (error) {
     return biReadFailure(error, request.signal, "BI 查询失败，请稍后重试或检查数据库状态");
   }
