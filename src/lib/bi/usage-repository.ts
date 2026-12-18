@@ -48,14 +48,18 @@ export async function readUserUsage(tx: ReadClient, query: UsageQuery, scope?: U
     if (has("app_account_team_members")) links.push("SELECT m.email,t.id,t.name,2 FROM app_account_team_members m JOIN app_account_teams t ON t.id=m.team_id");
   }
   const tenancy = links.length ? `SELECT DISTINCT ON(email) email,tenant_id,company FROM (${links.join(" UNION ALL ")}) x ORDER BY email,priority,tenant_id` : "SELECT NULL::text email,NULL::uuid tenant_id,''::text company WHERE false";
-  const filter = (email: string) => `(${email} IS NOT NULL AND ${reportAccountVisibleSql(email)} AND ($3::text='' OR ${email}=$3)
+  const selectedTenant = scope ? null : query.tenantId || null;
+  const needsDirectoryFilter = Boolean(query.q || selectedTenant);
+  const filter = (email: string) => needsDirectoryFilter
+    ? `(${email} IS NOT NULL AND ${reportAccountVisibleSql(email)} AND ($3::text='' OR ${email}=$3)
     AND (($4::text='' AND $5::uuid IS NULL) OR ${email} IN (SELECT email FROM matching_accounts)
       OR ($5::uuid IS NULL AND ${email} NOT IN (SELECT email FROM account_directory)
         AND position(lower($4) in lower(${email}||'  '))>0))
-    AND ($6::text[] IS NULL OR ${email}=ANY($6)))`;
+    AND ($6::text[] IS NULL OR ${email}=ANY($6)))`
+    : `(${email} IS NOT NULL AND ${reportAccountVisibleSql(email)} AND ($3::text='' OR ${email}=$3)
+    AND $4::text='' AND $5::uuid IS NULL AND ($6::text[] IS NULL OR ${email}=ANY($6)))`;
   // Enterprise reads use the authorized historical account cohort. Membership is
   // not retroactively assigned as a frozen tenant to old tasks.
-  const selectedTenant = scope ? null : query.tenantId || null;
   const values = [query.start, query.end, query.email, query.q, selectedTenant, scope ? [...scope.allowedEmails] : null, query.size, (query.page - 1) * query.size];
   const range = (alias: string) => `${alias}.created_at >= $1::timestamptz AND ${alias}.created_at < $2::timestamptz AND ${filter(`${alias}.email`)}`;
   const selectFact = (email: string, at: string, source: string, expressions: Partial<Record<(typeof numericKeys)[number], string>>, activity: string, from: string) =>
@@ -134,15 +138,18 @@ export async function readUserUsage(tx: ReadClient, query: UsageQuery, scope?: U
   const emptyFact = selectFact("NULL::text", "now()", "none", {}, "false", "WHERE false");
   const sums = (alias: string) => numericKeys.map(k => `COALESCE(sum(${alias}."${k}"),0) AS "${k}"`).join(",");
   const sortColumns = { consumed: "consumed", delivered: "delivered", tasks: "tasks", activeDays: "activeDays", modelCalls: "modelCalls" } as const;
-  const result = await tx.query(`WITH tenancy AS MATERIALIZED (${tenancy}),
-    account_directory AS MATERIALIZED (
+  const directoryCtes = needsDirectoryFilter
+    ? `account_directory AS MATERIALIZED (
       SELECT i.email,COALESCE(u.name,'') name,COALESCE(t.company,'') company,t.tenant_id
       FROM (SELECT email FROM app_users UNION SELECT email FROM tenancy) i
       LEFT JOIN app_users u ON u.email=i.email LEFT JOIN tenancy t ON t.email=i.email
     ), matching_accounts AS MATERIALIZED (
       SELECT email FROM account_directory WHERE ($4::text='' OR position(lower($4) in lower(email||' '||name||' '||company))>0)
         AND ($5::uuid IS NULL OR tenant_id=$5)
-    ),${sourceCtes.length ? sourceCtes.join(",") + "," : ""}facts AS MATERIALIZED (${facts.join(" UNION ALL ") || emptyFact}),
+    ),`
+    : "";
+  const result = await tx.query(`WITH tenancy AS MATERIALIZED (${tenancy}),
+    ${directoryCtes}${sourceCtes.length ? sourceCtes.join(",") + "," : ""}facts AS MATERIALIZED (${facts.join(" UNION ALL ") || emptyFact}),
     user_totals AS (SELECT email,${sums("f")},count(DISTINCT day) FILTER(WHERE activity) AS "activeDays",max(occurred_at) FILTER(WHERE activity) AS "lastActivityAt" FROM facts f GROUP BY email),
     identities AS (SELECT u.email FROM app_users u WHERE ${filter("u.email")} UNION SELECT email FROM user_totals),
     people AS (SELECT i.email,COALESCE(u.name,'') name,COALESCE(t.company,'') company,t.tenant_id AS "tenantId",COALESCE(u.role,'unknown') role,

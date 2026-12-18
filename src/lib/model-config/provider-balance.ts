@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { Pool,PoolClient } from 'pg';
 import {getPool} from "@/platform/db/pool";
 import {checkReadClientSocket,ReportReadBusy,withOwnedReportClient} from '@/platform/db/owned-read-client';
-import {getSetting,setSetting} from "@/lib/settings/repository";
+import {getSetting,getSettings,setSetting} from "@/lib/settings/repository";
 import { decryptAtRest } from '@/lib/settings';
 import { settingsSecret } from '@/lib/settings-secret';
 import { readBounded } from '@/lib/supplier-cost/io';
@@ -56,7 +56,9 @@ const credentialSlot=(ref:string,providerId:string)=>JSON.stringify([ref,provide
 type Dependencies = {
   readCredential?: (ref: string, providerId: string) => Promise<string | null>;
   readCredentials?: (refs:readonly CredentialRef[],signal?:AbortSignal)=>Promise<ReadonlyMap<string,string>>;
-  readCache: (key: string,signal?:AbortSignal) => Promise<string | null>; writeCache: (key: string, value: string) => Promise<unknown>;
+  readCache: (key: string,signal?:AbortSignal) => Promise<string | null>;
+  readCaches?: (keys: readonly string[], signal?: AbortSignal) => Promise<ReadonlyMap<string, string | null>>;
+  writeCache: (key: string, value: string) => Promise<unknown>;
   transport: (baseUrl: string, options: ValidationOptions) => typeof fetch;
   secret: string; now?: () => number; adapters?: readonly ProviderBalanceAdapter[]; validation?: ValidationOptions;
 };
@@ -123,7 +125,7 @@ export function createProviderBalanceService(deps: Dependencies) {
       return { status: 'error', measurement: null, checkedAt: null, attemptedAt, errorCode: timeout ? 'TIMEOUT' : 'NETWORK_ERROR' };
     }
   }
-  async function read(target: AccountTarget, refresh: boolean,signal:AbortSignal): Promise<ProviderAccountBalance> {
+  async function read(target: AccountTarget, refresh: boolean,signal:AbortSignal, prefetchedCaches?: ReadonlyMap<string, string | null>): Promise<ProviderAccountBalance> {
     signal.throwIfAborted();
     const summary = {
       accountId: target.id, accountLabel: `凭据账户 ${target.id.slice(0, 8)}`, identity: 'published_credential' as const,
@@ -133,7 +135,7 @@ export function createProviderBalanceService(deps: Dependencies) {
     if (!target.adapter || !target.apiKey) return { ...summary, ...await probe(target,signal), cache: { state: 'none', expiresAt: null, persisted: false, refreshLimited: false }, lastKnown: null };
     const key = 'provider-balance:v2:' + digest(target.id + ':' + target.adapter.source.revision);
     let cached: CacheRecord | null = null;
-    try { const raw = await deps.readCache(key,signal); if (raw) { const parsed = cacheSchema.safeParse(JSON.parse(raw)); if (parsed.success && parsed.data.accountId === target.id && parsed.data.adapterRevision === target.adapter.source.revision && (!parsed.data.errorCode || knownErrors.has(parsed.data.errorCode as BalanceErrorCode)) && (parsed.data.status !== 'ok' || parsed.data.measurement)) cached = parsed.data; } }
+    try { const raw = prefetchedCaches?.has(key) ? (prefetchedCaches.get(key) ?? null) : await deps.readCache(key,signal); if (raw) { const parsed = cacheSchema.safeParse(JSON.parse(raw)); if (parsed.success && parsed.data.accountId === target.id && parsed.data.adapterRevision === target.adapter.source.revision && (!parsed.data.errorCode || knownErrors.has(parsed.data.errorCode as BalanceErrorCode)) && (parsed.data.status !== 'ok' || parsed.data.measurement)) cached = parsed.data; } }
     catch(error){signal.throwIfAborted();if(error instanceof ReportReadBusy)throw error;/* Cache otherwise optional. */}
     signal.throwIfAborted();
     const age = cached ? now() - Date.parse(cached.attemptedAt) : Infinity;
@@ -150,12 +152,12 @@ export function createProviderBalanceService(deps: Dependencies) {
   }
   /** Each page owns one subscription. A disconnected page can't end a shared
    * upstream request still needed by a different page. */
-  async function subscribe(target:AccountTarget,refresh:boolean,signal?:AbortSignal){
+  async function subscribe(target:AccountTarget,refresh:boolean,signal?:AbortSignal,prefetchedCaches?:ReadonlyMap<string,string | null>){
     signal?.throwIfAborted();
     let work=inFlight.get(target.id);
     if(!work){
       const controller=new AbortController();
-      const created={controller,waiters:0,result:read(target,refresh,controller.signal)};
+      const created={controller,waiters:0,result:read(target,refresh,controller.signal,prefetchedCaches)};
       inFlight.set(target.id,created);work=created;
       const clear=()=>{if(inFlight.get(target.id)===created)inFlight.delete(target.id);};
       void created.result.then(clear,clear);
@@ -184,11 +186,21 @@ export function createProviderBalanceService(deps: Dependencies) {
       const cancelled=new AbortController(),active=signal?AbortSignal.any([signal,cancelled.signal]):cancelled.signal;
       try{
         const accounts=await targets(providers,active),results:ProviderAccountBalance[]=new Array(accounts.length);
+        let prefetchedCaches: ReadonlyMap<string, string | null> | undefined;
+        if (deps.readCaches) {
+          const cacheKeys = accounts
+            .filter(t => t.adapter && t.apiKey)
+            .map(t => 'provider-balance:v2:' + digest(t.id + ':' + t.adapter!.source.revision));
+          if (cacheKeys.length) {
+            try { prefetchedCaches = await deps.readCaches(cacheKeys, active); }
+            catch (error) { active.throwIfAborted(); if (error instanceof ReportReadBusy) throw error; }
+          }
+        }
         let cursor=0;
         await Promise.all(Array.from({length:Math.min(4,accounts.length)},async()=>{
           while(cursor<accounts.length){
             active.throwIfAborted();
-            const index=cursor++,target=accounts[index],result=await subscribe(target,refresh,active);
+            const index=cursor++,target=accounts[index],result=await subscribe(target,refresh,active,prefetchedCaches);
             results[index]={...result,providers:target.providers.map(provider=>({id:provider.id,name:provider.name,enabled:provider.enabled}))};
           }
         }));
@@ -242,9 +254,10 @@ export function createPublishedProviderBalanceReader(pool: Pool, service: Return
     const row = await balanceRead(pool,signal,async sql=>(await sql.query(`SELECT v.version,v.config FROM app_model_config_state s JOIN app_model_config_versions v ON v.version=s.active_version WHERE s.singleton=true`)).rows[0]);
     if (!row) throw new Error('CONFIG_UNAVAILABLE');
     const providers = modelConfigSchema.shape.providers.parse(row.config.providers);
-    const result = await service.overview(providers, Number(row.version), refresh,signal);
-    signal?.throwIfAborted();
-    const activity = includeActivity ? await readProviderActivity(pool, row.config, providers,undefined,signal) : undefined;
+    const [result, activity] = await Promise.all([
+      service.overview(providers, Number(row.version), refresh, signal),
+      includeActivity ? readProviderActivity(pool, row.config, providers, undefined, signal) : Promise.resolve(undefined),
+    ]);
     signal?.throwIfAborted();
     const current = await balanceRead(pool,signal,async sql=>(await sql.query('SELECT active_version FROM app_model_config_state WHERE singleton=true')).rows[0]?.active_version);
     signal?.throwIfAborted();
@@ -259,7 +272,9 @@ export async function providerBalanceOverview(refresh = false, includeActivity =
   if (!defaultService) defaultService = createProviderBalanceService({
     secret: settingsSecret(),
     readCredentials:(refs,signal)=>readProviderBalanceCredentials(pool,refs,signal),
-    readCache:(key,signal)=>balanceRead(pool,signal,tx=>getSetting(key,tx)),writeCache:setSetting,
+    readCache:(key,signal)=>balanceRead(pool,signal,tx=>getSetting(key,tx)),
+    readCaches:(keys,signal)=>balanceRead(pool,signal,async tx=>{const raw=await getSettings(keys,tx);const map=new Map<string,string | null>();for(const k of keys)map.set(k,raw[k]??null);return map;}),
+    writeCache:setSetting,
     validation: { trustedOrigins: (process.env.MODEL_CONFIG_TRUSTED_ORIGINS || '').split(/[\s,]+/).filter(Boolean) },
     transport: (baseUrl, validation) => modelEndpointFetch(baseUrl, validation, { providerId: 'balance-read-only', timeoutMs: PROBE_TIMEOUT_MS, costDisabled: true }),
   });

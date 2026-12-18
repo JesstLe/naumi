@@ -3,6 +3,7 @@ import { USER_POSITIONS } from "@/lib/accounts/positions";
 
 import { useRouter,useSearchParams } from "next/navigation";
 import { AdminCenterShell } from "@/components/admin/center-shell";
+import { replaceAdminQuery } from "@/components/admin/query-navigation";
 import {microsToDecimal} from "@/lib/billing/decimal";
 import { ModelChain } from "./model-chain";
 import { ArtworkMedia } from "./artwork-media";
@@ -591,7 +592,7 @@ export function BiDashboard({ initialSection = "overview", embedded = false }: {
           onSubmit={(event) => {
             event.preventDefault();
             setFilter({ ...draft });
-            router.replace(`/admin/center?${new URLSearchParams({...draft,section})}`,{scroll:false});
+            replaceAdminQuery({ ...draft, section });
             setPage(1);
             setSelected(null);
           }}

@@ -3,7 +3,7 @@ import "server-only";
 import { timingSafeEqual, createHmac } from "crypto";
 import {dbEnabled} from "@/platform/db/pool";
 import {getSetting,setSetting} from "@/lib/settings/repository";
-import { isAdminToken, emailFromToken, bearer } from "@/lib/supabase-admin";
+import { emailFromToken, bearer } from "@/lib/supabase-admin";
 import { supabaseEnabled } from "@/lib/auth-mode";
 import { hashPassword, verifyPassword } from "@/lib/pw";
 import { settingsSecret } from "@/lib/settings-secret";
@@ -109,6 +109,18 @@ export function localAdminOk(request: Request): boolean {
 const adminPasswordStateByRequest = new WeakMap<Request, Promise<{ configured: boolean; authenticated: boolean }>>();
 const requireAdminByRequest = new WeakMap<Request, Promise<boolean>>();
 const resolveUserEmailByRequest = new WeakMap<Request, Promise<string | null>>();
+const tokenEmailByRequest = new WeakMap<Request, Promise<string | null>>();
+
+function requestTokenEmail(request: Request): Promise<string | null> {
+  const existing = tokenEmailByRequest.get(request);
+  if (existing) return existing;
+  const pending = emailFromToken(bearer(request));
+  tokenEmailByRequest.set(request, pending);
+  void pending.catch(() => {
+    if (tokenEmailByRequest.get(request) === pending) tokenEmailByRequest.delete(request);
+  });
+  return pending;
+}
 
 export function adminPasswordState(request: Request): Promise<{ configured: boolean; authenticated: boolean }> {
   const existing = adminPasswordStateByRequest.get(request);
@@ -163,7 +175,10 @@ export function requireAdmin(request: Request): Promise<boolean> {
         /* 查失败按非管理员处理 */
       }
     }
-    return isAdminToken(bearer(request));
+    const adminEmail = (process.env.ADMIN_EMAIL ?? "").trim().toLowerCase();
+    if (!adminEmail) return false;
+    const tokenEmail = await requestTokenEmail(request);
+    return !!tokenEmail && tokenEmail === adminEmail;
   })();
   requireAdminByRequest.set(request, pending);
   void pending.catch(() => {
@@ -187,7 +202,7 @@ export function resolveUserEmail(
   const existing = resolveUserEmailByRequest.get(request);
   if (existing) return existing;
   const pending = (async () => {
-    const tokenEmail = await emailFromToken(bearer(request));
+    const tokenEmail = await requestTokenEmail(request);
     if (tokenEmail) return tokenEmail;
     if (!supabaseEnabled) {
       // 原生多用户:已登录用户的会话 cookie。

@@ -14,8 +14,11 @@ export async function GET(request: Request) {
   catch (error) { return biJson({ error: error instanceof Error ? error.message : "筛选条件无效" }, 400); }
   try {
     request.signal.throwIfAborted();
-    await logBiAccess(auth.actor, "view", "usage", query.email);
-    return biJson(await queryUserUsage(query, request.signal, view));
+    const [, data] = await Promise.all([
+      logBiAccess(auth.actor, "view", "usage", query.email),
+      queryUserUsage(query, request.signal, view),
+    ]);
+    return biJson(data);
   } catch (error) {
     return biReadFailure(error, request.signal, "用户用量读取失败，请稍后重试");
   }

@@ -25,9 +25,24 @@ export async function costsSummary(ledger: ReturnType<typeof createSupplierLedge
   // Filter calls once for counts and currencies. The qualifying operations are
   // ranked by their last call across the whole chain, even outside the filter.
   // Only the latest 500 chains need a full rollup; amounts stay decimal strings.
+  const wholeChainMatched = !f.status && !f.model && !f.publicModel && !f.account && !f.from && !f.to && !f.email && !f.feature && !f.order;
+  const newestCte = wholeChainMatched
+    ? `newest AS MATERIALIZED (
+      SELECT m.operation_id,m.last_started_at AS started_at
+      FROM matched m
+      WHERE m.scope=2 ORDER BY m.last_started_at DESC,m.operation_id LIMIT 500
+    )`
+    : `newest AS MATERIALIZED (
+      SELECT m.operation_id,recent.started_at
+      FROM matched m CROSS JOIN LATERAL (
+        SELECT c.started_at FROM app_supplier_calls c WHERE c.operation_id=m.operation_id ORDER BY c.started_at DESC LIMIT 1
+      ) recent
+      WHERE m.scope=2 ORDER BY recent.started_at DESC,m.operation_id LIMIT 500
+    )`;
   const {stats,currencies,groups}=(await query.query<{stats:CostTotals;currencies:CurrencyTotals[];groups:any[]}>(`
     WITH matched AS MATERIALIZED (
       SELECT GROUPING(currency,operation_id) AS scope,currency,operation_id,count(*)::int AS calls,
+        max(c.started_at) AS last_started_at,
         count(*) FILTER(WHERE cost_status IN('reported','reconciled'))::int AS confirmed,
         count(*) FILTER(WHERE cost_status='pending')::int AS pending,count(*) FILTER(WHERE cost_status='estimated')::int AS estimated,
         count(*) FILTER(WHERE ${incomplete("c")})::int AS incomplete,sum(cny_micros)::text AS cny_micros,
@@ -36,13 +51,7 @@ export async function costsSummary(ledger: ReturnType<typeof createSupplierLedge
         sum(credits_micros)::text AS supplier_credits_micros
       FROM app_supplier_calls c ${where}
       GROUP BY GROUPING SETS ((),(currency),(operation_id))
-    ), newest AS MATERIALIZED (
-      SELECT m.operation_id,recent.started_at
-      FROM matched m CROSS JOIN LATERAL (
-        SELECT c.started_at FROM app_supplier_calls c WHERE c.operation_id=m.operation_id ORDER BY c.started_at DESC LIMIT 1
-      ) recent
-      WHERE m.scope=2 ORDER BY recent.started_at DESC,m.operation_id LIMIT 500
-    ), chain_rollups AS (
+    ), ${newestCte}, chain_rollups AS (
       SELECT n.operation_id,n.started_at,full_chain.* FROM newest n CROSS JOIN LATERAL (
         SELECT min(c.user_email) AS user_email,min(c.feature) AS feature,count(*)::int AS calls,
           sum(c.cny_micros)::text AS cny_micros,count(*) FILTER(WHERE ${incomplete("c")})::int AS incomplete

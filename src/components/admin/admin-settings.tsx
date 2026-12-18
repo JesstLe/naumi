@@ -1,20 +1,23 @@
 "use client";
 import {useEffect,useState} from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import {usePathname,useRouter,useSearchParams} from "next/navigation";
 import {ShieldCheck,KeyRound,Users,ImageIcon,Server,Database,LayoutGrid,MessageSquare,Shirt,Palette,FileText,Ticket,Activity} from "lucide-react";
-import {AdminUsagePanel} from "./usage/usage-panel";
-import {AdminTemplates} from "./admin-templates";
-import {AdminTryon} from "./admin-tryon";
-import {AdminPrompts} from "./admin-prompts";
-import {DeployCenter} from "@/components/operator/deploy-center";
-import {RelayTokensClient} from "@/components/operator/relay-tokens-client";
-import {CardkeysAdmin} from "@/components/operator/cardkeys-admin";
 import {useSettingsSession} from "./settings/use-settings-session";
 import {AdminApiSettings} from "./settings/api-panel";
 import {AdminAuthSettings} from "./settings/auth-panel";
 import {AdminSiteSettings} from "./settings/site-panel";
 import {AdminCreditSettings} from "./settings/credits-panel";
+
+const panelLoading = () => <div className="py-8 text-sm text-muted-foreground">正在加载面板…</div>;
+const AdminUsagePanel = dynamic(() => import("./usage/usage-panel").then(m => m.AdminUsagePanel), { loading: panelLoading });
+const AdminTemplates = dynamic(() => import("./admin-templates").then(m => m.AdminTemplates), { loading: panelLoading });
+const AdminTryon = dynamic(() => import("./admin-tryon").then(m => m.AdminTryon), { loading: panelLoading });
+const AdminPrompts = dynamic(() => import("./admin-prompts").then(m => m.AdminPrompts), { loading: panelLoading });
+const DeployCenter = dynamic(() => import("@/components/operator/deploy-center").then(m => m.DeployCenter), { loading: panelLoading });
+const RelayTokensClient = dynamic(() => import("@/components/operator/relay-tokens-client").then(m => m.RelayTokensClient), { loading: panelLoading });
+const CardkeysAdmin = dynamic(() => import("@/components/operator/cardkeys-admin").then(m => m.CardkeysAdmin), { loading: panelLoading });
 
 // 后台左侧分栏(方案 A)
 

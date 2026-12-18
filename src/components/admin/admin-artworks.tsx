@@ -3,7 +3,7 @@ import { CachedImage } from "@/components/cached-image";
 
 import { isHostedImageUrl } from "@/lib/media-url";
 
-import { cdnUrl } from "@/lib/cdn";
+import { cdnThumb, cdnUrl } from "@/lib/cdn";
 import { useEffect, useState } from "react";
 import {
   Loader2,
@@ -281,7 +281,7 @@ export function AdminArtworks({ token }: Props) {
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <CachedImage
-                      src={cdnUrl(a.image)}
+                      src={cdnThumb(a.image, 640)}
                       alt={a.title}
                       loading="lazy"
                       className="h-full w-full object-cover"

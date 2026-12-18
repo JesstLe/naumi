@@ -13,8 +13,32 @@ import theme from './theme.module.css';
 /** Presentation only. Each page and API retains its existing administrator checks. */
 type ShellProps={active:AdminSection;children:React.ReactNode;onBiNavigate?:(section:BiSection)=>void;light?:boolean;deploymentsOnly?:boolean;embedded?:boolean;moduleNavigation?:boolean};
 export function AdminCenterShell({embedded=false,...props}:ShellProps){return embedded?<>{props.children}</>:<AdminShell {...props}/>;}
+const PENDING_TTL_MS = 30_000;
+let pendingSummaryCache: { total: number; at: number } | null = null;
+let pendingSummaryInFlight: Promise<number | null> | null = null;
+
+async function fetchPendingSummary(): Promise<number | null> {
+  if (pendingSummaryInFlight) return pendingSummaryInFlight;
+  const run = fetch('/api/admin/billing/pending?view=summary', { cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+    .then(async response => {
+      if (!response.ok) return null;
+      const data = await response.json();
+      if (typeof data.total === 'number') {
+        pendingSummaryCache = { total: data.total, at: Date.now() };
+        return data.total;
+      }
+      return null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (pendingSummaryInFlight === run) pendingSummaryInFlight = null;
+    });
+  pendingSummaryInFlight = run;
+  return run;
+}
+
 function AdminShell({active,children,deploymentsOnly=false,moduleNavigation=true}:ShellProps){
- const [fleetEnabled,setFleetEnabled]=useState(active==='deployments'),[logoutError,setLogoutError]=useState(''),[pendingTotal,setPendingTotal]=useState(0);
+ const [fleetEnabled,setFleetEnabled]=useState(active==='deployments'),[logoutError,setLogoutError]=useState(''),[pendingTotal,setPendingTotal]=useState(()=>pendingSummaryCache?.total??0);
  const mobile=useRef<HTMLDialogElement>(null),menu=useRef<HTMLButtonElement>(null);
  const pathname=usePathname()||'',search=useSearchParams(),category=adminCategory(active);
  useEffect(()=>{const abort=new AbortController();void fetch('/api/admin/fleet/status',{cache:'no-store',signal:abort.signal}).then(async response=>{if(response.ok){const data=await response.json();if(!abort.signal.aborted)setFleetEnabled(data.enabled===true);}}).catch(()=>{});return()=>abort.abort();},[]);
@@ -23,18 +47,21 @@ function AdminShell({active,children,deploymentsOnly=false,moduleNavigation=true
  const refreshPendingBadge=!deploymentsOnly&&active!=='pending-review';
  useEffect(()=>{
    if(!refreshPendingBadge)return;
-   const abort=new AbortController();
+   let active=true;
+   const fresh=!!pendingSummaryCache&&Date.now()-pendingSummaryCache.at<PENDING_TTL_MS;
    const stop=scheduleVisibleRefresh(async()=>{
-     const response=await fetch('/api/admin/billing/pending?view=summary',{cache:'no-store',signal:abort.signal});
-     if(!response.ok||abort.signal.aborted)return;
-     const data=await response.json();
-     if(!abort.signal.aborted&&typeof data.total==='number')setPendingTotal(data.total);
-   },60_000,true);
-   return()=>{abort.abort();stop();};
+     if(pendingSummaryCache&&Date.now()-pendingSummaryCache.at<PENDING_TTL_MS){
+       if(active)setPendingTotal(pendingSummaryCache.total);
+       return;
+     }
+     const total=await fetchPendingSummary();
+     if(active&&typeof total==='number')setPendingTotal(total);
+   },60_000,!fresh);
+   return()=>{active=false;stop();};
  },[refreshPendingBadge]);
  useEffect(()=>{mobile.current?.close();},[pathname,search]);
  useEffect(()=>{const media=window.matchMedia('(min-width: 801px)');const close=()=>{if(media.matches)mobile.current?.close();};media.addEventListener('change',close);return()=>media.removeEventListener('change',close);},[]);
- async function logout(){try{const response=await fetch('/api/admin/login',{method:'DELETE',cache:'no-store'});if(!response.ok)throw Error();window.location.replace('/admin');}catch{setLogoutError('退出失败，请重试');}}
+ async function logout(){try{const response=await fetch('/api/admin/login',{method:'DELETE',cache:'no-store'});if(!response.ok)throw Error();pendingSummaryCache=null;window.location.replace('/admin');}catch{setLogoutError('退出失败，请重试');}}
  const home=deploymentsOnly?'/admin/deployments':'/admin/center';
  const links=adminEntries.filter(entry=>(!deploymentsOnly||entry.id==='deployments')&&(entry.id!=='deployments'||fleetEnabled));
  const navigation=(isMobile=false)=><><div className={styles.brandRow}><Link className={styles.brand} href={home} prefetch={false} onClick={()=>mobile.current?.close()}><img src="/brand/naumi/symbol-black.svg" width={30} height={30} alt=""/><span>Naumi</span></Link>{isMobile&&<button aria-label="收起管理导航" className={styles.iconButton} onClick={()=>mobile.current?.close()}><X size={20}/></button>}</div>

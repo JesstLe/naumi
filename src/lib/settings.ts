@@ -257,13 +257,14 @@ export async function saveOpenAIBaseUrl(url: string, write: typeof setSetting = 
 }
 
 // 读当前接口地址明文:优先密文解密,兼容历史明文(下次保存即转成密文)。仅服务端内部用。
-export async function readOpenAIBaseUrlPlain(): Promise<string> {
-  const enc = (await getSetting("openai_base_url_enc"))?.trim();
+export async function readOpenAIBaseUrlPlain(prefetched?: Record<string, string | null>): Promise<string> {
+  const settings = prefetched ?? (dbEnabled ? await getSettings(["openai_base_url_enc", "openai_base_url"]) : {});
+  const enc = settings["openai_base_url_enc"]?.trim();
   if (enc) {
     const d = decryptAtRest(enc);
     if (d && d.trim()) return d.trim();
   }
-  const legacy = (await getSetting("openai_base_url"))?.trim();
+  const legacy = settings["openai_base_url"]?.trim();
   return legacy || "";
 }
 
@@ -301,10 +302,11 @@ export async function getCutoutSettings(): Promise<CutoutSettings> {
   let replicateToken = envReplicateToken;
   let replicateModel = envReplicateModel;
   if (dbEnabled) {
-    const b = await getSetting(CUTOUT_BACKEND);
-    const m = await getSetting(OAI_CUTOUT_MODEL);
-    const rt = await getSetting(REPLICATE_TOKEN_ENC);
-    const rm = await getSetting(REPLICATE_MODEL);
+    const settings = await getSettings([CUTOUT_BACKEND, OAI_CUTOUT_MODEL, REPLICATE_TOKEN_ENC, REPLICATE_MODEL]);
+    const b = settings[CUTOUT_BACKEND];
+    const m = settings[OAI_CUTOUT_MODEL];
+    const rt = settings[REPLICATE_TOKEN_ENC];
+    const rm = settings[REPLICATE_MODEL];
     // 旧值 "self"(自托管已下线)一律按 replicate 处理
     backend = b === "openai" ? "openai" : "replicate";
     if (m) openaiModel = m;
@@ -355,10 +357,11 @@ export async function getWechatSettings(): Promise<WechatSettings> {
   let token = envToken;
   let emailDomain = envDomain;
   if (dbEnabled) {
-    const dbAppid = await getSetting(WECHAT_APPID);
-    const enc = await getSetting(WECHAT_SECRET_ENC);
-    const dbToken = await getSetting(WECHAT_TOKEN);
-    const dbDomain = await getSetting(WECHAT_EMAIL_DOMAIN);
+    const settings = await getSettings([WECHAT_APPID, WECHAT_SECRET_ENC, WECHAT_TOKEN, WECHAT_EMAIL_DOMAIN]);
+    const dbAppid = settings[WECHAT_APPID];
+    const enc = settings[WECHAT_SECRET_ENC];
+    const dbToken = settings[WECHAT_TOKEN];
+    const dbDomain = settings[WECHAT_EMAIL_DOMAIN];
     const dbSecret = enc ? decryptAtRest(enc) : null;
     if (dbAppid) appid = dbAppid;
     if (dbSecret) secret = dbSecret;
@@ -689,13 +692,123 @@ function deriveAlipayPublicKey(privateKey: string): string {
   }
 }
 
+const ADMIN_VIEW_SETTING_KEYS = [
+  OAI_KEY_ENC, OAI_MODEL, OAI_MODELS, OAI_CUTOUT_MODEL,
+  "openai_base_url_enc", "openai_base_url",
+  CUTOUT_BACKEND, REPLICATE_TOKEN_ENC, REPLICATE_MODEL,
+  WECHAT_APPID, WECHAT_SECRET_ENC, WECHAT_TOKEN, WECHAT_EMAIL_DOMAIN,
+  ALIPAY_APPID, ALIPAY_PRIVATE_KEY_ENC, ALIPAY_PUBLIC_KEY,
+  WXPAY_MCHID, WXPAY_APIV3_ENC, WXPAY_CERT_ENC, WXPAY_CERT_SERIAL, WXPAY_APPID,
+  SITE_NAME_SETTING, BRAND_LOGO_SETTING, PAGE_ABOUT_SETTING, PAGE_CONTACT_SETTING, PAGE_PLANS_SETTING,
+  MULTI_USER_SETTING, "credits_metering",
+  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS_ENC, SMTP_FROM,
+] as const;
+
 /** Safe-to-display view (never includes the raw key). */
 export async function getAdminView() {
-  const s = await getOpenAISettings();
-  const c = await getCutoutSettings();
-  const w = await getWechatSettings();
-  const p = await getPaymentSettings();
-  const baseUrlPlain = await readOpenAIBaseUrlPlain();
+  const { currentModelExecution } = await import("./model-config/context");
+  const execScope = currentModelExecution();
+  const imageScope = currentModelExecution("image");
+  const stagingGuard = stagingHistoryGuardEnabled();
+  const [settings, billingSnap] = dbEnabled
+    ? await Promise.all([
+        getSettings(ADMIN_VIEW_SETTING_KEYS),
+        import("@/lib/billing/runtime").then(m => m.getBillingRuntime()).then(rt => rt.config.current()),
+      ])
+    : [Object.create(null) as Record<string, string | null>, null];
+
+  // OpenAI settings (matches getOpenAISettings)
+  const envKey = process.env.OPENAI_API_KEY || "";
+  const envModel = process.env.OPENAI_IMAGE_MODEL || "gpt-image-2";
+  const envCutout = process.env.OPENAI_CUTOUT_MODEL || "gpt-image-1";
+  let s: OpenAISettings;
+  if (execScope) {
+    s = { apiKey: execScope.connection.apiKey, model: execScope.frozen.publicModelId, models: [execScope.frozen.publicModelId], cutoutModel: execScope.frozen.publicModelId, source: "db" };
+  } else {
+    const enc = settings[OAI_KEY_ENC];
+    const m = settings[OAI_MODEL];
+    const ms = settings[OAI_MODELS];
+    const cm = settings[OAI_CUTOUT_MODEL];
+    const dbKey = enc ? decryptAtRest(enc) : null;
+    if (dbEnabled && (dbKey || m || ms || cm)) {
+      const model = m || envModel;
+      s = { apiKey: dbKey || envKey, model, models: imageModelCatalog(model, ms), cutoutModel: cm || envCutout, source: dbKey ? "db" : envKey ? "env" : "none" };
+    } else {
+      s = { apiKey: envKey, model: envModel, models: imageModelCatalog(envModel, ""), cutoutModel: envCutout, source: envKey ? "env" : "none" };
+    }
+  }
+
+  // Cutout settings (matches getCutoutSettings)
+  let c: CutoutSettings;
+  if (imageScope?.frozen.feature === "tool.cutout" && imageScope.businessOption) {
+    c = { backend: "openai", openaiModel: imageScope.frozen.publicModelId, replicateToken: "", replicateModel: "" };
+  } else {
+    let backend: CutoutBackend = "replicate";
+    let openaiModel = envCutout;
+    let replicateToken = process.env.REPLICATE_API_TOKEN || "";
+    let replicateModel = process.env.REPLICATE_CUTOUT_MODEL || "men1scus/birefnet";
+    if (dbEnabled) {
+      backend = settings[CUTOUT_BACKEND] === "openai" ? "openai" : "replicate";
+      if (settings[OAI_CUTOUT_MODEL]) openaiModel = settings[OAI_CUTOUT_MODEL]!;
+      const dbToken = settings[REPLICATE_TOKEN_ENC] ? decryptAtRest(settings[REPLICATE_TOKEN_ENC]!) : null;
+      if (dbToken) replicateToken = dbToken;
+      if (settings[REPLICATE_MODEL]) replicateModel = settings[REPLICATE_MODEL]!;
+    }
+    c = { backend, openaiModel, replicateToken, replicateModel };
+  }
+
+  // Wechat settings (matches getWechatSettings)
+  let w: WechatSettings;
+  if (stagingGuard) {
+    w = { appid: "", secret: "", token: "", emailDomain: "staging.invalid", enabled: false };
+  } else {
+    let appid = process.env.WECHAT_MP_APPID ?? "";
+    let secret = process.env.WECHAT_MP_SECRET ?? "";
+    let token = process.env.WECHAT_MP_TOKEN ?? "";
+    let emailDomain = process.env.WECHAT_EMAIL_DOMAIN?.trim() || "wx.naumi.local";
+    if (dbEnabled) {
+      if (settings[WECHAT_APPID]) appid = settings[WECHAT_APPID]!;
+      const dbSecret = settings[WECHAT_SECRET_ENC] ? decryptAtRest(settings[WECHAT_SECRET_ENC]!) : null;
+      if (dbSecret) secret = dbSecret;
+      if (settings[WECHAT_TOKEN]) token = settings[WECHAT_TOKEN]!;
+      if (settings[WECHAT_EMAIL_DOMAIN]) emailDomain = settings[WECHAT_EMAIL_DOMAIN]!;
+    }
+    w = { appid, secret, token, emailDomain, enabled: !!(appid && secret && token) };
+  }
+
+  // Payment settings (matches getPaymentSettings + getPaymentStatus)
+  let p: PaymentSettings;
+  if (stagingGuard) {
+    p = { payEnabled: false, alipayAppid: "", alipayPrivateKey: "", alipayPublicKey: "", wxpayMchid: "", wxpayApiv3: "", wxpayCert: "", wxpayCertSerial: "", wxpayAppid: "" };
+  } else {
+    const payEnabled = billingSnap ? billingSnap.config.switches.recharge : (process.env.NEXT_PUBLIC_RECHARGE_ENABLED ?? "").trim() === "true";
+    const alipayAppid = (dbEnabled && settings[ALIPAY_APPID]) || "";
+    const alipayPrivateKey = (dbEnabled && settings[ALIPAY_PRIVATE_KEY_ENC] ? decryptAtRest(settings[ALIPAY_PRIVATE_KEY_ENC]!) : null) || "";
+    const alipayPublicKey = (dbEnabled && settings[ALIPAY_PUBLIC_KEY]) || "";
+    const wxpayMchid = (dbEnabled && settings[WXPAY_MCHID]) || "";
+    const wxpayApiv3 = (dbEnabled && settings[WXPAY_APIV3_ENC] ? decryptAtRest(settings[WXPAY_APIV3_ENC]!) : null) || "";
+    const wxpayCert = (dbEnabled && settings[WXPAY_CERT_ENC] ? decryptAtRest(settings[WXPAY_CERT_ENC]!) : null) || "";
+    const wxpayCertSerial = (dbEnabled && settings[WXPAY_CERT_SERIAL]) || (process.env.WXPAY_CERT_SERIAL ?? "").trim();
+    const wxpayAppid = (dbEnabled && settings[WXPAY_APPID]) || (process.env.WXPAY_APPID ?? "").trim();
+    p = { payEnabled, alipayAppid, alipayPrivateKey, alipayPublicKey, wxpayMchid, wxpayApiv3, wxpayCert, wxpayCertSerial, wxpayAppid };
+  }
+  const paymentConfigured = (!!p.alipayAppid && !!p.alipayPrivateKey) || (!!p.wxpayMchid && !!p.wxpayApiv3);
+  const rechargeLive = p.payEnabled && paymentConfigured;
+
+  // Signup bonus (matches getSignupBonus)
+  const signupBonus = billingSnap ? billingSnap.config.credits.signup.amount : await getSignupBonus();
+
+  // SMTP configured check (matches getSmtpConfig)
+  let smtpConfigured = false;
+  if (!stagingGuard) {
+    const host = (dbEnabled ? settings[SMTP_HOST]?.trim() : "") || process.env.SMTP_HOST || "";
+    const user = (dbEnabled ? settings[SMTP_USER]?.trim() : "") || process.env.SMTP_USER || "";
+    const passEnc = dbEnabled ? settings[SMTP_PASS_ENC] : null;
+    const pass = (passEnc ? decryptAtRest(passEnc) : null) || process.env.SMTP_PASS || "";
+    smtpConfigured = !!(host && user && pass);
+  }
+
+  const baseUrlPlain = await readOpenAIBaseUrlPlain(settings);
   return {
     model: s.model,
     models: s.models,
@@ -707,7 +820,7 @@ export async function getAdminView() {
     openaiBaseUrlMasked: maskKey(baseUrlPlain),
     openaiBaseUrlSet: !!baseUrlPlain,
     // 新用户注册赠送积分(后台可配)
-    signupBonus: await getSignupBonus(),
+    signupBonus,
     // 抠图后端:replicate(主) / openai(兜底)
     cutoutBackend: c.backend,
     // Replicate BiRefNet(第三方,后台可改 token + 模型):token 绝不回显,只给是否已配 + 掩码
@@ -723,7 +836,7 @@ export async function getAdminView() {
     // 支付:可回显的明文 + 敏感字段掩码 + 各自是否已配
     payEnabled: p.payEnabled,
     // 前端当前是否在显示「在线充值」(= 开关开 且 已配置收款信息)。
-    rechargeLive: (await getPaymentStatus()).enabled,
+    rechargeLive,
     alipayAppid: p.alipayAppid,
     alipayPublicKey: p.alipayPublicKey,
     alipayPrivateKeyMasked: maskKey(p.alipayPrivateKey),
@@ -739,21 +852,21 @@ export async function getAdminView() {
     wxpayAppid: p.wxpayAppid,
     // 品牌与白标(Pro):站点名复用向导 key `site_name`;Logo 用 `brand_logo`。
     // 均为非敏感明文,直接回显;留空 = 未覆盖 → 前台回退 env 默认。
-    brandName: (await getSetting(SITE_NAME_SETTING)) ?? "",
-    brandLogo: (await getSetting(BRAND_LOGO_SETTING)) ?? "",
+    brandName: settings[SITE_NAME_SETTING] ?? "",
+    brandLogo: settings[BRAND_LOGO_SETTING] ?? "",
     // 站长自定义页面(关于/联系/定价)
-    pageAbout: (await getSetting(PAGE_ABOUT_SETTING)) ?? "",
-    pageContact: (await getSetting(PAGE_CONTACT_SETTING)) ?? "",
-    pagePlans: (await getSetting(PAGE_PLANS_SETTING)) ?? "",
+    pageAbout: settings[PAGE_ABOUT_SETTING] ?? "",
+    pageContact: settings[PAGE_CONTACT_SETTING] ?? "",
+    pagePlans: settings[PAGE_PLANS_SETTING] ?? "",
     // 原生多用户开关(前端后台展示;env NAUMI_MULTI_USER=1 也会强制开)
-    multiUserEnabled: ((await getSetting(MULTI_USER_SETTING)) ?? "") === "1",
+    multiUserEnabled: (settings[MULTI_USER_SETTING] ?? "") === "1",
     // 积分计费开关(开启后生图按积分扣,单用户也扣)
-    creditsMetering: ((await getSetting("credits_metering")) ?? "") === "1",
+    creditsMetering: (settings["credits_metering"] ?? "") === "1",
     // SMTP(忘记密码用):明文字段回显,密码只给"已配置"标志不回显
-    smtpHost: (await getSetting(SMTP_HOST)) ?? "",
-    smtpPort: (await getSetting(SMTP_PORT)) ?? "",
-    smtpUser: (await getSetting(SMTP_USER)) ?? "",
-    smtpFrom: (await getSetting(SMTP_FROM)) ?? "",
-    smtpConfigured: !!(await getSmtpConfig()),
+    smtpHost: settings[SMTP_HOST] ?? "",
+    smtpPort: settings[SMTP_PORT] ?? "",
+    smtpUser: settings[SMTP_USER] ?? "",
+    smtpFrom: settings[SMTP_FROM] ?? "",
+    smtpConfigured,
   };
 }

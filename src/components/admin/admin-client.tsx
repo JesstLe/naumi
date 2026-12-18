@@ -10,11 +10,23 @@ import { AdminSettings } from "@/components/admin/admin-settings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+const PRESERVED_CENTER_PARAMS = ["section", "from", "to", "email", "q", "accountType", "status", "position", "period", "id", "source"] as const;
+
 export function AdminClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const settingsView = searchParams?.get("view") === "settings";
-  const destination = adminDestination(searchParams?.get("next"));
+  const nextParam = searchParams?.get("next");
+  const destination = (() => {
+    if (nextParam) return adminDestination(nextParam);
+    const preserved = new URLSearchParams();
+    for (const key of PRESERVED_CENTER_PARAMS) {
+      const value = searchParams?.get(key);
+      if (value) preserved.set(key, value);
+    }
+    const qs = preserved.toString();
+    return qs ? `/admin/center?${qs}` : "/admin/center";
+  })();
   const entry=useAdminEntry();
   const {status,localAdmin,password:pw,busy:pwBusy,error:pwErr,setPassword:setPw,submitLocal}=entry;
   useEffect(() => {

@@ -17,23 +17,34 @@ export function SiteVersion({embedded=false}:{embedded?:boolean}={}){
   if(!embedded&&(path==="/admin"||path.startsWith("/admin/")))return null;
   return <VersionControls path={path} embedded={embedded}/>;
 }
+const VERSION_MOUNT_TTL_MS = 30_000;
+const versionCache = new Map<string, { data: { version: string; commit?: string }; at: number }>();
+
 function VersionControls({path,embedded}:{path:string;embedded:boolean}){
   const versionEndpoint=path === "/desktop" || path.startsWith("/desktop/") ? "/desktop/api/version" : "/api/version";
   const notesEndpoint=versionEndpoint.replace(/version$/, "release-notes");
   const {locale}=useI18n(),L=(zh:string,en:string)=>locale==="en"?en:zh;
-  const [open,setOpen]=useState(false),[latest,setLatest]=useState<{version:string;commit?:string}|null>(null),[failed,setFailed]=useState(false),[checking,setChecking]=useState(false);
+  const cached=versionCache.get(versionEndpoint);
+  const [open,setOpen]=useState(false),[latest,setLatest]=useState<{version:string;commit?:string}|null>(()=>cached?.data??null),[failed,setFailed]=useState(false),[checking,setChecking]=useState(false);
   const [view,setView]=useState<"version"|"notes">("version");
   const [announcementCheck,setAnnouncementCheck]=useState(0);
-  const panel=useRef<HTMLDivElement>(null),button=useRef<HTMLDivElement>(null),opener=useRef<HTMLButtonElement>(null),inFlight=useRef(false),noticedVersion=useRef(loadedVersion);
+  const panel=useRef<HTMLDivElement>(null),button=useRef<HTMLDivElement>(null),opener=useRef<HTMLButtonElement>(null),inFlight=useRef(false),noticedVersion=useRef(cached?.data.version??loadedVersion);
   const check=useCallback(async()=>{
     if(inFlight.current)return;inFlight.current=true;setChecking(true);
-    try{const r=await fetch(versionEndpoint,{cache:"no-store",signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error("Version unavailable");const data=await r.json();if(typeof data.version!=="string" || !/^\d{1,11}$/.test(data.version))throw Error("Invalid version");setLatest(data);
+    try{const r=await fetch(versionEndpoint,{cache:"no-store",signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error("Version unavailable");const data=await r.json();if(typeof data.version!=="string" || !/^\d{1,11}$/.test(data.version))throw Error("Invalid version");versionCache.set(versionEndpoint,{data,at:Date.now()});setLatest(data);
       // Notes are fixed per published version (the mount already fetched the loaded one):
       // the minute/focus check must not re-download ~30KB each time.
       if(noticedVersion.current!==data.version){noticedVersion.current=data.version;setAnnouncementCheck(value=>value+1);}setFailed(false);}
     catch{setFailed(true);}finally{setChecking(false);inFlight.current=false;}
   },[versionEndpoint]);
-  useEffect(()=>{void check();const timer=setInterval(()=>{if(document.visibilityState==="visible")void check();},60000);const visible=()=>{if(document.visibilityState==="visible")void check();};document.addEventListener("visibilitychange",visible);window.addEventListener("focus",visible);return()=>{clearInterval(timer);document.removeEventListener("visibilitychange",visible);window.removeEventListener("focus",visible);};},[check]);
+  useEffect(()=>{
+    const entry=versionCache.get(versionEndpoint);
+    if(!entry||Date.now()-entry.at>=VERSION_MOUNT_TTL_MS)void check();
+    const timer=setInterval(()=>{if(document.visibilityState==="visible")void check();},60000);
+    const visible=()=>{if(document.visibilityState==="visible")void check();};
+    document.addEventListener("visibilitychange",visible);window.addEventListener("focus",visible);
+    return()=>{clearInterval(timer);document.removeEventListener("visibilitychange",visible);window.removeEventListener("focus",visible);};
+  },[check,versionEndpoint]);
   useEffect(()=>{if(!open)return;const close=(e:PointerEvent)=>{if(!panel.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node))setOpen(false);};const escape=(e:KeyboardEvent)=>{if(e.key==="Escape"){setOpen(false);opener.current?.focus();}};document.addEventListener("pointerdown",close);document.addEventListener("keydown",escape);return()=>{document.removeEventListener("pointerdown",close);document.removeEventListener("keydown",escape);};},[open]);
   useEffect(()=>{if(open)panel.current?.querySelector<HTMLButtonElement>("header button")?.focus();},[open]);
   const different=loadedVersion!=="0" && !!latest && latest.version!=="0" && latest.version!==loadedVersion;

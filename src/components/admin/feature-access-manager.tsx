@@ -7,22 +7,26 @@ const groups = [...new Set(ACCESS_FEATURES.map(feature => feature.group))];
 const button = "inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50";
 export function FeatureAccessManager() {
   const [users, setUsers] = useState<UserRow[]>([]), [total, setTotal] = useState(0), [page, setPage] = useState(1);
-  const [search, setSearch] = useState(""), [refresh, setRefresh] = useState(0), [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState(""), [refresh, setRefresh] = useState(0), [loading, setLoading] = useState(true), [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<UserRow | null>(null), [mode, setMode] = useState<AccessPolicy["mode"]>("default"), [allowed, setAllowed] = useState<string[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [saved, setSaved] = useState(false);
-  const operation = useRef<string | null>(null), lock = useRef(false);
+  const operation = useRef<string | null>(null), lock = useRef(false), prevSearch = useRef(search);
   useEffect(() => {
     const abort = new AbortController();
-    const timer = setTimeout(async () => {
+    const delay = prevSearch.current !== search ? 200 : 0;
+    prevSearch.current = search;
+    const run = async () => {
       setLoading(true);
       try {
         const response = await fetch(`/api/admin/feature-access?q=${encodeURIComponent(search)}&page=${page}`, { cache: "no-store", signal: abort.signal });
         const data = await response.json(); if (!response.ok) throw new Error(data.error || "加载失败");
-        if (!abort.signal.aborted) { setUsers(data.users); setTotal(data.total); }
+        if (!abort.signal.aborted) { setUsers(data.users); setTotal(data.total); setLoaded(true); }
       } catch (e) { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : "加载失败"); }
       finally { if (!abort.signal.aborted) setLoading(false); }
-    }, 200);
-    return () => { clearTimeout(timer); abort.abort(); };
+    };
+    const timer = delay ? setTimeout(() => void run(), delay) : undefined;
+    if (!delay) void run();
+    return () => { if (timer) clearTimeout(timer); abort.abort(); };
   }, [search, page, refresh]);
   function edit() { operation.current = null; setSaved(false); setError(""); }
   function select(user: UserRow) { if (busy) return; edit(); setSelected(user); setMode(user.policy.mode); setAllowed(user.policy.allowed); }
@@ -46,7 +50,7 @@ export function FeatureAccessManager() {
     <div className="grid items-start gap-5 lg:grid-cols-[320px_1fr]">
       <aside className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
         <div className="relative border-b border-slate-100 p-4"><Search size={16} className="absolute left-7 top-7 text-slate-400" /><input aria-label="搜索用户" value={search} disabled={busy} onChange={event => {setSearch(event.target.value);setPage(1);}} placeholder="搜索姓名或邮箱" className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></div>
-        <div className="max-h-[560px] overflow-y-auto p-2" aria-busy={loading}>{loading ? <div className="flex justify-center p-10"><Loader2 className="animate-spin text-slate-400" /></div> : !users.length ? <p className="p-8 text-center text-sm text-slate-500">未找到用户</p> : users.map(user => <button key={user.email} disabled={busy} onClick={() => select(user)} aria-pressed={selected?.email === user.email} className={`mb-1 w-full rounded-xl p-3 text-left transition-colors ${selected?.email === user.email ? "bg-indigo-50 ring-1 ring-inset ring-indigo-100" : "hover:bg-slate-50"}`}><span className="block truncate text-sm font-medium">{user.name || user.email}</span><span className="mt-1 block truncate text-xs text-slate-500">{user.email}</span><span className="mt-2 block text-xs text-slate-500">{user.policy.mode === "default" ? "默认权限" : `${user.policy.allowed.length} 项功能`}{user.banned ? " · 已封禁" : ""}</span></button>)}</div>
+        <div className="max-h-[560px] overflow-y-auto p-2" aria-busy={loading}>{loading && !loaded ? <div className="flex justify-center p-10"><Loader2 className="animate-spin text-slate-400" /></div> : !users.length ? <p className="p-8 text-center text-sm text-slate-500">未找到用户</p> : users.map(user => <button key={user.email} disabled={busy} onClick={() => select(user)} aria-pressed={selected?.email === user.email} className={`mb-1 w-full rounded-xl p-3 text-left transition-colors ${selected?.email === user.email ? "bg-indigo-50 ring-1 ring-inset ring-indigo-100" : "hover:bg-slate-50"}`}><span className="block truncate text-sm font-medium">{user.name || user.email}</span><span className="mt-1 block truncate text-xs text-slate-500">{user.email}</span><span className="mt-2 block text-xs text-slate-500">{user.policy.mode === "default" ? "默认权限" : `${user.policy.allowed.length} 项功能`}{user.banned ? " · 已封禁" : ""}</span></button>)}</div>
         <div className="flex items-center justify-between border-t p-3 text-xs text-slate-500"><span>共 {total} 人</span><div className="flex items-center gap-2"><button aria-label="上一页" className="rounded-lg border p-1.5 disabled:opacity-30" disabled={busy || loading || page === 1} onClick={() => setPage(page - 1)}><ChevronLeft size={16} /></button>{page}<button aria-label="下一页" className="rounded-lg border p-1.5 disabled:opacity-30" disabled={busy || loading || page * 30 >= total} onClick={() => setPage(page + 1)}><ChevronRight size={16} /></button></div></div>
       </aside>
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">{!selected ? <div className="flex min-h-80 items-center justify-center text-sm text-slate-500">选择用户配置权限</div> : <>

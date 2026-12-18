@@ -2,7 +2,7 @@
 import {Ban,Globe,Loader2,X} from "lucide-react";
 import {CachedImage} from "@/components/cached-image";
 import {ImageLightbox} from "@/components/image-lightbox";
-import {cdnUrl} from "@/lib/cdn";
+import {cdnThumb,cdnUrl} from "@/lib/cdn";
 import {artworkToolHref} from "./member-artwork";
 import type {useMemberDetail} from "./use-member-detail";
 export function AdminMemberDetail({member}:{member:ReturnType<typeof useMemberDetail>}){
@@ -221,7 +221,7 @@ export function AdminMemberDetail({member}:{member:ReturnType<typeof useMemberDe
                               >
                                 {/* eslint-disable-next-line @next/next/no-img-element */}
                                 <CachedImage
-                                  src={cdnUrl(a.image)}
+                                  src={cdnThumb(a.image, 384)}
                                   alt={a.title}
                                   loading="lazy"
                                   className="aspect-square w-full bg-secondary object-cover"

@@ -30,11 +30,17 @@ export async function userFeaturePolicy(email: string,options:{site?:boolean}={}
 }
 export async function featureAccessUsers(search: string, page = 1) {
   await ensureFeatureAccessSchema();
-  const query = `%${search.slice(0, 120)}%`, offset = (page - 1) * 30;
+  const trimmed = search.slice(0, 120), hasSearch = trimmed.length > 0;
+  const query = `%${trimmed}%`, offset = (page - 1) * 30;
   const [rows, count] = await Promise.all([
-    getPool().query(`SELECT u.email,u.name,u.role,u.banned,p.mode,p.allowed,p.version FROM app_users u LEFT JOIN app_feature_access p USING(email)
-      WHERE u.email ILIKE $1 OR u.name ILIKE $1 ORDER BY u.email LIMIT 30 OFFSET $2`, [query, offset]),
-    getPool().query("SELECT count(*)::int AS total FROM app_users WHERE email ILIKE $1 OR name ILIKE $1", [query]),
+    hasSearch
+      ? getPool().query(`SELECT u.email,u.name,u.role,u.banned,p.mode,p.allowed,p.version FROM app_users u LEFT JOIN app_feature_access p USING(email)
+          WHERE u.email ILIKE $1 OR u.name ILIKE $1 ORDER BY u.email LIMIT 30 OFFSET $2`, [query, offset])
+      : getPool().query(`SELECT u.email,u.name,u.role,u.banned,p.mode,p.allowed,p.version FROM app_users u LEFT JOIN app_feature_access p USING(email)
+          ORDER BY u.email LIMIT 30 OFFSET $1`, [offset]),
+    hasSearch
+      ? getPool().query("SELECT count(*)::int AS total FROM app_users WHERE email ILIKE $1 OR name ILIKE $1", [query])
+      : getPool().query("SELECT count(*)::int AS total FROM app_users"),
   ]);
   return { users: rows.rows.map(row => ({ email: row.email, name: row.name, role: row.role, banned: row.banned, policy: policyFromRow(row.mode ? row : undefined) })), total: count.rows[0].total };
 }

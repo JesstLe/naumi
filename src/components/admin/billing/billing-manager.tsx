@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import type { BillingConfig, ConfigSnapshot, FeatureId } from "@/lib/billing/types";
@@ -139,7 +139,10 @@ export function BillingManager({initialTab="prices"}:{initialTab?:BillingTab}={}
                 : "已采用当前版本，保留你的修改及其他管理员的新配置，请核对后发布。"
             : "已更新当前版本。恢复仍使用所选历史配置，请核对后发布。");
     }
-    const diff = draft && snapshot && !showOperations ? changes(snapshot.config, draft) : [];
+    const diff = useMemo(
+        () => (draft && snapshot && !showOperations ? changes(snapshot.config, draft) : []),
+        [draft, snapshot, showOperations],
+    );
     return <div className="mx-auto w-full max-w-6xl space-y-6 px-4 py-7 sm:px-6"><header className="flex flex-col justify-between gap-4 sm:flex-row"><div><h1 className="text-2xl font-semibold">计费管理</h1>{!showOperations && snapshot && <p className="mt-2 text-sm text-muted-foreground">当前版本 {snapshot.version}。选择业务操作，调整积分价格或供应商成本，核对后发布。已有任务和订单保留原规则。</p>}</div>{!showOperations && snapshot && <div className="self-start rounded-lg bg-muted px-3 py-2 text-sm">{effective?.metering ? "积分计费开启" : "积分计费关闭"}{effective?.environmentCommerce === false && <p className="mt-1 text-xs text-muted-foreground">服务器购买总开关关闭</p>}</div>}</header>
  <nav className="flex flex-wrap gap-2" aria-label="计费管理分区">{([["prices", "业务收费"], ["costs", "供应商成本"], ["rules", "特殊定价规则"], ["products", "充值套餐"], ["credits", "赠送与总开关"], ["history", "版本历史"], ["operations", "人工核对"]] as const).map(([id, label]) => <button key={id} aria-pressed={tab === id} className={`rounded-lg px-4 py-2 text-sm ${tab === id ? 'bg-primary text-primary-foreground' : 'border bg-card'}`} onClick={() => setTab(id)}>{label}</button>)}</nav>
  {(operationsVisited || showOperations) && <div hidden={!showOperations}><div className="rounded-2xl border bg-card p-4 sm:p-6"><OperationReconciliation active={showOperations} /></div></div>}

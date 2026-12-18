@@ -34,15 +34,14 @@ export async function logBiAccess(
 // Type every shared bind even when a section does not use a particular filter.
 // Filter each source directly: assembling all historical email rows first is both
 // unnecessary and expensive. Correlated metadata lookups preserve orphan accounts.
-const scopeSql = () => `WITH query_window AS (SELECT $1::timestamptz AS starts, $2::timestamptz AS ends,
-  $3::text AS email,$4::text AS keyword,$5::text AS account_type),
-  enterprise_directory AS MATERIALIZED (
+const enterpriseDirectoryCte = `enterprise_directory AS MATERIALIZED (
     SELECT email,string_agg(DISTINCT company,'、' ORDER BY company) AS company FROM (
       SELECT t.owner_email AS email,t.name AS company FROM app_account_teams t JOIN app_enterprise_settings s ON s.team_id=t.id
       UNION ALL SELECT m.email,t.name FROM app_enterprise_members m JOIN app_account_teams t ON t.id=m.enterprise_id
         JOIN app_enterprise_settings s ON s.team_id=t.id
     ) memberships GROUP BY email
-  ), account_directory AS MATERIALIZED (
+  )`;
+const accountDirectoryCtes = `${enterpriseDirectoryCte}, account_directory AS MATERIALIZED (
     SELECT i.email,COALESCE(u.name,'') AS name,COALESCE(e.company,p.company,'') AS company,
       CASE WHEN e.company IS NOT NULL THEN 'enterprise' ELSE COALESCE(p.account_type,'unknown') END AS account_type
     FROM (SELECT email FROM app_users UNION SELECT email FROM app_bi_account_profiles UNION SELECT email FROM enterprise_directory) i
@@ -52,17 +51,24 @@ const scopeSql = () => `WITH query_window AS (SELECT $1::timestamptz AS starts, 
     SELECT email FROM account_directory WHERE ($4::text='' OR position(lower($4) in lower(email||' '||name||' '||company))>0)
       AND ($5::text='' OR account_type=$5)
   )`;
-const scope = scopeSql();
+const scopeSql = (needsDirectory = true, needsEnterprise = true) => `WITH query_window AS (SELECT $1::timestamptz AS starts, $2::timestamptz AS ends,
+  $3::text AS email,$4::text AS keyword,$5::text AS account_type)${
+  needsDirectory ? `, ${accountDirectoryCtes}` : needsEnterprise ? `, ${enterpriseDirectoryCte}` : ""
+}`;
+const scope = scopeSql(true, true);
 // Current membership enriches the account directory only; it does not rewrite
 // the enterprise attribution of any historical task or monetary event.
 // Directory predicates become hashed membership checks instead of per-event
 // user/profile/team queries. Historical emails absent from the directory still
 // participate with their original empty name/company and unknown account type.
-const accountFilter = (email: string, authorizedEmployees = false, scopeBind = 8) => `
-  (${email} IS NOT NULL AND ${reportAccountVisibleSql(email)} AND ($3::text='' OR ${email}=$3)
+const accountFilter = (email: string, authorizedEmployees = false, scopeBind = 8, needsDirectory = true) => needsDirectory
+  ? `(${email} IS NOT NULL AND ${reportAccountVisibleSql(email)} AND ($3::text='' OR ${email}=$3)
   AND (($4::text='' AND $5::text='') OR ${email} IN (SELECT email FROM matching_accounts)
     OR (${email} NOT IN (SELECT email FROM account_directory) AND $5::text IN ('','unknown')
       AND ($4::text='' OR position(lower($4) in lower(${email}||'  '))>0)))
+  ${authorizedEmployees ? `AND ${email}=ANY($${scopeBind}::text[])` : ''})`
+  : `(${email} IS NOT NULL AND ${reportAccountVisibleSql(email)} AND ($3::text='' OR ${email}=$3)
+  AND $4::text='' AND $5::text=''
   ${authorizedEmployees ? `AND ${email}=ANY($${scopeBind}::text[])` : ''})`;
 const inRange = (alias: string) =>
   `${alias}.created_at >= $1::timestamptz AND ${alias}.created_at < $2::timestamptz`;
@@ -108,23 +114,23 @@ const operationPageSource=Object.values(operationPageSources).join(' UNION ALL '
 /** Expand display JSON and billing only for the selected page. A nonempty image
  * status filter still reads snapshot before paging; it needs an indexed state
  * projection to avoid that work, not an early LIMIT that drops matching rows. */
-function operationKeys(authorizedEmployees = false) {
+function operationKeys(authorizedEmployees = false, needsDirectory = true) {
   const status = (value: string, review: string) => `($6::text='' OR ${value}=$6 OR ${creationStatusFilter(value)} OR ($6='review' AND (${review})))`;
   return `SELECT 'app_image_jobs'::text AS source_table,j.id,j.email,j.created_at
-    FROM app_image_jobs j WHERE ${accountFilter("j.email", authorizedEmployees, 9)} AND (${inRange("j")} OR $7::text<>'') AND ($7='' OR j.id=$7) AND ($8::text='' OR $8='app_image_jobs')
+    FROM app_image_jobs j WHERE ${accountFilter("j.email", authorizedEmployees, 9, needsDirectory)} AND (${inRange("j")} OR $7::text<>'') AND ($7='' OR j.id=$7) AND ($8::text='' OR $8='app_image_jobs')
       AND ${status(imageOperationStatus, "j.snapshot->>'status'='needs_attention' OR j.snapshot->>'stage' IN ('checking','reviewing') OR j.snapshot->>'error' LIKE '%核查%'")}
     UNION ALL SELECT 'app_canvas_image_tasks',c.id,c.email,c.created_at
-    FROM app_canvas_image_tasks c WHERE ${accountFilter("c.email", authorizedEmployees, 9)} AND (${inRange("c")} OR $7::text<>'') AND ($7='' OR c.id=$7) AND ($8::text='' OR $8='app_canvas_image_tasks')
+    FROM app_canvas_image_tasks c WHERE ${accountFilter("c.email", authorizedEmployees, 9, needsDirectory)} AND (${inRange("c")} OR $7::text<>'') AND ($7='' OR c.id=$7) AND ($8::text='' OR $8='app_canvas_image_tasks')
       AND ${status("c.status", "c.status='needs_attention' OR c.error LIKE '%核查%'")}
     UNION ALL SELECT 'app_video_tasks',v.id,v.email,v.created_at
-    FROM app_video_tasks v WHERE ${accountFilter("v.email", authorizedEmployees, 9)} AND (${inRange("v")} OR $7::text<>'') AND ($7='' OR v.id=$7) AND ($8::text='' OR $8='app_video_tasks')
+    FROM app_video_tasks v WHERE ${accountFilter("v.email", authorizedEmployees, 9, needsDirectory)} AND (${inRange("v")} OR $7::text<>'') AND ($7='' OR v.id=$7) AND ($8::text='' OR $8='app_video_tasks')
       AND ${status("v.status", "v.status='needs_attention' OR v.error LIKE '%核查%'")}`;
 }
 
-const artworkFilter = (scoped: boolean) => `${accountFilter("a.email", scoped)} AND (${inRange("a")} OR $7::text<>'') AND ($7::text='' OR a.id=$7) AND (($6::text='' AND a.deleted_at IS NULL) OR ($6='deleted' AND a.deleted_at IS NOT NULL) OR $6='all')`;
+const artworkFilter = (scoped: boolean, needsDirectory = true) => `${accountFilter("a.email", scoped, 8, needsDirectory)} AND (${inRange("a")} OR $7::text<>'') AND ($7::text='' OR a.id=$7) AND (($6::text='' AND a.deleted_at IS NULL) OR ($6='deleted' AND a.deleted_at IS NOT NULL) OR $6='all')`;
 const artworkBinds = (q: BiQuery, allowedEmails?: readonly string[]) =>
   [...values(q), q.status, q.recordId || "", ...(allowedEmails ? [allowedEmails] : [])];
-function artworkPageSql(scoped: boolean, fields: "detail" | "export", bindCount: number) {
+function artworkPageSql(scoped: boolean, fields: "detail" | "export", bindCount: number, needsDirectory = true) {
   // Exports need the same provenance, but not original inputs, preview flags or
   // the extra metadata used only by the detail drawer.
   const columns = fields === "detail"
@@ -138,44 +144,45 @@ function artworkPageSql(scoped: boolean, fields: "detail" | "export", bindCount:
     c.id AS canvas_task_id,c.kind AS canvas_task_kind,v.id AS video_task_id,v.source AS video_task_source${previewFlags}
     FROM selected k JOIN app_artworks a ON a.id=k.id ${ARTWORK_INPUT_JOINS}
     LEFT JOIN LATERAL (SELECT id,source FROM app_video_tasks WHERE email=a.email AND artwork_id=a.id ORDER BY created_at,id LIMIT 1) v ON true`;
-  const pagePrefix = `, selected AS MATERIALIZED (SELECT a.id,a.created_at FROM app_artworks a WHERE ${artworkFilter(scoped)}
+  const pagePrefix = `, selected AS MATERIALIZED (SELECT a.id,a.created_at FROM app_artworks a WHERE ${artworkFilter(scoped, needsDirectory)}
     ORDER BY a.created_at DESC,a.id DESC LIMIT $${bindCount + 1} OFFSET $${bindCount + 2})`;
   return {source, pagePrefix};
 }
 
 /** CSV page only. The caller supplies tenant membership in its own transaction. */
 export async function readScopedArtworkExport(client: PoolClient, q: BiQuery, allowedEmails: readonly string[]): Promise<BiRow[]> {
+  const needsDirectory = Boolean(q.q || q.accountType);
   const args = artworkBinds(q, allowedEmails);
-  const {source, pagePrefix} = artworkPageSql(true, "export", args.length);
-  const {rows} = await client.query(`${scope}${pagePrefix} SELECT * FROM (${source}) result ORDER BY created_at DESC,id DESC`,
+  const {source, pagePrefix} = artworkPageSql(true, "export", args.length, needsDirectory);
+  const {rows} = await client.query(`${scopeSql(needsDirectory, false)}${pagePrefix} SELECT * FROM (${source}) result ORDER BY created_at DESC,id DESC`,
     [...args, q.size, (q.page - 1) * q.size]);
   return normalize(rows.map(raw => ({created_at: raw.created_at, email: raw.email, title: raw.title, ...artworkBiPresentation(raw)})));
 }
 // Users section appends the position bind last (filterBinds keeps $1-$6 stable),
 // so $7 is reserved for it in both count and page statements below.
-const userFilter = () => `${accountFilter("u.email")} AND ($6::text='' OR CASE WHEN u.banned THEN 'banned' ELSE 'active' END=$6) AND ($7::text='' OR u.position=CASE WHEN $7='unassigned' THEN '' ELSE $7 END)`;
-const modelFilter = () => `${accountFilter("c.email")} AND ${inRange("c")} AND ($6::text='' OR ($6='fallback' AND (c.requested_quality<>'' AND c.executed_quality<>'' AND c.requested_quality<>c.executed_quality OR c.reason IN ('provider-fallback','quality-downgrade','upstream-unsupported'))))`;
+const userFilter = (needsDirectory = true) => `${accountFilter("u.email", false, 8, needsDirectory)} AND ($6::text='' OR CASE WHEN u.banned THEN 'banned' ELSE 'active' END=$6) AND ($7::text='' OR u.position=CASE WHEN $7='unassigned' THEN '' ELSE $7 END)`;
+const modelFilter = (needsDirectory = true) => `${accountFilter("c.email", false, 8, needsDirectory)} AND ${inRange("c")} AND ($6::text='' OR ($6='fallback' AND (c.requested_quality<>'' AND c.executed_quality<>'' AND c.requested_quality<>c.executed_quality OR c.reason IN ('provider-fallback','quality-downgrade','upstream-unsupported'))))`;
 // Keep session JSON out of the count/sort input: only the selected page needs
 // entry counts. Agent IDs are email-scoped and may also overlap genchat IDs.
-const conversationKeys = () => `SELECT s.id,s.email,'agent'::text AS source,s.updated_at
-  FROM app_agent_sessions s WHERE ${accountFilter("s.email")} AND s.updated_at >= $1::timestamptz AND s.updated_at < $2::timestamptz AND ($6::text='' OR $6='agent')
+const conversationKeys = (needsDirectory = true) => `SELECT s.id,s.email,'agent'::text AS source,s.updated_at
+  FROM app_agent_sessions s WHERE ${accountFilter("s.email", false, 8, needsDirectory)} AND s.updated_at >= $1::timestamptz AND s.updated_at < $2::timestamptz AND ($6::text='' OR $6='agent')
   UNION ALL SELECT s.id,s.email,'genchat',s.updated_at
-  FROM app_genchat_sessions s WHERE ${accountFilter("s.email")} AND s.updated_at >= $1::timestamptz AND s.updated_at < $2::timestamptz AND ($6::text='' OR $6='genchat')`;
+  FROM app_genchat_sessions s WHERE ${accountFilter("s.email", false, 8, needsDirectory)} AND s.updated_at >= $1::timestamptz AND s.updated_at < $2::timestamptz AND ($6::text='' OR $6='genchat')`;
 // These predicates match the optional failed/review partial indexes. Without
 // those indexes (or when PG chooses another plan), state counts can detoast
 // candidate snapshots. No raw JSON is returned. See scripts/ops/admin-query-indexes.ts.
 const failedImage = `snapshot->>'status' IN ('error','failed')`;
 const reviewImage = `snapshot->>'status'='needs_attention' OR snapshot->>'stage' IN ('checking','reviewing') OR snapshot->>'error' LIKE '%核查%'`;
-const operationSummary = `SELECT count(*)::int AS tasks,
-  (SELECT count(*) FROM app_image_jobs j WHERE ${accountFilter("j.email")} AND ${inRange("j")} AND (${failedImage}))::int AS failed,
-  (SELECT count(*) FROM app_image_jobs j WHERE ${accountFilter("j.email")} AND ${inRange("j")} AND (${reviewImage}))::int AS review
- FROM app_image_jobs j WHERE ${accountFilter("j.email")} AND ${inRange("j")}
+const operationSummarySql = (needsDirectory = true) => `SELECT count(*)::int AS tasks,
+  (SELECT count(*) FROM app_image_jobs j WHERE ${accountFilter("j.email", false, 8, needsDirectory)} AND ${inRange("j")} AND (${failedImage}))::int AS failed,
+  (SELECT count(*) FROM app_image_jobs j WHERE ${accountFilter("j.email", false, 8, needsDirectory)} AND ${inRange("j")} AND (${reviewImage}))::int AS review
+ FROM app_image_jobs j WHERE ${accountFilter("j.email", false, 8, needsDirectory)} AND ${inRange("j")}
  UNION ALL SELECT count(*)::int,count(*) FILTER(WHERE c.status IN ('error','failed'))::int,
  count(*) FILTER(WHERE c.status='needs_attention' OR c.error LIKE '%核查%')::int
- FROM app_canvas_image_tasks c WHERE ${accountFilter("c.email")} AND ${inRange("c")}
+ FROM app_canvas_image_tasks c WHERE ${accountFilter("c.email", false, 8, needsDirectory)} AND ${inRange("c")}
  UNION ALL SELECT count(*)::int,count(*) FILTER(WHERE v.status IN ('error','failed'))::int,
  count(*) FILTER(WHERE v.status='needs_attention' OR v.error LIKE '%核查%')::int
- FROM app_video_tasks v WHERE ${accountFilter("v.email")} AND ${inRange("v")}`;
+ FROM app_video_tasks v WHERE ${accountFilter("v.email", false, 8, needsDirectory)} AND ${inRange("v")}`;
 
 /** Narrow enterprise port: reuses operation SQL but does NOT widen the artworks-only scoped BI API. */
 export async function queryEnterpriseOperations(q:BiQuery,access:{client:PoolClient;allowedEmails:readonly string[]},exact?:{kind:'image-job'|'canvas-task'|'video-task';id:string}):Promise<BiResponse>{
@@ -259,16 +266,18 @@ export async function queryBi(q: BiQuery, access?: { client: PoolClient; allowed
     result.overview = await snapshot((client) => overview(q, client), signal);
     return result;
   }
+  const needsDirectory = Boolean(q.q || q.accountType);
+  const needsEnterprise = q.section === "users";
   const filterBinds = q.section === "artworks" ? artworkBinds(q, access?.allowedEmails)
     : [...values(q), q.status, ...(q.section==='operations'?[q.recordId||'',q.recordSource||'']:[]), ...(access ? [access.allowedEmails] : []), ...(q.section === "users" ? [q.position ?? ""] : [])];
-  const scopedSql = scope;
+  const scopedSql = scopeSql(needsDirectory, needsEnterprise);
   const binds = [...filterBinds, q.size, (q.page - 1) * q.size];
   let source = "";
   let countSource = "";
   let pagePrefix = "";
   switch (q.section) {
     case "management":
-      source = `SELECT m.id,m.actor,m.email,m.action,m.reason,m.changes::text AS changes,m.ledger_id,m.created_at FROM app_bi_management_log m WHERE ${accountFilter("m.email")} AND ${inRange("m")} AND ($6::text='' OR m.action=$6)`;
+      source = `SELECT m.id,m.actor,m.email,m.action,m.reason,m.changes::text AS changes,m.ledger_id,m.created_at FROM app_bi_management_log m WHERE ${accountFilter("m.email", false, 8, needsDirectory)} AND ${inRange("m")} AND ($6::text='' OR m.action=$6)`;
       break;
     case "users":
       source = `SELECT u.email,u.name,u.phone,u.role,u.plan,u.banned,u.position,u.joined_at,u.last_login_at,u.last_ip,u.note,u.management_version,
@@ -287,9 +296,8 @@ export async function queryBi(q: BiQuery, access?: { client: PoolClient; allowed
       LEFT JOIN LATERAL (SELECT sum(remaining) AS principal,sum(remaining) FILTER(WHERE expires_at<now()+interval '30 days') AS expiring FROM app_credit_batches WHERE email=u.email AND expires_at>now() AND remaining>0) b ON true
       LEFT JOIN user_usage l ON l.email=u.email
       LEFT JOIN LATERAL (SELECT count(*) AS artworks FROM app_artworks a WHERE a.email=u.email AND a.deleted_at IS NULL AND ${inRange("a")}) a ON true
-      LEFT JOIN LATERAL (SELECT sum(amount) AS received,sum(credits) AS purchased_credits FROM app_orders o WHERE o.email=u.email AND o.status='paid' AND o.provider IN ('wechat','alipay') AND o.paid_at >= $1::timestamptz AND o.paid_at < $2::timestamptz) o ON true
-      WHERE ${userFilter()}`;
-      countSource = `SELECT u.email FROM app_users u WHERE ${userFilter()}`;
+      LEFT JOIN LATERAL (SELECT sum(amount) AS received,sum(credits) AS purchased_credits FROM app_orders o WHERE o.email=u.email AND o.status='paid' AND o.provider IN ('wechat','alipay') AND o.paid_at >= $1::timestamptz AND o.paid_at < $2::timestamptz) o ON true`;
+      countSource = `SELECT u.email FROM app_users u WHERE ${userFilter(needsDirectory)}`;
       pagePrefix = `, filtered_users AS MATERIALIZED (${countSource}), user_usage AS MATERIALIZED (
         SELECT l.email,sum(-delta) FILTER(WHERE kind='consume' AND delta<0 AND reason<>'管理员调整积分') AS consumed,
         sum(delta) FILTER(WHERE kind='refund' AND delta>0) AS refunded,count(*) AS events
@@ -298,11 +306,11 @@ export async function queryBi(q: BiQuery, access?: { client: PoolClient; allowed
           ORDER BY COALESCE(l.consumed,0)::float8 DESC,f.email ASC LIMIT $8 OFFSET $9)`;
       break;
     case "ledger":
-      source = `SELECT l.id,l.email,l.delta,l.kind,l.reason,l.expires_at,l.created_at,COALESCE(m.reason,'') AS management_reason,m.actor AS management_actor FROM app_ledger l LEFT JOIN app_bi_management_log m ON m.ledger_id=l.id WHERE ${accountFilter("l.email")} AND ${inRange("l")} AND ($6::text='' OR l.kind=$6)`;
+      source = `SELECT l.id,l.email,l.delta,l.kind,l.reason,l.expires_at,l.created_at,COALESCE(m.reason,'') AS management_reason,m.actor AS management_actor FROM app_ledger l LEFT JOIN app_bi_management_log m ON m.ledger_id=l.id WHERE ${accountFilter("l.email", false, 8, needsDirectory)} AND ${inRange("l")} AND ($6::text='' OR l.kind=$6)`;
       break;
     case "artworks": {
-      ({source, pagePrefix} = artworkPageSql(!!access, "detail", filterBinds.length));
-      countSource = `SELECT a.id FROM app_artworks a WHERE ${artworkFilter(!!access)}`;
+      ({source, pagePrefix} = artworkPageSql(!!access, "detail", filterBinds.length, needsDirectory));
+      countSource = `SELECT a.id FROM app_artworks a WHERE ${artworkFilter(!!access, needsDirectory)}`;
       break;
     }
     case "operations":
@@ -314,22 +322,21 @@ export async function queryBi(q: BiQuery, access?: { client: PoolClient; allowed
       COALESCE(j.payload->'p'->>'resolution',a.resolution,'') AS resolution,
       COALESCE(a.title,'') AS title,CASE WHEN a.id IS NOT NULL THEN a.id ELSE '' END AS artwork_id
       FROM selected c LEFT JOIN app_image_jobs j ON j.id=c.job_id AND j.email=c.email
-      LEFT JOIN app_artworks a ON a.id=substring(c.id from length('cst-'||c.job_id||'-')+1) AND a.email=c.email
-      WHERE ${modelFilter()}`;
-      countSource = `SELECT c.id FROM app_image_cost_audit c WHERE ${modelFilter()}`;
-      pagePrefix = `, selected AS MATERIALIZED (SELECT c.* FROM app_image_cost_audit c WHERE ${modelFilter()}
+      LEFT JOIN app_artworks a ON a.id=substring(c.id from length('cst-'||c.job_id||'-')+1) AND a.email=c.email`;
+      countSource = `SELECT c.id FROM app_image_cost_audit c WHERE ${modelFilter(needsDirectory)}`;
+      pagePrefix = `, selected AS MATERIALIZED (SELECT c.* FROM app_image_cost_audit c WHERE ${modelFilter(needsDirectory)}
         ORDER BY c.created_at DESC,c.id DESC LIMIT $7 OFFSET $8)`;
       break;
     case "orders":
       source = `SELECT o.id,o.email,o.kind,o.title,o.item_id,o.credits,o.amount AS amount_cents,o.status,o.provider,o.created_at,o.paid_at,
       CASE WHEN o.credits>0 AND o.status='paid' THEN o.amount::float8/o.credits ELSE NULL END AS cents_per_credit
-      FROM app_orders o WHERE ${accountFilter("o.email")} AND (CASE WHEN $6::text='paid' THEN o.paid_at ELSE o.created_at END) >= $1 AND (CASE WHEN $6::text='paid' THEN o.paid_at ELSE o.created_at END) < $2 AND ($6::text='' OR o.status=$6)`;
+      FROM app_orders o WHERE ${accountFilter("o.email", false, 8, needsDirectory)} AND (($6::text='paid' AND o.paid_at >= $1::timestamptz AND o.paid_at < $2::timestamptz) OR ($6::text<>'paid' AND o.created_at >= $1::timestamptz AND o.created_at < $2::timestamptz)) AND ($6::text='' OR o.status=$6)`;
       break;
     case "calls":
-      source = `SELECT c.id,c.email,c.operation,c.operation_id,c.public_model_id,c.frontend_model_id,c.frontend_model_label,c.provider_id,c.model_version,c.billing_version,c.config_digest,c.wire_model,c.response_model,c.state,c.duration_ms,c.input_tokens,c.output_tokens,c.created_at FROM app_bi_model_calls c WHERE ${accountFilter("c.email")} AND ${inRange("c")} AND ($6::text='' OR c.state=$6)`;
+      source = `SELECT c.id,c.email,c.operation,c.operation_id,c.public_model_id,c.frontend_model_id,c.frontend_model_label,c.provider_id,c.model_version,c.billing_version,c.config_digest,c.wire_model,c.response_model,c.state,c.duration_ms,c.input_tokens,c.output_tokens,c.created_at FROM app_bi_model_calls c WHERE ${accountFilter("c.email", false, 8, needsDirectory)} AND ${inRange("c")} AND ($6::text='' OR c.state=$6)`;
       break;
     case "conversations":
-      countSource = conversationKeys();
+      countSource = conversationKeys(needsDirectory);
       pagePrefix = `, selected AS MATERIALIZED (SELECT * FROM (${countSource}) k ORDER BY updated_at DESC,id DESC LIMIT $7 OFFSET $8)`;
       source = `SELECT s.id,s.email,s.title,k.source,s.created_at,s.updated_at,
         jsonb_array_length(CASE WHEN jsonb_typeof(s.messages)='array' THEN s.messages ELSE '[]'::jsonb END) AS entries
@@ -350,7 +357,7 @@ export async function queryBi(q: BiQuery, access?: { client: PoolClient; allowed
         : "created_at DESC,id DESC";
   // Parameter indices remain valid in both statements; use a LIMIT/OFFSET-free
   // one-row count result so empty pages still report the real total.
-  const keys = q.section === "operations" ? operationKeys(!!access) : "";
+  const keys = q.section === "operations" ? operationKeys(!!access, needsDirectory) : "";
   const countSql = `${scopedSql} SELECT count(*)::int AS total FROM (${keys || countSource || source}) result`;
   const pageSql = keys
     ? `${scopedSql}, selected AS MATERIALIZED (SELECT * FROM (${keys}) k ORDER BY created_at DESC,id DESC,source_table LIMIT $${filterBinds.length + 1} OFFSET $${filterBinds.length + 2})
@@ -392,33 +399,45 @@ export async function queryBi(q: BiQuery, access?: { client: PoolClient; allowed
 
 async function overview(q: BiQuery, pool: PoolClient): Promise<BiOverview> {
   const params = values(q);
+  const needsDirectory = Boolean(q.q || q.accountType);
+  const af = (col: string) => accountFilter(col, false, 8, needsDirectory);
+  const accountScope = scopeSql(needsDirectory, true);
+  const factScope = scopeSql(needsDirectory, false);
+  // 1) Combine accounts + live balance into one scan of app_users and only
+  //    aggregate credit batches for matching accounts.
   const accounts=(await pool.query(
-    `${scope} SELECT count(*)::int AS accounts,count(*) FILTER(WHERE membership.company IS NOT NULL OR p.account_type='enterprise')::int AS enterprises,
-    COALESCE(sum(u.credits_used),0)::float8 AS reserved FROM app_users u LEFT JOIN app_bi_account_profiles p ON p.email=u.email
-    LEFT JOIN enterprise_directory membership ON membership.email=u.email WHERE ${accountFilter("u.email")}`,params,
+    `${accountScope}, filtered_users AS MATERIALIZED (
+      SELECT u.email,u.credits_used,(membership.company IS NOT NULL OR p.account_type='enterprise') AS is_enterprise
+      FROM app_users u LEFT JOIN app_bi_account_profiles p ON p.email=u.email
+      LEFT JOIN enterprise_directory membership ON membership.email=u.email WHERE ${af("u.email")}
+    ), user_balances AS (
+      SELECT b.email,sum(b.remaining) AS principal FROM app_credit_batches b
+      WHERE b.expires_at>now() AND b.remaining>0 AND b.email IN (SELECT email FROM filtered_users)
+      GROUP BY b.email
+    )
+    SELECT count(*)::int AS accounts,count(*) FILTER(WHERE u.is_enterprise)::int AS enterprises,
+      COALESCE(sum(u.credits_used),0)::float8 AS reserved,
+      COALESCE(sum(GREATEST(0,COALESCE(b.principal,0)-u.credits_used)),0)::float8 AS available
+    FROM filtered_users u LEFT JOIN user_balances b ON b.email=u.email`,params,
   )).rows[0];
-  const balance=(await pool.query(
-    `${scope} SELECT COALESCE(sum(GREATEST(0,COALESCE(b.principal,0)-u.credits_used)),0)::float8 AS available FROM app_users u
-    LEFT JOIN (SELECT email,sum(remaining) AS principal FROM app_credit_batches WHERE expires_at>now() AND remaining>0 GROUP BY email) b ON b.email=u.email WHERE ${accountFilter("u.email")}`,params,
-  )).rows[0];
-  // Each fact table contributes its own daily and total aggregate, avoiding both
-  // a second base scan and fan-out across ledger entries, artworks and orders.
+  // 2) Each fact table contributes its own daily and total aggregate, avoiding both
+  //    a second base scan and fan-out across ledger entries, artworks and orders.
   const activity=(await pool.query(
-    `${scope}, days AS (SELECT d::date AS day FROM generate_series(($1::timestamptz AT TIME ZONE 'Asia/Shanghai')::date,(($2::timestamptz AT TIME ZONE 'Asia/Shanghai')::date-1),interval '1 day') d),
+    `${factScope}, days AS (SELECT d::date AS day FROM generate_series(($1::timestamptz AT TIME ZONE 'Asia/Shanghai')::date,(($2::timestamptz AT TIME ZONE 'Asia/Shanghai')::date-1),interval '1 day') d),
     usage AS MATERIALIZED (
       SELECT (l.created_at AT TIME ZONE 'Asia/Shanghai')::date AS day,l.email,GROUPING(l.email) AS daily,
         sum(-delta) FILTER(WHERE kind='consume' AND delta<0 AND reason<>'管理员调整积分') AS consumed,
         sum(delta) FILTER(WHERE kind='refund' AND delta>0) AS refunded
-      FROM app_ledger l WHERE ${accountFilter("l.email")} AND ${inRange("l")}
+      FROM app_ledger l WHERE ${af("l.email")} AND ${inRange("l")}
       GROUP BY GROUPING SETS ((day),(l.email))
     ), images AS MATERIALIZED (
       SELECT (a.created_at AT TIME ZONE 'Asia/Shanghai')::date AS day,
         count(*) FILTER(WHERE deleted_at IS NULL) AS artworks,count(*) FILTER(WHERE deleted_at IS NOT NULL) AS deleted
-      FROM app_artworks a WHERE ${accountFilter("a.email")} AND ${inRange("a")} GROUP BY day
+      FROM app_artworks a WHERE ${af("a.email")} AND ${inRange("a")} GROUP BY day
     ), payments AS MATERIALIZED (
       SELECT (o.paid_at AT TIME ZONE 'Asia/Shanghai')::date AS day,
         sum(amount) FILTER(WHERE provider IN ('wechat','alipay')) AS received,sum(amount) FILTER(WHERE provider='mock') AS mock
-      FROM app_orders o WHERE ${accountFilter("o.email")} AND status='paid' AND paid_at >= $1 AND paid_at < $2 GROUP BY day
+      FROM app_orders o WHERE ${af("o.email")} AND status='paid' AND paid_at >= $1 AND paid_at < $2 GROUP BY day
     )
     SELECT
       (SELECT COALESCE(sum(consumed),0)::float8 FROM usage WHERE daily=0) AS consumed,
@@ -433,22 +452,35 @@ async function overview(q: BiQuery, pool: PoolClient): Promise<BiOverview> {
         'mockCents',COALESCE(p.mock,0)::float8) ORDER BY d.day)
        FROM days d LEFT JOIN usage u ON u.daily=1 AND u.day=d.day LEFT JOIN images i ON i.day=d.day LEFT JOIN payments p ON p.day=d.day) AS daily`,params,
   )).rows[0];
-  const operations=(await pool.query(
-    `${scope} SELECT sum(tasks)::int AS tasks,sum(failed)::int AS failed,sum(review)::int AS review FROM (${operationSummary}) t`,params,
+  // 3) Combine operations summary + single-scan cost audit (totals + top 12 models).
+  const opsAndAudit=(await pool.query(
+    `${factScope}, ops AS (
+      SELECT sum(tasks)::int AS tasks,sum(failed)::int AS failed,sum(review)::int AS review
+      FROM (${operationSummarySql(needsDirectory)}) t
+    ), audit_grouped AS MATERIALIZED (
+      SELECT upstream,cost_currency,sum(cost_amount_micros)::text AS cost_amount_micros,
+        bool_and(COALESCE(cost_actual,false)) AS cost_actual,sum(images)::int AS images,
+        sum(billed_credits)::float8 AS billed_credits,
+        count(*) FILTER(WHERE requested_quality<>'' AND executed_quality<>'' AND requested_quality<>executed_quality)::int AS fallbacks,
+        COALESCE(sum(images) FILTER(WHERE requested_quality<>'' AND executed_quality<>'' AND requested_quality<>executed_quality),0)::int AS downgraded_images
+      FROM app_image_cost_audit c WHERE ${af("c.email")} AND ${inRange("c")}
+      GROUP BY upstream,cost_currency
+    )
+    SELECT ops.tasks,ops.failed,ops.review,
+      (SELECT COALESCE(sum(images),0)::int FROM audit_grouped) AS audit_images,
+      (SELECT COALESCE(sum(downgraded_images),0)::int FROM audit_grouped) AS downgraded_images,
+      COALESCE((SELECT jsonb_agg(to_jsonb(m)-'downgraded_images' ORDER BY m.images DESC,m.upstream,m.cost_currency) FROM (
+        SELECT * FROM audit_grouped ORDER BY images DESC,upstream,cost_currency LIMIT 12
+      ) m),'[]'::jsonb) AS models
+    FROM ops`,params,
   )).rows[0];
-  const audit=(await pool.query(
-    `${scope} SELECT COALESCE(sum(images),0)::int AS audit_images,COALESCE(sum(images) FILTER(WHERE requested_quality<>'' AND executed_quality<>'' AND requested_quality<>executed_quality),0)::int AS downgraded_images FROM app_image_cost_audit c WHERE ${accountFilter("c.email")} AND ${inRange("c")}`,params,
-  )).rows[0];
-  const models=(await pool.query(
-    `${scope} SELECT upstream,cost_currency,sum(cost_amount_micros)::text AS cost_amount_micros,bool_and(COALESCE(cost_actual,false)) AS cost_actual,sum(images)::int AS images,sum(billed_credits)::float8 AS billed_credits,count(*) FILTER(WHERE requested_quality<>'' AND executed_quality<>'' AND requested_quality<>executed_quality)::int AS fallbacks FROM app_image_cost_audit c WHERE ${accountFilter("c.email")} AND ${inRange("c")} GROUP BY upstream,cost_currency ORDER BY images DESC,upstream,cost_currency LIMIT 12`,params,
-  )).rows;
   return {
-    accounts:accounts.accounts,enterprises:accounts.enterprises,reserved:accounts.reserved,available:balance.available,
+    accounts:accounts.accounts,enterprises:accounts.enterprises,reserved:accounts.reserved,available:accounts.available,
     consumed:activity.consumed,refunded:activity.refunded,activeUsers:activity.active_users,
     artworks:activity.artworks,deletedArtworks:activity.deleted_artworks,
-    tasks:operations.tasks,failed:operations.failed,review:operations.review,
-    auditImages:audit.audit_images,downgradedImages:audit.downgraded_images,
-    receivedCents:activity.received_cents,mockCents:activity.mock_cents,daily:activity.daily??[],models:normalize(models),
+    tasks:opsAndAudit.tasks,failed:opsAndAudit.failed,review:opsAndAudit.review,
+    auditImages:opsAndAudit.audit_images,downgradedImages:opsAndAudit.downgraded_images,
+    receivedCents:activity.received_cents,mockCents:activity.mock_cents,daily:activity.daily??[],models:normalize(opsAndAudit.models??[]),
   };
 }
 
