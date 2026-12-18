@@ -1,8 +1,8 @@
 # 管理中心全链路性能优化记录（2026-12-18）
 
-- **分支与工作树**：`codex/admin-perf-20261218`（`E:\Workspace\naumi-admin-perf-20261218`）
+- **分支与工作树**：`codex/admin-perf-20261218`（已合并至 `main` 并清理临时工作树与分支）
 - **主线基线 SHA**：`7b58c884a807238e31d6b343985ebd3cc0a470a2`
-- **发布状态**：仅隔离分支代码优化与本地隔离数据库/浏览器验收；**尚未合并 `main`、未构建线上镜像、未部署 `47.105.59.142`、未修改线上配置或发起真实供应商调用**。
+- **发布状态**：**已合并 `main`、构建固定镜像并完成 `47.105.59.142` 三锁蓝绿发布（`phase=COMPLETE`）**；未触碰 `103.30.76.93` 或废弃节点，0 次付费供应商调用。
 
 ## 模块与职责
 
@@ -48,8 +48,28 @@
 - `getSettings(keys, tx?)` 与 `readCaches`、`parsedCache` 均为向后兼容的可选参数扩展。
 - 新增 12 条并发索引全部挂入既有 `ADMIN_QUERY_INDEXES` 清单，由现有运维入口 `scripts/ops/admin-query-indexes.ts --apply` 执行。
 
+## 47.105.59.142 蓝绿上线回执（2026-12-18）
+
+- **Release ID**：`release47-admin-perf-20261218-r1`
+- **合并与上线固定提交 SHA**：`363ee582019e27c9254296bc8962527170486e69`（含 `cb78ec370c3124d79b94cc267c4db794b5836fe9`）
+- **构建版本（`BUILD_VERSION`）**：`1797570022`
+- **固定 Linux 镜像**：`naumi:admin-perf47-363ee582`（Image ID `sha256:ad365a84c5e618669f4e5e01e780c23a7e5f83b5e2d1a3ccea2f9d39734e6541`，传输 tar.gz SHA-256 `d1f612f4095f020a6d0661d3321fa6f0afcc3a809f9b08bb1a28755322c38d19`）
+- **三锁持锁与释放**：全程持有 `/opt/naumi-staging/releases/deploy.lock`、`/opt/naumi-reverse-hub/releases/deploy.lock`、`/opt/reference-workbench/deploy.lock`，发布后均已释放为 `FREE`。
+- **数据库备份与回滚材料**：`/opt/naumi-staging/evidence/release47-admin-perf-20261218-r1/db-backup.dump`（`1,118,263,540` bytes，SHA-256 `1857a372db5294ed355290cb26e7e80d0f2730923577064e2af92c045d2c2f59`，`pg_restore --list` 可读核验通过）；Nginx/Supervisor 基线备份及仅切流回滚脚本 `ROLLBACK.sh` 已保留于同一证据目录。
+- **并发索引生效**：18/18 条 `ADMIN_QUERY_INDEXES` 以 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`（`lock_timeout='3s'`）构建并核验 `indisvalid=true AND indisready=true`；线上 `EXPLAIN` 实测 `app_image_jobs`（104,737 行）与 `app_supplier_calls`（60,812 行）时间倒序查询已命中 `Index Only Scan using app_admin_image_jobs_created` / `app_admin_supplier_calls_started`。
+- **新旧槽切换与收敛**：
+  - 新槽：`naumi47-web-admin-perf-20261218-r1`（`127.0.0.1:13172->3000`）+ `naumi47-worker-admin-perf-20261218-r1`（同镜像 `ad365a84c5e6`，首个 tick `bb05aa18-832` `httpStatus=200` `dur_ms=977`，`mediaOk=true`）。
+  - 静态资源并集目录：`/var/www/naumi-assets-compat/release47-admin-perf-20261218-r1/_next/static`（含历史与新 chunk，`www-data` 可读，公网旧 chunk 200）。
+  - Nginx 主站配置与 `127.0.0.1:13052` 容量回调均已切换至 `13172`（`nginx -t` + `nginx -s reload`，`gatewayDumpSha256=06cc8ee2b78dbdfc9f4dfe683e4587bd8959b060eab2a23490f8770fa64d50a5`）。
+  - 旧槽 `naumi47-web-agent-images-20261217-r1` 与 `naumi47-worker-agent-images-20261217-r1` 在 `298.8s`（94 次采样）自然排空至 0 后优雅停止并确认 `restart=no`；`current.json` CAS 推进至 `revision=3043`；`naumi47-recovery.service` 已绑定新 manifest 并通过后置自检（`Result=success`, `ExecMainStatus=0`）。
+- **公网验收与主机余量**：
+  - `https://47.105.59.142/api/version` → `{"version":"1797570022","commit":"363ee582019e27c9254296bc8962527170486e69"}`
+  - `https://47.105.59.142/api/health` → `200`（`db.ok=true`, `videoExecution.ready=true`, `issues=0`）
+  - `/admin` → `307`（重定向登录），`/canvas` → `200`，`/api/config` → `200`，`/api/admin/{settings,bi,bi/usage}` 未登录均 `404` 隐身拒绝，`/api/billing/catalog` 未登录 `401`，`127.0.0.1:13052/api/internal/model-capacity` GET → `405`（可达新槽）。
+  - 空间与内存：`/` 剩余 `22 GiB`（72% 已用），`MemAvailable` `11,473 MiB`，Swap 使用 `0 MiB`。
+  - 管理员登录态实机页面加载耗时待用户在浏览器打开 `https://47.105.59.142/admin?view=overview&from=2026-12-12&to=2026-12-18` 直接体验核验（本次未借用或构造生产管理员凭据）。
+
 ## 未完成项与后续建议
 
-- 线上 47 站实际生效需后续单独授权：合并 `main` → 构建固定镜像 → 持 47 三锁执行 `scripts/ops/admin-query-indexes.ts --apply` 与蓝绿发布验收。
 - `scripts/audit-admin-read-inventory.mjs` 在 `origin/main` 基线（`7b58c884`）即存在 `BASELINE FAIL`（清单漂移），本任务未新增/删除任何路由文件，未擅自修改清单。
 - `/api/admin/creations` 默认 `period='all'` 下的历史 `app_image_jobs` 全表 JSONB 展开与 `/api/admin/bi/usage` 的 `legacy_parent_candidates` 跨窗父任务追溯涉及历史归因语义，未擅自收窄时间窗口；若后续确认允许按日期窗裁剪或完成历史数据回填，可单独作为数据口径任务进一步加速。
