@@ -1,5 +1,27 @@
 [
   {
+    "version": "1797655412",
+    "title": {
+      "zh": "创作首页新增套版产品替换与包装设计工作流",
+      "en": "New product template swap & packaging design workflows on Creation Home"
+    },
+    "improvements": [
+      {
+        "zh": "创作首页新增「套版产品替换」预设工作流：上传原套版底图与新商品图即可保留版式光影，一键输出精准换品、适配色调与去字底图。",
+        "en": "Added the Product Template Swap preset workflow on Creation Home to replace products inside existing layouts while preserving lighting and composition."
+      },
+      {
+        "zh": "创作首页新增「包装设计提案」预设工作流：上传参考瓶型或初稿并填写品牌信息，一次输出概念正视图、3D 包装样机、套装陈列与规范白底图。",
+        "en": "Added the Packaging Design Proposal preset workflow to generate concept views, 3D packaging mockups, box-and-bottle displays, and clean white-background shots."
+      },
+      {
+        "zh": "升级「竞品爆款模仿」预设工作流：支持补充自家卖点文案节点，在无字构图复刻与同风格副图基础上新增竞品版式与自家卖点排版主图。",
+        "en": "Upgraded the Bestseller Replication workflow with an optional selling-points brief node to produce layout-matched hero images alongside clean replicas."
+      }
+    ],
+    "fixes": []
+  },
+  {
     "version": "1797649879",
     "title": {
       "zh": "创作首页预设工作流上线",
