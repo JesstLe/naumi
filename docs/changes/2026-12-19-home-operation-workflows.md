@@ -1,10 +1,10 @@
 # 创作首页运营预设工作流改造与画布一键运行交付记录
 
 日期：2026-12-19  
-分支：`codex/home-ops-workflows-20261219`  
-工作目录：`E:\Workspace\naumi-home-ops-workflows-20261219`（独立 worktree，共享 checkout `e:\Workspace\naumi` 原样保留未触碰）  
+分支：`codex/home-ops-workflows-20261219`（已普通合并至 `main` 并清理临时工作树与分支）  
+工作目录：`E:\Workspace\naumi-home-ops-workflows-20261219`（已清理；共享 checkout `e:\Workspace\naumi` 全程原样保留未触碰）  
 基线 SHA：`7368259aa98ee15b691b7ebe3a1fa3abb773b5b0`（`origin/main`）  
-特殊限制核对：不属于 103 独立验证线，不触碰 47 暂缓发布决定；本次仅做代码实现与本地隔离验收，未触发服务器部署或真实付费调用。
+发布状态：**已合并 `main`、构建固定镜像并完成 `47.105.59.142` 三锁蓝绿发布（`phase=COMPLETE`）**；未触碰 `103.30.76.93` 或废弃节点，0 次真实供应商付费调用。
 
 ---
 
@@ -53,6 +53,27 @@
    - `scripts/verify-canvas-workflow-paste-ui.mjs`：`BASELINE FAIL`（第 11 行对 `origin/main` 既有无空格写法 `{kind:"workflow-add"` 的静态子串断言）。
 6. 未执行项（`NOT TESTED`）：PostgreSQL 真实库集成执行（`createOperationWorkflow` / `readOperationWorkflowReceipt` / 多轮原位替换 `fillWorkflowAsset` + `saveCanvasHistory` Undo/Redo 的真实 PG 执行，本次本地工作区无 PG 测试库配置，已对照 `schema.ts`/`storage-schema.ts` 完成 SQL 审校与受控夹具验证）、线上服务器部署与真实供应商付费调用（未授权）。
 
+## 47.105.59.142 蓝绿上线回执（2026-12-19）
+
+- **Release ID**：`release47-home-ops-workflows-20261219-r1`
+- **合并与上线固定提交 SHA**：`e395a5867b4fd090516a57c43fb9725066718ecc`
+- **构建版本（`BUILD_VERSION`）**：`1797649879`（已绑定并通过 `maintain-public-release-notes.cjs check --version 1797649879`）
+- **固定 Linux 镜像**：`naumi:home-ops47-e395a586`（服务器导入 Image ID `sha256:263e79613d35f4d16b0e06cb4d6c198102f559939f429469e0ac8cbd8f4b4ae9`，传输 tar.gz SHA-256 `94ee5ce0945b20bc891ce6f96a230ca12618d557c4a2cc417b571766a7aa4fd3`）
+- **三锁持锁与释放**：全程持有 `/opt/naumi-staging/releases/deploy.lock`、`/opt/naumi-reverse-hub/releases/deploy.lock`、`/opt/reference-workbench/deploy.lock`，发布后均已释放为 `FREE`。
+- **数据库备份与回滚材料**：`/opt/naumi-staging/evidence/release47-home-ops-workflows-20261219-r1/db-backup.dump`（`1,129,788,029` bytes，SHA-256 `22ce5a7a656358ae68086f95a6d9249714f5a5708f7dc40d0284ee7fcb36f678`，`pg_restore --list` 可读核验通过）；Nginx/Supervisor 基线备份及仅切流回滚脚本 `ROLLBACK.sh` 已保留于同一证据目录。
+- **新旧槽切换与收敛**：
+  - 新槽：`naumi47-web-home-ops-20261219-r1`（`127.0.0.1:13173->3000`）+ `naumi47-worker-home-ops-20261219-r1`（同镜像 `263e79613d35`，首个 tick `cf65c20d-937` `httpStatus=200` `dur_ms=927`，`mediaOk=true`）。
+  - 静态资源并集目录：`/var/www/naumi-assets-compat/release47-home-ops-workflows-20261219-r1/_next/static`（含历史与新 chunk，`www-data` 可读）。
+  - Nginx 主站配置与 `127.0.0.1:13052` 容量回调均已切换至 `13173`（`nginx -t` + `nginx -s reload`，`gatewayDumpSha256=a12a1203ffb125925a6892236912ec412ee4b088290459a433cb46a09fac7ad0`）。
+  - 旧槽 `naumi47-web-admin-perf-20261218-r1` 与 `naumi47-worker-admin-perf-20261218-r1` 在 `294.1s`（92 次采样）自然排空至 0 后优雅停止并确认 `restart=no`；`current.json` CAS 推进至 `revision=3045`；`naumi47-recovery.service` 已绑定新 manifest 并通过后置自检（`Result=success`, `ExecMainStatus=0`）。
+- **线上验收与主机余量**：
+  - `/api/version` → `{"version":"1797649879","commit":"e395a5867b4fd090516a57c43fb9725066718ecc"}`
+  - `/api/health` → `200`（`db.ok=true`, `videoExecution.ready=true`, `issues=0`）
+  - `/api/release-notes?version=1797649879` → `200`（含本版中英文公开更新说明）
+  - `/demos/ops-workflows/*-{before,after}.webp`（16/16 旁路核验 + 公网抽检）→ `200`
+  - `/` → `302`（未登录跳转登录），`/templates` → `200`，`/canvas` → `200`，`/admin` → `307`，`/api/config` → `200`，`POST /api/canvas/operation-workflows` 未登录 `401`，`/api/billing/catalog` 未登录 `401`，`/api/admin/{settings,bi}` 未登录 `404`，`127.0.0.1:13052/api/internal/model-capacity` → `405`。
+  - 空间与内存：`/` 剩余 `25 GiB`（68% 已用），`MemAvailable` `11,115 MiB`，Swap 使用 `0 MiB`。
+
 ## 未完成项与下一步
 
-- 等待用户审阅效果与最终合并/发布指令；合并前按项目短命分支流程刷新 `origin/main` 并归档/清理独立 worktree。
+- 生产登录态实机页面浏览、悬停前后对比交互与首次画布真实生成调用待用户在 `https://47.105.59.142` 登录账号后直接核验（本次未借用生产用户凭据，未发起真实供应商付费调用）。
