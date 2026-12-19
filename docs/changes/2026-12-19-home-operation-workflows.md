@@ -19,7 +19,7 @@
 - **创作首页改造（`src/components/home/creation-discovery.tsx`、`src/components/home/creation-workbench.tsx`、`src/components/home/creation-workbench.module.css`）**：
   - 移除首页底部全部案例/模板瀑布流（左侧栏「模板中心」`/templates` 入口与独立页完全保留）；
   - 顶部公告条移除「服装上身」，改为非服装标品电商场景文案；
-  - 常用入口升级为首屏规整平铺的 7 套运营预设工作流卡片（左 1 主推大卡 + 右 2×3 网格，点击直达 `/canvas?workflow=<presetId>`）。
+  - 常用入口升级为首屏规整平铺的 **1 大卡 + 右侧 2×3 紧凑横向卡**（共 7 套运营工作流，点击直达 `/canvas?workflow=<presetId>`），去掉多余说明标题栏与蓝胶囊标签，缩略图改用 `4:3` 完整构图与左大卡精确等高对齐。
 
 ## 公共接口、依赖方向、数据/状态/事务归属
 
