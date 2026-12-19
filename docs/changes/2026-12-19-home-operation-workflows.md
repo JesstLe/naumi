@@ -91,9 +91,9 @@
   - `gpt-image-2.6`（`GPT-Image-2.6`）启用并保持 `apib:gpt-image-2.6-flare` + `apib:gpt-image-2.6-sunburst` 双通道均衡路由，承接默认项及 `bindings["image.generate"]`/`bindings["image.edit"]` 与 20 项原指向 `gpt-image-2` 的业务默认模型；隐藏透明抠图通道 `image-cutout-verified` 同步迁移至 `apib:gpt-image-2.6-sunburst`（p1）+ `apib:gpt-image-2.6-flare`（p2）（均已核实支持 `transparent: true`）；`image.generate` 业务默认保持 `gemini-3.0-pro-image-three-four`，文本模型 `gpt6Astra` 不受影响。
 - **公网线上验收**：`https://47.105.59.142/api/health` 返回 `modelVersion=159`、`db.ok=true`、`videoExecution.ready=true`、`issues=0`；`/api/models?feature=canvas.image` 与 `tool.retouch` 默认 `gpt-image-2.6` 且 GPT 图像家族仅剩 `GPT-Image-2.6`；`/api/models?feature=image.generate` 保留默认 `gemini-3.0-pro-image-three-four`。
 
-### 2. 首页运营工作流 v2 升级（分支 `codex/home-ops-workflows-v2-20261219`，待合并与 47 站 r2 蓝绿发布）
+### 2. 首页运营工作流 v2 升级（分支 `codex/home-ops-workflows-v2-20261219`，已合并 `main` 并完成 47 站 r2 蓝绿上线）
 
-- **基线 SHA**：`3a0794adcf88cd3eccb69606bf37a9b5800e188f`（`origin/main`）；隔离工作树 `E:\Workspace\naumi-home-ops-workflows-v2-20261219`（共享 checkout `e:\Workspace\naumi` 未触碰）。
+- **基线 SHA**：`3a0794adcf88cd3eccb69606bf37a9b5800e188f`（`origin/main`）；隔离工作树 `E:\Workspace\naumi-home-ops-workflows-v2-20261219`（已合并清理；共享 checkout `e:\Workspace\naumi` 未触碰）。
 - **核心改动（保持 8 张完全等大 4×2 网格、零服装类目、公司真实产品展示图）**：
   1. 升级 `bestseller-replicate` → **「竞品爆款模仿」**（`2 图 + 卖点 → 3 张`）：新增可选文本输入节点「自家卖点文案（可选）」与第 2 步「2. 竞品版式 + 自家卖点主图」，保留「1. 竞品构图无字复刻」与「3. 同风格延展副图」。
   2. 将 `sku-color-variants` 替换为 **「套版产品替换」**（`product-template-swap`，`2 图 → 3 张换品图`）：输入「原套版 / 成品底图」+「要换入的新商品图」，输出精准换品、适配新包装色调与换品去字底图；配套定制 `DR. Mobil Lerer` 真实产品前后对比 WebP（`19KB` / `20KB`）。
@@ -105,3 +105,21 @@
   - `node scripts/verify-workspace-contract.cjs` → `WORKSPACE_CONTRACT={"mode":"MODIFIED","checks":48,"failed":0,"canvas":"legacy-preserved"}`（exit 0）
   - `node scripts/verify-creation-to-bottom.cjs` → `CREATION_TO_BOTTOM={"checks":31,"failed":0}`（exit 0）
   - `node scripts/verify-operation-workflows-browser.cjs`（真实 Next 15.5.28 + Playwright Chromium）→ `OPERATION_WORKFLOWS_BROWSER={"checks":40,"failed":0,"errors":0,"screenshots":12,"supplierCalls":0}`（exit 0），实机核验 1600 浅/深色、1280、1024、390 移动端、悬停「套版产品替换」「包装设计提案」「竞品爆款模仿」动态擦除对比及画布「竞品爆款模仿」2 图 + 卖点 + 3 步骤节点连线。
+
+### 3. 47.105.59.142 r2 蓝绿上线回执（2026-12-19）
+
+- **Release ID**：`release47-home-ops-workflows-20261219-r2`（`phase=COMPLETE`）
+- **合并与上线固定提交 SHA**：`691dffc8d72f4aedcc3e2c7a72fd8ae419be5b38`（源分支提交 `acb23f8c0071694d86c9f33030f9007231f61bd2`）
+- **构建版本（`BUILD_VERSION`）**：`1797655412`
+- **固定 Linux 镜像**：`naumi:home-ops47-691dffc8`（服务器导入 Image ID `sha256:fc75f1ba9f5cad6ad5c575e35def1d3a1c97ab1fcd8e8e9a071f91e4e9a83f27`，传输 tar.gz SHA-256 `93fc5ac1178b2cbc5a82ebf92364673280d0258db9a9cca1e2e895192b2e5ee8`）
+- **数据库备份与回滚材料**：`/opt/naumi-staging/evidence/release47-home-ops-workflows-20261219-r2/db-backup.dump`（`1,130,757,266` bytes，SHA-256 `1d7b8dba9423c515b9b3f490609725139e4cb16ab7502027996d849a66fb3017`，`pg_restore --list` 可读核验通过），Nginx/Supervisor 基线及 `ROLLBACK.sh` 保留于同一证据目录。
+- **新旧槽切换与收敛**：
+  - 新槽：`naumi47-web-home-ops-v2-20261219-r2`（`127.0.0.1:13174->3000`）+ `naumi47-worker-home-ops-v2-20261219-r2`（同镜像 `fc75f1ba9f5c`，首个 tick `fc534718-001` `dur_ms=884`，`mediaOk=true`）。
+  - 静态资源并集目录：`/var/www/naumi-assets-compat/release47-home-ops-workflows-20261219-r2/_next/static`（`www-data` 可读）。
+  - 旧槽 `naumi47-web-home-ops-20261219-r1` 与 `naumi47-worker-home-ops-20261219-r1` 在 `274.2s`（86 次采样）自然排空至 0 后优雅停止并设置 `restart=no`；`current.json` CAS 推进至 `revision=3047`；`naumi47-recovery.service` 已重绑新 manifest 并自检通过（`Result=success`, `ExecMainStatus=0`）；三把部署锁均已释放 `LOCK_FREE`。
+- **公网线上验收与主机余量**：
+  - `https://47.105.59.142/api/version` → `{"version":"1797655412","commit":"691dffc8d72f4aedcc3e2c7a72fd8ae419be5b38"}`
+  - `https://47.105.59.142/api/health` → `200`（`db.ok=true`, `videoExecution.ready=true`, `modelVersion=159`, `issues=0`）
+  - `https://47.105.59.142/api/models?feature=canvas.image` → `defaultModelId=gpt-image-2.6`、`GPT_MODELS=['gpt-image-2.6(GPT-Image-2.6)']`；`feature=image.generate` → `defaultModelId=gemini-3.0-pro-image-three-four`、`GPT_MODELS=['gpt-image-2.6(GPT-Image-2.6)']`
+  - 公网新增展示图 `product-template-swap-{before,after}.webp`（`19,528` / `20,788` B）与 `packaging-design-suite-{before,after}.webp`（`6,820` / `39,328` B）全部 `200`；`127.0.0.1:13052/api/internal/model-capacity` → `405`；`POST /api/canvas/operation-workflows` 未登录 `401`。
+  - 主机余量：`/` 剩余 `21 GiB`（73% 已用），`MemAvailable` `11,748 MiB`，Swap 使用 `0 MiB`。
