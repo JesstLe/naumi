@@ -35,7 +35,10 @@ export type OperationWorkflowPreset = {
   shortLabel: string;
   badge: string;
   summary: string;
+  beforeImage: string;
   coverImage: string;
+  beforeTag: string;
+  afterTag: string;
   inputs: readonly OperationWorkflowInputSpec[];
   steps: readonly OperationWorkflowStepSpec[];
 };
@@ -58,7 +61,10 @@ function buildPreset(spec: {
   shortLabel: string;
   badge: string;
   summary: string;
+  beforeImage: string;
   coverImage: string;
+  beforeTag: string;
+  afterTag: string;
   inputs: Array<Omit<OperationWorkflowInputSpec, "x" | "y" | "width" | "height">>;
   steps: Array<{
     key: string;
@@ -106,7 +112,10 @@ function buildPreset(spec: {
     shortLabel: spec.shortLabel,
     badge: spec.badge,
     summary: spec.summary,
+    beforeImage: spec.beforeImage,
     coverImage: spec.coverImage,
+    beforeTag: spec.beforeTag,
+    afterTag: spec.afterTag,
     inputs,
     steps,
   };
@@ -152,8 +161,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "新品主图全套",
     shortLabel: "新品主图全套",
     badge: "1 图 → 4 张主图",
-    summary: "白底合规图、生活场景、卖点质感与信息流首图一次配齐",
-    coverImage: "/demos/workbench-v2/suite-coffee-scene.webp",
+    summary: "传 1 张普通商品图，一次出白底图、场景图、卖点质感与竖版首图",
+    beforeImage: "/demos/ops-workflows/new-product-main-suite-before.webp",
+    coverImage: "/demos/ops-workflows/new-product-main-suite-after.webp",
+    beforeTag: "普通原图",
+    afterTag: "成套主图",
     inputs: [
       {
         key: "product",
@@ -202,8 +214,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "电商详情页模块",
     shortLabel: "电商详情页模块",
     badge: "1 图 → 4 张详情图",
-    summary: "首屏卖点、工艺细节、场景代入与品质质感整套输出",
-    coverImage: "/demos/workbench-v2/packaging3d-after.webp",
+    summary: "上传商品图，按详情页结构生成首屏视觉、材质特写、场景与背书",
+    beforeImage: "/demos/ops-workflows/ecommerce-detail-modules-before.webp",
+    coverImage: "/demos/ops-workflows/ecommerce-detail-modules-after.webp",
+    beforeTag: "商品原图",
+    afterTag: "详情视觉",
     inputs: [
       {
         key: "product",
@@ -252,8 +267,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "爆款主图复刻",
     shortLabel: "爆款主图复刻",
     badge: "2 图 → 2 张复刻图",
-    summary: "上传自家商品与对标爆款图，保留构图光影快速换品",
-    coverImage: "/demos/workbench-v2/replicate-after.webp",
+    summary: "传自家商品与爆款参考图，保留商品外观，一键复刻爆款构图光影",
+    beforeImage: "/demos/ops-workflows/bestseller-replicate-before.webp",
+    coverImage: "/demos/ops-workflows/bestseller-replicate-after.webp",
+    beforeTag: "商品+参考",
+    afterTag: "同款复刻",
     inputs: [
       {
         key: "product",
@@ -292,8 +310,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "主图裂变测款",
     shortLabel: "主图裂变测款",
     badge: "1 图 → 4 组测款图",
-    summary: "同一商品出 4 种视觉方向，直通车与信息流快速测 CTR",
-    coverImage: "/demos/workbench-v2/variation-after.webp",
+    summary: "同一商品出棚拍、居家、强对比、互动 4 种风格，直通车快速测点击",
+    beforeImage: "/demos/ops-workflows/main-image-ctr-variants-before.webp",
+    coverImage: "/demos/ops-workflows/main-image-ctr-variants-after.webp",
+    beforeTag: "1张商品图",
+    afterTag: "4种测款风",
     inputs: [
       {
         key: "product",
@@ -342,8 +363,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "大促海报套图",
     shortLabel: "大促海报套图",
     badge: "1 图 + 文案 → 3 张",
-    summary: "改一次活动文案，同步生成横版 Banner、方图与竖版海报",
-    coverImage: "/demos/workbench-v2/suite-after.webp",
+    summary: "传图并改一次活动文案，同步生成横版 Banner、活动方图与社群海报",
+    beforeImage: "/demos/ops-workflows/campaign-promo-kit-before.webp",
+    coverImage: "/demos/ops-workflows/campaign-promo-kit-after.webp",
+    beforeTag: "普通原图",
+    afterTag: "大促套图",
     inputs: [
       {
         key: "product",
@@ -391,8 +415,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "SKU 批量换色",
     shortLabel: "SKU 批量换色",
     badge: "1 图 → 3 款配色",
-    summary: "主款实拍不重拍，直接修改节点颜色词出多色 SKU 主图",
-    coverImage: "/demos/workbench-v2/recolor-after.webp",
+    summary: "主款实拍不重拍，改节点颜色词即可批量出 3 款同结构不同配色主图",
+    beforeImage: "/demos/ops-workflows/sku-color-variants-before.webp",
+    coverImage: "/demos/ops-workflows/sku-color-variants-after.webp",
+    beforeTag: "单色主款",
+    afterTag: "3款SKU色",
     inputs: [
       {
         key: "product",
@@ -433,8 +460,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "小红书种草套图",
     shortLabel: "小红书种草套图",
     badge: "1 图 → 3 张种草图",
-    summary: "封面、自然光实拍特写与生活场景内页，全套 3:4 竖版",
-    coverImage: "/demos/workbench-v2/fusion-after.webp",
+    summary: "普通商品图秒变去广告感 3:4 种草封面、自然光特写与生活内页",
+    beforeImage: "/demos/ops-workflows/xiaohongshu-seeding-kit-before.webp",
+    coverImage: "/demos/ops-workflows/xiaohongshu-seeding-kit-after.webp",
+    beforeTag: "白底原图",
+    afterTag: "自然种草",
     inputs: [
       {
         key: "product",
@@ -475,8 +505,11 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     title: "商品精修提质",
     shortLabel: "商品精修提质",
     badge: "1 图 → 3 张精修图",
-    summary: "去瑕疵、重塑商业光影与增强材质细节，快速提升实拍质感",
-    coverImage: "/demos/workbench-v2/retouch-after.webp",
+    summary: "手机直拍也能变大片，自动去瑕疵、重塑商业棚拍光影并强化材质",
+    beforeImage: "/demos/ops-workflows/product-retouch-suite-before.webp",
+    coverImage: "/demos/ops-workflows/product-retouch-suite-after.webp",
+    beforeTag: "手机直拍",
+    afterTag: "商业精修",
     inputs: [
       {
         key: "product",

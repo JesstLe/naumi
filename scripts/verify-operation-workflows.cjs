@@ -44,6 +44,22 @@ async function main() {
       `cover-exists-${preset.id}`,
       preset.coverImage.startsWith("/") && fs.existsSync(path.join(root, "public", preset.coverImage.slice(1)))
     );
+    check(
+      `before-exists-${preset.id}`,
+      typeof preset.beforeImage === "string" &&
+        preset.beforeImage.startsWith("/") &&
+        preset.beforeImage !== preset.coverImage &&
+        fs.existsSync(path.join(root, "public", preset.beforeImage.slice(1)))
+    );
+    check(
+      `compare-tags-and-summary-${preset.id}`,
+      typeof preset.beforeTag === "string" &&
+        preset.beforeTag.trim().length > 0 &&
+        typeof preset.afterTag === "string" &&
+        preset.afterTag.trim().length > 0 &&
+        typeof preset.summary === "string" &&
+        preset.summary.trim().length >= 16
+    );
     const fullText = JSON.stringify(preset);
     check(`no-apparel-copy-${preset.id}`, !/服装|试穿|穿搭|平铺衣|模特上身|去皱/.test(fullText));
 

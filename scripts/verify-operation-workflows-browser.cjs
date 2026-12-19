@@ -526,7 +526,97 @@ async function run() {
   check("home-left-nav-templates-retained", (await page.locator('aside a[href="/templates"]').count()) === 1);
   check("home-desktop-no-overflow", await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
 
+  await page.waitForFunction(() => {
+    const imgs = Array.from(document.querySelectorAll('[data-testid="operation-workflows-section"] img'));
+    return imgs.length >= 24 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+  }, {}, { timeout: 15000 });
+  check("home-all-showcase-before-after-images-loaded", true);
+
+  // Verify uniform equal-size 4x2 grid geometry on 1600px desktop
+  const cardRects = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('[data-testid^="workflow-card-"]')).map((el) => {
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height) };
+    })
+  );
+  check(
+    "home-all-eight-cards-equal-size",
+    cardRects.length === 8 &&
+      cardRects.every((r) => Math.abs(r.w - cardRects[0].w) <= 2 && Math.abs(r.h - cardRects[0].h) <= 2)
+  );
+
+  // Verify resting state before hovering
+  const restMetrics = await page.evaluate(() => {
+    const card = document.querySelector('[data-testid="workflow-card-sku-color-variants"]');
+    const beforeLayer = card.querySelector("[data-workflow-before-layer]");
+    const pip = card.querySelector("[data-workflow-before-pip]");
+    const intro = card.querySelector("[data-workflow-intro]");
+    return {
+      cardH: Math.round(card.getBoundingClientRect().height),
+      beforeOpacity: Number(getComputedStyle(beforeLayer).opacity),
+      pipOpacity: Number(getComputedStyle(pip).opacity),
+      introHeight: Math.round(intro.getBoundingClientRect().height),
+    };
+  });
+  check(
+    "home-card-resting-clean-state",
+    restMetrics.beforeOpacity === 0 && restMetrics.pipOpacity > 0.9 && restMetrics.introHeight <= 1
+  );
+
   await shot(page, "01-home-light-1600", true);
+
+  // Verify dynamic Before/After wipe animation + beginner intro reveal on hover
+  const skuCard = page.getByTestId("workflow-card-sku-color-variants");
+  await skuCard.hover();
+  await page.waitForTimeout(380);
+  const hoverSample1 = await page.evaluate(() => {
+    const card = document.querySelector('[data-testid="workflow-card-sku-color-variants"]');
+    const beforeLayer = card.querySelector("[data-workflow-before-layer]");
+    const splitLine = card.querySelector("[data-workflow-split-line]");
+    const pip = card.querySelector("[data-workflow-before-pip]");
+    const tags = card.querySelector("[data-workflow-compare-tags]");
+    const intro = card.querySelector("[data-workflow-intro]");
+    return {
+      cardH: Math.round(card.getBoundingClientRect().height),
+      beforeOpacity: Number(getComputedStyle(beforeLayer).opacity),
+      splitLeft: parseFloat(getComputedStyle(splitLine).left),
+      pipOpacity: Number(getComputedStyle(pip).opacity),
+      tagsOpacity: Number(getComputedStyle(tags).opacity),
+      introHeight: Math.round(intro.getBoundingClientRect().height),
+      introOpacity: Number(getComputedStyle(intro).opacity),
+    };
+  });
+  await page.waitForTimeout(650);
+  const hoverSample2 = await page.evaluate(() => {
+    const card = document.querySelector('[data-testid="workflow-card-sku-color-variants"]');
+    const splitLine = card.querySelector("[data-workflow-split-line]");
+    return { splitLeft: parseFloat(getComputedStyle(splitLine).left) };
+  });
+  check(
+    "home-hover-reveals-before-after-and-intro",
+    hoverSample1.beforeOpacity > 0.9 &&
+      hoverSample1.tagsOpacity > 0.9 &&
+      hoverSample1.pipOpacity < 0.1 &&
+      hoverSample1.introHeight >= 18 &&
+      hoverSample1.introOpacity > 0.9 &&
+      Math.abs(hoverSample1.cardH - restMetrics.cardH) <= 2
+  );
+  check("home-hover-wipe-actively-animates", Math.abs(hoverSample2.splitLeft - hoverSample1.splitLeft) >= 12);
+  await shot(page, "01b-home-hover-sku-1600", false);
+
+  // Also capture hover states on bestseller-replicate and product-retouch-suite for visual review
+  await page.getByTestId("workflow-card-bestseller-replicate").hover();
+  await page.waitForTimeout(850);
+  await shot(page, "01c-home-hover-bestseller-1600", false);
+
+  await page.getByTestId("workflow-card-product-retouch-suite").hover();
+  await page.waitForTimeout(850);
+  await shot(page, "01d-home-hover-retouch-1600", false);
+
+  // Move pointer away to restore resting state before dark screenshot
+  await page.mouse.move(10, 10);
+  await page.waitForTimeout(320);
+
   await page.getByRole("button", { name: "切换为深色主题" }).click();
   await shot(page, "02-home-dark-1600", true);
   await page.getByRole("button", { name: "切换为浅色主题" }).click();
