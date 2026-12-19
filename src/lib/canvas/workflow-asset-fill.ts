@@ -29,7 +29,7 @@ async function receiptTx(tx:PoolClient,email:string,id:string,operationId:string
 }
 async function checkPlaceholderTx(tx:PoolClient,email:string,id:string){
   const row=await ownedNodeTx(tx,email,id);
-  if(row.source_url!=="workflow-placeholder")throw new Error("待补图片不存在或无权访问");
+  if(!["workflow-placeholder","workflow-input"].includes(row.source_url))throw new Error("待补图片不存在或无权访问");
   const locked=await tx.query("SELECT settings->>'locked' AS locked FROM app_canvas_node_settings WHERE email=$1 AND node_id=$2 FOR SHARE",[email,id]);
   if(locked.rows[0]?.locked==="true")throw new Error("请先解锁节点");return row;
 }
@@ -57,10 +57,11 @@ export async function fillWorkflowAsset(emailRaw:string,id:string,operationId:st
     await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",[email]);
     const winner=await receiptTx(tx,email,id,operationId,fingerprint);if(winner)return winner;
     const row=await checkPlaceholderTx(tx,email,id);
-    const origin=await tx.query("SELECT result->'manifest'->'decorations' AS decorations FROM app_canvas_workflow_imports WHERE email=$1 AND operation_id=$2",[email,row.creation_provenance.ref]);
+    const origin=await tx.query("SELECT result->'manifest'->'decorations' AS decorations, result->'manifest'->>'source' AS source FROM app_canvas_workflow_imports WHERE email=$1 AND operation_id=$2",[email,row.creation_provenance?.ref??""]);
     const decoration=(origin.rows[0]?.decorations||[]).some((d:{id:string})=>d.id===id);
+    const presetInput=origin.rows[0]?.source==="naumi-preset"||row.source_url==="workflow-input";
     const before={image:row.image_url,source:row.source_url,width:row.image_width,height:row.image_height};
-    const after={image:uploaded,source:decoration?"workflow-decoration":"workflow-import",width:pixels.width,height:pixels.height};
+    const after={image:uploaded,source:decoration?"workflow-decoration":presetInput?"workflow-input":"workflow-import",width:pixels.width,height:pixels.height};
     await tx.query("UPDATE app_artworks SET image_url=$3,source_url=$4,image_width=$5,image_height=$6 WHERE email=$1 AND id=$2",[email,id,after.image,after.source,after.width,after.height]);
     await tx.query("INSERT INTO app_canvas_workflow_asset_ops(email,id,node_id,fingerprint,before_asset,after_asset) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb)",[email,operationId,id,fingerprint,JSON.stringify(before),JSON.stringify(after)]);
     const result=(await receiptTx(tx,email,id,operationId,fingerprint))!;

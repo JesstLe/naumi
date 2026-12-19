@@ -194,7 +194,9 @@ import { ContextMenuSurface, ContextMenuSubmenu, ContextMenuItem as Item } from 
 import { selectionRunTargets } from "@/lib/canvas/selection-run";
 import { BatchSelectionToolbar } from "./batch-selection-toolbar";
 import { TextImageGenerationDialog } from "./text-image-generation-dialog";
-import type {TextImageMode} from "@/lib/canvas/text-image-inputs";
+import { buildTextImageRequests, type TextImageMode } from "@/lib/canvas/text-image-inputs";
+import { describePresetWorkflowGroup } from "@/lib/canvas/operation-workflows";
+import { useOperationWorkflowLaunch } from "./use-operation-workflow-launch";
 import type {CanvasTextImageContext} from "@/lib/canvas/text-image-runs";
 import {useCanvasTextImages} from "./use-canvas-text-images";
 import {useCanvasLocalImageEdits} from "./use-canvas-local-image-edits";
@@ -368,6 +370,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const collaboration = useCollaboration();
   const projectSearchParams = useSearchParams();
   const requestedProject = initialProject || projectSearchParams?.get("project") || undefined;
+  const requestedWorkflow = !requestedProject ? (projectSearchParams?.get("workflow") || null) : null;
   const layeredPsdPilot = projectSearchParams?.get("layered-psd") === "pilot";
   const { can: canFeature } = useFeatureAccess();
   const billing=useBilling();
@@ -752,8 +755,35 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   const workflowDocument=useCanvasWorkflowDocument(canvasArtworkDocument.scope,targetEmail||user?.email||"",{writable:()=>!!user&&!readOnly,merge:canvasArtworkDocument.merge,history:canvasHistory});
   const workflowManifests=workflowDocument.manifests;
   useEffect(()=>{if(workflowDocument.error)flashTip(workflowDocument.error);},[workflowDocument.error]);
-  const workflowCallbacksRef = useRef({ replace: requestReplace, select: selectWorkflowGroup });
-  workflowCallbacksRef.current = { replace: requestReplace, select: selectWorkflowGroup };
+  const workflowCallbacksRef = useRef({ replace: requestReplace, select: selectWorkflowGroup, runSteps: runPresetWorkflowSteps });
+  workflowCallbacksRef.current = { replace: requestReplace, select: selectWorkflowGroup, runSteps: runPresetWorkflowSteps };
+  const [runningPresetSteps, setRunningPresetSteps] = useState<string[]>([]);
+  const runningPresetStepsRef = useRef(new Set<string>());
+  const operationWorkflowLaunch = useOperationWorkflowLaunch({
+    presetId: requestedWorkflow,
+    scope: canvasArtworkDocument.scope,
+    ready: ready && !!user && works !== null && textNodesReady && nodeSettingsReady,
+    canLaunch: !readOnly && canFeature("canvas"),
+    onInvalidPreset: () => flashTip("未找到对应的预设工作流"),
+    onCommitted: (result, scope) => {
+      const artworks = result.artworks as Artwork[];
+      canvasArtworkDocument.accept(artworks);
+      canvasTextDocument.accept(result.textNodes);
+      workflowDocument.accept(result.manifest);
+      if (scope.documentCurrent()) {
+        nodePreferences.accept(result.settings);
+        projectCatalog.acceptName(result.projectKey, result.projectName);
+      }
+      const view = viewControls.capture(scope);
+      projectNavigation.open(result.projectKey);
+      setSelectedId(null);
+      setSelectedTextId(null);
+      setSelectedPendId(null);
+      flashTip(`已打开「${result.projectName}」工作流，上传左侧初始图片即可生成`);
+      const ids = [...artworks.map(node => node.id), ...result.textNodes.map(node => node.id)];
+      view.fitNodes(ids, result.projectKey);
+    },
+  });
   const workflowPaste = useWorkflowPaste({scope:canvasArtworkDocument.scope,writable:()=>!!user&&!readOnly&&!browsing,viewCurrent:importViewCurrent,
     onCommitted: (result,scope,present) => {
       const artworks = result.artworks as Artwork[];
@@ -992,6 +1022,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     workflowFill:id=>{const art=worksRef.current?.find(item=>item.id===id);if(art)workflowCallbacksRef.current.replace(art);},
     workflowSelect:ids=>workflowCallbacksRef.current.select(ids),
   });
+  const workflowRunStepsAction=useCallback((stepIds:string[],manifestOperationId:string)=>{void workflowCallbacksRef.current.runSteps(stepIds,manifestOperationId);},[]);
   const { nodes, edges } = useMemo<{ nodes: Node[]; edges: Edge[] }>(() => {
     if (!active) return { nodes: [], edges: [] };
     const scope = `naumi:canvas-positions:${JSON.stringify([canvasAccountRef.current, active.key])}`;
@@ -1292,10 +1323,10 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   }
   const {displayNodes,displayEdges}=useMemo(()=>projectCanvasScene({nodes,edges,comfyNodes:comfyNodesStore.nodes,comfyActions,comfySaving:comfyNodesStore.saving,active,activeKey,generationTasks:generationTasks.filter(task=>canvasArtworkDocument.scope.viewCurrent()&&(task.isVisible?.()??true)),taskPositions:generationPresentation.positions,
     textBusyIds:new Set(textNodes.filter(node=>textTasks.state(node.id).busy).map(node=>node.id)),pendNodes,textNodes,videoNodes:videoNodesStore.nodes,directorNodes:directorNodesStore.nodes,characterNodes:characterNodesStore.nodes,sceneNodes:sceneNodesStore.nodes,audioNodes:audioNodesStore.nodes,timelineNodes:timelineNodesStore.nodes,videoTasks:videoTaskStore.tasks,works,selectedId,selectedPendId,selectedTextId,multiSel,expandedTextIds,
-    locale,lightCanvas,nodeSettings,nodeSettingsReady,readOnly,cutoutAvailable:cutoutReady,
-    operations:generationPresentation.operations,workflowManifests,actions:sceneActions}),
+    locale,lightCanvas,nodeSettings,nodeSettingsReady,readOnly,cutoutAvailable:cutoutReady,canGenerate:canFeature("generate"),
+    operations:generationPresentation.operations,workflowManifests,workflowBusyStepIds:new Set(runningPresetSteps),workflowRunSteps:workflowRunStepsAction,actions:sceneActions}),
     [comfyNodesStore.nodes,comfyNodesStore.saving,comfyActions,textTasks.revision,nodes,edges,active,activeKey,generationTasks,generationPresentation.positions,generationPresentation.operations,pendNodes,textNodes,videoNodesStore.nodes,directorNodesStore.nodes,characterNodesStore.nodes,sceneNodesStore.nodes,audioNodesStore.nodes,timelineNodesStore.nodes,videoTaskStore.tasks,works,selectedId,selectedPendId,selectedTextId,multiSel,expandedTextIds,
-      locale,lightCanvas,nodeSettings,nodeSettingsReady,readOnly,cutoutReady,workflowManifests,sceneActions,canvasArtworkDocument.scope]);
+      locale,lightCanvas,nodeSettings,nodeSettingsReady,readOnly,cutoutReady,canFeature,workflowManifests,runningPresetSteps,workflowRunStepsAction,sceneActions,canvasArtworkDocument.scope]);
   const {rfNodes,setRfNodes,onNodesChange,rfEdges,setRfEdges,onEdgesChange,holdPositions}=useCanvasScene(displayNodes,displayEdges,canvasArtworkDocument.scope);
   useEffect(()=>{projectCanvasSelection();},[rfNodes,projectCanvasSelection]);
 
@@ -2386,6 +2417,85 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
   async function generateImagesFromTextNodes(mode:TextImageMode,options:{combine:boolean;useReferences:boolean}){
     await textImages.run(mode,options,canvasTextImageContext());
   }
+  async function runPresetWorkflowSteps(stepIds:string[],manifestOperationId:string){
+    const ctx=canvasTextImageContext(),project=ctx.project();
+    if(!ctx.writable()||!project||!ctx.ready||!stepIds.length)return;
+    if(!ctx.canGenerate){flashTip("当前账号未开通生图权限");return;}
+    const manifest=workflowManifests.find(item=>item.operationId===manifestOperationId&&item.projectKey===project.key);
+    const summary=manifest?describePresetWorkflowGroup(manifest,project.members,ctx.texts()):null;
+    if(!summary)return;
+    const targetIds=stepIds.filter(id=>summary.stepIds.includes(id)&&!runningPresetStepsRef.current.has(id));
+    if(!targetIds.length)return;
+    const projectTexts=ctx.texts().filter(node=>node.projectKey===project.key);
+    const missingForTargets=summary.missingInputIds.filter(inputId=>
+      targetIds.some(stepId=>projectTexts.find(node=>node.id===stepId)?.sourceIds?.includes(inputId))
+    );
+    if(missingForTargets.length){
+      flashTip("请先上传左侧初始商品图，再运行工作流");
+      const missingArt=project.members.find(art=>art.id===missingForTargets[0]);
+      if(missingArt)requestReplace(missingArt);
+      return;
+    }
+    const imageIds=project.members
+      .filter(art=>!art.videoUrl&&!["workflow-decoration","workflow-placeholder"].includes(art.source||"")&&hasRenderableImage(art.image))
+      .map(art=>art.id);
+    for(const id of targetIds)runningPresetStepsRef.current.add(id);
+    setRunningPresetSteps([...runningPresetStepsRef.current]);
+    try{
+      const preview=buildTextImageRequests({projectKey:project.key,nodes:ctx.texts(),textNodeIds:targetIds,imageIds,mode:"general",combine:false,useReferences:true,maxImages:ctx.maxImages});
+      if(!preview.length)return;
+      const flushIds=[...new Set(preview.flatMap(request=>request.textNodeIds))];
+      await ctx.flushTexts(flushIds);
+      if(!ctx.current())return;
+      if(flushIds.some(ctx.textUnsaved)){flashTip("关联的文字尚未保存，请稍后重试");return;}
+      const planned=buildTextImageRequests({projectKey:project.key,nodes:ctx.texts(),textNodeIds:targetIds,imageIds,mode:"general",combine:false,useReferences:true,maxImages:ctx.maxImages});
+      if(!planned.length)return;
+      if(planned.some(request=>request.textNodeIds.some(ctx.locked))){ctx.lockedNotice();return;}
+      const graph=ctx.positions();
+      const latestTexts=ctx.texts();
+      const jobs=planned.map(request=>{
+        const node=latestTexts.find(item=>item.id===request.anchorTextId&&item.projectKey===project.key);
+        if(!node)return null;
+        const ratio=summary.stepRatios[node.id]||"1:1";
+        const point=graph.get(node.id)||{x:node.canvasX,y:node.canvasY};
+        const priorOutputs=(node.targetIds||[]).filter(id=>project.members.some(art=>art.id===id)).length
+          +pendingPresentation.getSnapshot().filter(item=>item.inputs.includes(node.id)).length;
+        const seq=ctx.nextSequence();
+        const pend:Pend={
+          id:`pend-${Date.now()}-${seq}`,
+          x:Math.round(point.x+(node.width||ctx.textWidth)+ctx.gap+priorOutputs*400),
+          y:Math.round(point.y),
+          parentId:request.imageIds[0]||node.id,
+          linked:true,
+          label:node.title||`${ctx.imageLabel} ${seq}`,
+          uploading:false,
+          progress:0,
+          inputs:[...request.imageIds,...request.textNodeIds],
+        };
+        ctx.pending(previous=>ctx.current()?[...previous,pend]:previous);
+        return {pend,prompt:request.prompt,ratio};
+      }).filter((job):job is {pend:Pend;prompt:string;ratio:typeof summary.stepRatios[string]}=>Boolean(job));
+      const outcomes=await Promise.allSettled(jobs.map(job=>generatePend({
+        pend:job.pend,
+        prompt:job.prompt,
+        frozenTextPrompt:job.prompt,
+        ratio:job.ratio,
+        count:1,
+        forceStandard:true,
+        isCurrent:ctx.current,
+      })));
+      if(ctx.current()&&jobs.length>1){
+        const okCount=outcomes.filter(item=>item.status==="fulfilled"&&item.value).length;
+        const failCount=jobs.length-okCount;
+        flashTip(failCount?`工作流运行完成：成功 ${okCount} 张，${failCount} 张可点击对应节点重试`:`工作流已生成 ${okCount} 张成品图`);
+      }
+    }catch(error){
+      if(ctx.current())ctx.error(error);
+    }finally{
+      for(const id of targetIds)runningPresetStepsRef.current.delete(id);
+      setRunningPresetSteps([...runningPresetStepsRef.current]);
+    }
+  }
   // 底部工具条:从生成历史选择(画布中心)
   function toolHistory() {
     if (readOnly) return;
@@ -2460,7 +2570,7 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
     const pend=opts?.pend??pendNodes.find(node=>node.id===selectedPendId);if(!pend)return false;
     const requestOwner=user.email,requestProject=activeKey,requestWorkspace=currentWorkspace(),requestTarget=targetEmail;
     return runCanvasBlankImage({pend,prompt:opts?.prompt??editPrompt,linked:opts.linked,onSubmitted:opts?.onSubmitted,
-      settings:{ratio:opts?.ratio||genRatio,resolution:genResolution,style:genStyle,count:genCount,quality:genQuality,model:genModel},
+      settings:{ratio:opts?.ratio||genRatio,resolution:genResolution,style:genStyle,count:opts?.count??genCount,quality:genQuality,model:genModel},
       members:activeProjectRef.current?.members||[],textNodes:canvasTextDocument.getSnapshot().nodes,detail:generationMode==="detail"&&!opts?.forceStandard,
       referenceInputs:opts?.referenceInputs||(!opts?.forceStandard&&pend.id===selectedPendId?composerReferences:undefined),
       invalid:setGenError,needReferences:t("canvas.detailNeedRefs"),needPrompt:t("canvas.pendNeedPrompt"),
@@ -2903,6 +3013,22 @@ export function CanvasClient({ initialProject, desktopAppearance = false }: { in
           }}
         >
           {!browsing && workflowPaste.status}
+          {(operationWorkflowLaunch.launching || operationWorkflowLaunch.error) && (
+            <div data-testid="operation-workflow-launch-status" role={operationWorkflowLaunch.error ? "alert" : "status"} className="fixed left-1/2 top-20 z-[195] flex -translate-x-1/2 items-center gap-3 rounded-xl border border-slate-200 bg-white/95 px-4 py-2.5 text-xs font-medium text-slate-700 shadow-lg backdrop-blur">
+              {operationWorkflowLaunch.launching ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin text-[#168eb3]" />
+                  <span>正在为你创建运营工作流画布…</span>
+                </>
+              ) : (
+                <>
+                  <span className="text-amber-700">{operationWorkflowLaunch.error}</span>
+                  <button type="button" onClick={operationWorkflowLaunch.retry} className="rounded-md bg-[#168eb3] px-2.5 py-1 text-white hover:bg-[#137c9d]">重试</button>
+                  <button type="button" onClick={operationWorkflowLaunch.dismiss} className="rounded-md border border-slate-200 px-2 py-1 text-slate-600 hover:bg-slate-50">关闭</button>
+                </>
+              )}
+            </div>
+          )}
           <CanvasProjectBrowser key={`${canvasArtworkDocument.scope.account}:${canvasArtworkDocument.scope.workspace}`} visible={!loading && browsing}
             months={projectMonths} catalog={projectCatalog} readOnly={readOnly} t={t} onNew={startNewProject} onWorkflow={startWorkflow} onOpen={openProject} onDelete={deleteProject}/>
           {loading ? (

@@ -18,6 +18,7 @@ import type {CanvasTextNode} from "./text-document-model";
 import type {CanvasVideoNode} from "./video-node-schema";
 import {type PublicVideoTaskView} from "../video/queries";
 import type {ImportedManifest} from "./workflow-clipboard";
+import {describePresetWorkflowGroup,isPresetWorkflowManifest,presetOriginRatio,presetOriginRole,presetOriginUploadLabel} from "./operation-workflows";
 import type {VideoPlayerAction} from "../video/player-actions";
 const DEFAULT_CANVAS_SETTINGS=defaultNodeSettings();
 
@@ -164,7 +165,7 @@ export type CanvasSceneInput={
   textBusyIds?:ReadonlySet<string>;textNodes:CanvasTextNode[];videoNodes:CanvasVideoNode[];directorNodes?:CanvasDirectorNode[];characterNodes?:CanvasCharacterNode[];sceneNodes?:CanvasSceneNode[];audioNodes?:CanvasAudioNode[];timelineNodes?:CanvasTimelineNode[];videoTasks:PublicVideoTaskView[];works:Artwork[]|null;
   selectedId:string|null;selectedPendId:string|null;selectedTextId:string|null;multiSel:string[];expandedTextIds:Set<string>;
   locale:string;lightCanvas:boolean;nodeSettings:Record<string,CanvasNodeSettings>;nodeSettingsReady:boolean;readOnly:boolean;
-  cutoutAvailable:boolean;operations:ReadonlySet<string>;workflowManifests:ImportedManifest[];actions:CanvasSceneActions;
+  cutoutAvailable:boolean;canGenerate?:boolean;operations:ReadonlySet<string>;workflowManifests:ImportedManifest[];workflowBusyStepIds?:ReadonlySet<string>;workflowRunSteps?:(stepIds:string[],manifestOperationId:string)=>void;actions:CanvasSceneActions;
 };
 /** Pure view composition: the document and task owners supply DTOs; renderers
  * receive presentation and commands only. No network, persistence or React state. */
@@ -425,26 +426,89 @@ export function projectCanvasScene(input:CanvasSceneInput):{displayNodes:Node[];
       displayNodes[index]={...node,zIndex:settings.order,draggable:nodeSettingsReady && !readOnly && !settings.locked,
         data:{...node.data,settings,readOnly:readOnly || !nodeSettingsReady}};
     }
+    const redundantPresetShortcutEdges = new Set<string>();
     for (const manifest of workflowManifests.filter(m => m.projectKey === activeKey)) {
       const origins = new Map(manifest.origins.map(o => [o.id, o]));
       const decorations = new Map(manifest.decorations.map(d => [d.id, d]));
+      const projectTexts = textNodes.filter(node => node.projectKey === activeKey);
+      const textById = new Map(projectTexts.map(node => [node.id, node]));
+      const presetSummary = isPresetWorkflowManifest(manifest)
+        ? describePresetWorkflowGroup(manifest, active?.members || [], projectTexts)
+        : null;
+      const missingInputs = new Set(presetSummary?.missingInputIds || []);
       for (let i = 0; i < displayNodes.length; i++) {
         const node = displayNodes[i], origin = origins.get(node.id), decoration = decorations.get(node.id);
         const artwork = memberById.get(node.id);
         if (decoration) displayNodes[i] = { ...node, type: "workflowDecoration", zIndex: -50000 + i, connectable: false,
           data: { ...node.data, image: artwork?.image || decoration.image, intrinsicWidth: artwork?.width, intrinsicHeight: artwork?.height, rotation: decoration.rotation, flipX: decoration.flipX, opacity: decoration.opacity,
             missingAsset: artwork?.source === "workflow-placeholder", onFill: actions.workflowFill } };
-        else if (origin) displayNodes[i] = { ...node, data: { ...node.data, workflowPresentation: origin,
-          missingAsset: artwork?.source === "workflow-placeholder", onFill: actions.workflowFill } };
+        else if (origin) {
+          const role = presetSummary ? presetOriginRole(origin) : null;
+          if (role === "input") {
+            displayNodes[i] = {
+              ...node,
+              data: {
+                ...node.data,
+                workflowPresentation: origin,
+                workflowInput: true,
+                workflowUploadLabel: presetOriginUploadLabel(origin),
+                missingAsset: artwork?.source === "workflow-placeholder",
+                onFill: actions.workflowFill,
+              },
+            };
+          } else if (role === "step") {
+            const textNode = textById.get(node.id);
+            const missingInputId = (textNode?.sourceIds || []).find(sourceId => missingInputs.has(sourceId));
+            for (const srcId of textNode?.sourceIds || []) {
+              for (const tgtId of textNode?.targetIds || []) {
+                redundantPresetShortcutEdges.add(`${srcId}->${tgtId}`);
+              }
+            }
+            displayNodes[i] = {
+              ...node,
+              data: {
+                ...node.data,
+                workflowPresentation: origin,
+                workflowStepRatio: presetOriginRatio(origin) || "1:1",
+                workflowStepReady: !missingInputId,
+                workflowStepCanGenerate: input.canGenerate !== false,
+                workflowStepMissingInputId: missingInputId,
+                workflowStepBusy: Boolean(input.workflowBusyStepIds?.has(node.id)),
+                onWorkflowStepRun: input.workflowRunSteps
+                  ? (id: string) => input.workflowRunSteps!([id], manifest.operationId)
+                  : undefined,
+                onWorkflowFillInput: actions.workflowFill,
+              },
+            };
+          } else {
+            displayNodes[i] = { ...node, data: { ...node.data, workflowPresentation: origin,
+              missingAsset: artwork?.source === "workflow-placeholder", onFill: actions.workflowFill } };
+          }
+        }
       }
+      const nodeW = (n: Node) => Number(n.style?.width) || Number((n.data as { width?: number }).width) || 320;
+      const nodeH = (n: Node) => Number(n.style?.height) || Number(n.style?.minHeight) || Number((n.data as { height?: number }).height) || 180;
       for (const group of manifest.groups) {
         const children = displayNodes.filter(n => group.members.includes(n.id));
         if (!children.length) continue;
         const left = Math.min(...children.map(n => n.position.x)), top = Math.min(...children.map(n => n.position.y));
-        const right = Math.max(...children.map(n => n.position.x + Number(n.style?.width || 320))), bottom = Math.max(...children.map(n => n.position.y + Number(n.style?.height || 180)));
-        displayNodes.push({ id: group.id, type: "workflowGroup", position: { x: left - 12, y: top - 58 }, style: { width: right - left + 24, height: bottom - top + 70, pointerEvents: "none" },
+        const right = Math.max(...children.map(n => n.position.x + nodeW(n))), bottom = Math.max(...children.map(n => n.position.y + nodeH(n)));
+        const presetBusy = Boolean(presetSummary?.stepIds.some(id => input.workflowBusyStepIds?.has(id)));
+        displayNodes.push({ id: group.id, type: "workflowGroup", position: { x: left - 24, y: top - (presetSummary ? 68 : 58) }, style: { width: right - left + 48, height: bottom - top + (presetSummary ? 144 : 70), pointerEvents: "none" },
           draggable: false, selectable: false, connectable: false, focusable: false, zIndex: -60000,
-          data: { title: group.title, members:children.map(n=>n.id), onSelect: actions.workflowSelect } });
+          data: {
+            title: group.title,
+            members: children.map(n => n.id),
+            onSelect: actions.workflowSelect,
+            ...(presetSummary ? {
+              presetSummary,
+              presetBusy,
+              readOnly,
+              canGenerate: input.canGenerate !== false,
+              onFillInput: actions.workflowFill,
+              onRunAll: input.workflowRunSteps ? () => input.workflowRunSteps!(presetSummary.stepIds, manifest.operationId) : undefined,
+            } : {}),
+          } });
       }
     }
     // (React Flow 遇到重复 key 或悬空边会抛出 client-side exception → 白屏)
@@ -469,7 +533,8 @@ export function projectCanvasScene(input:CanvasSceneInput):{displayNodes:Node[];
       !e.source ||
       !e.target ||
       !nIds.has(e.source) ||
-      !nIds.has(e.target)
+      !nIds.has(e.target) ||
+      redundantPresetShortcutEdges.has(`${e.source}->${e.target}`)
         ? false
         : (eSeen.add(e.id), true)
     );

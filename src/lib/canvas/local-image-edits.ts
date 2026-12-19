@@ -34,7 +34,7 @@ export function createCanvasLocalImageEdits(){
       if(file&&(file.size>12*1024*1024||!['image/png','image/jpeg','image/webp'].includes(file.type))){ports.notice(ports.messages.invalidFile);return;}
       publish({busy:true});
       try{
-        if(artwork.source==='workflow-placeholder'&&file){await ports.fill(artwork,file);if(current(ports))ports.notice(ports.messages.filled);return;}
+        if((artwork.source==='workflow-placeholder'||artwork.source==='workflow-input')&&file){await ports.fill(artwork,file);if(current(ports))ports.notice(ports.messages.filled);return;}
         // Two distinct files with identical metadata are not the same intent.
         // Hash only the existing 12MiB-bounded input, before any POST.
         const digest=file?await browserSha256Hex(new Uint8Array(await file.arrayBuffer())):undefined;
@@ -74,7 +74,7 @@ export function createCanvasLocalImageEdits(){
         if(!saved.recorded){saved.action||={kind:'add',records:[result]};ports.history.record(scope,saved.action);saved.recorded=true;}
         state.attempts.delete(fingerprint);
         if(current(ports)){publish({crop:null});ports.applied(saved.resultId);ports.notice(ports.messages.saved);}
-      }catch(error){if(current(ports))ports.notice(error instanceof Error?error.message:artwork.source==='workflow-placeholder'?ports.messages.fillFailed:ports.messages.failed);}
+      }catch(error){if(current(ports))ports.notice(error instanceof Error?error.message:(artwork.source==='workflow-placeholder'||artwork.source==='workflow-input')?ports.messages.fillFailed:ports.messages.failed);}
       finally{publish({busy:false});}
     }
     return {

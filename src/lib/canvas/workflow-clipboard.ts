@@ -15,7 +15,7 @@ export type WorkflowClipboard = {
   edges: { source: string; target: string }[]; missingReferences: number; scale: number;
 };
 export type ImportedManifest = {
-  operationId: string; projectKey: string; source: "gaoding"; version: string;
+  operationId: string; projectKey: string; source: "gaoding" | "naumi-preset"; version: string; presetId?: string;
   groups: { id: string; title: string; members: string[] }[];
   decorations: { id: string; image: string; x: number; y: number; width: number; height: number; rotation: number; flipX: boolean; opacity: number; groups: string[] }[];
   origins: { id: string; sourceId: string; modelLabel: string; parameters: ImportedElement["parameters"]; groups: string[]; rotation: number; flipX: boolean; opacity: number; missingAsset?: string; sourceWidth?: number; sourceHeight?: number }[];

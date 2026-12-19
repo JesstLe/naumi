@@ -32,7 +32,7 @@ export function createCanvasWorkflowDocument(){
     };
     function fill(artwork:Artwork,file:File){
       scope.assertView();if(!ports.writable())return Promise.reject(new Error("当前画布为只读"));
-      const fingerprint=JSON.stringify([artwork.id,file.name,file.size,file.lastModified]);let attempt=state.fills.get(fingerprint);
+      const fingerprint=JSON.stringify([artwork.id,artwork.image,file.name,file.size,file.lastModified]);let attempt=state.fills.get(fingerprint);
       if(!attempt){attempt={operationId:browserRandomUUID(),file};state.fills.set(fingerprint,attempt);}if(attempt.flight)return attempt.flight;const saved=attempt;
       const project=artwork.batchId?`batch:${artwork.batchId}`:`tree:${artwork.groupId||artwork.id}`,target={...scope,project,key:canvasHistoryScope(scope.account,scope.workspace,project)};
       const run=(async()=>{
