@@ -10,7 +10,7 @@
 
 ## 模块与职责
 
-- **运营预设工作流领域目录（`src/lib/canvas/operation-workflows.ts`）**：单一事实源，定义 7 套非服装标品/消费品电商高频预设工作流（新品主图全套、电商详情页模块、爆款主图复刻、主图裂变测款、大促海报套图、SKU 批量换色、小红书种草套图），包含拓扑结构、坐标布局（自动匹配 `estimateTextNodeHeight` 与输出行高）、预置商业提示词、默认画幅比例及 manifest 状态投影纯函数。
+- **运营预设工作流领域目录（`src/lib/canvas/operation-workflows.ts`）**：单一事实源，定义 8 套非服装标品/消费品电商高频预设工作流（新品主图全套、电商详情页模块、爆款主图复刻、主图裂变测款、大促海报套图、SKU 批量换色、小红书种草套图、商品精修提质），包含拓扑结构、坐标布局（自动匹配 `estimateTextNodeHeight` 与输出行高）、预置商业提示词、默认画幅比例及 manifest 状态投影纯函数。
 - **工作流服务端持久化与创建入口（`src/lib/canvas/operation-workflow-create.ts` + `src/app/api/canvas/operation-workflows/route.ts`）**：复用既有 `app_artworks`、`app_canvas_text_nodes`、`app_canvas_node_settings`、`app_canvas_workflow_imports`、`app_project_names` 与 `bindActualCreationProject`，原子事务 + `pg_advisory_xact_lock` + `operationId` 幂等回执，无新表、无 Schema 变更。
 - **画布输入槽位原位替换与一键运行（`src/lib/canvas/workflow-asset-fill.ts`、`src/lib/canvas/local-image-edits.ts`、`src/lib/canvas/workflow-document.ts`、`src/lib/canvas/scene-projection.ts`、`src/components/canvas/use-operation-workflow-launch.ts`、`src/components/canvas/workflow-import-nodes.tsx`、`src/components/canvas/nodes/artwork-node.tsx`、`src/components/canvas/nodes/text-node.tsx`、`src/components/canvas/canvas-client.tsx`）**：
   - 预设输入图片节点首次上传后落为 `source = "workflow-input"`，后续替换图片保持原节点 ID 和所有出边连线不变，并保留完整 Undo/Redo；
@@ -19,7 +19,7 @@
 - **创作首页改造（`src/components/home/creation-discovery.tsx`、`src/components/home/creation-workbench.tsx`、`src/components/home/creation-workbench.module.css`）**：
   - 移除首页底部全部案例/模板瀑布流（左侧栏「模板中心」`/templates` 入口与独立页完全保留）；
   - 顶部公告条移除「服装上身」，改为非服装标品电商场景文案；
-  - 常用入口升级为首屏规整平铺的 **1 大卡 + 右侧 2×3 紧凑横向卡**（共 7 套运营工作流，点击直达 `/canvas?workflow=<presetId>`），去掉多余说明标题栏与蓝胶囊标签，缩略图改用 `4:3` 完整构图与左大卡精确等高对齐。
+  - 常用入口升级为 **8 张完全等大的 4×2 规整画廊网格**（桌面 `>1200px` 为 4×2，平板/移动端 `<=1200px` 为 2×4，无一大一小落差、无单张落单；每张采用 `3:2` 满幅封面 + 底部轻量渐变浮层标题与产出规格，去掉多余说明标题栏与蓝胶囊标签，点击直达 `/canvas?workflow=<presetId>`）。
 
 ## 公共接口、依赖方向、数据/状态/事务归属
 
@@ -36,7 +36,7 @@
 
 1. 类型检查（静态层）：`npx tsc --noEmit` — exit 0，0 错误（独立审查者另行执行 `npx tsc --noEmit --incremental false` 复验 exit 0）。
 2. 领域与既有回归（单元/契约层，无真实供应商调用）：
-   - `node scripts/verify-operation-workflows.cjs` → `OPERATION_WORKFLOWS=PASS CHECKS=138 PRESETS=7 SUPPLIER=0`（exit 0）
+   - `node scripts/verify-operation-workflows.cjs` → `OPERATION_WORKFLOWS=PASS CHECKS=152 PRESETS=8 SUPPLIER=0`（exit 0）
    - `node scripts/verify-workspace-contract.cjs` → `WORKSPACE_CONTRACT={"mode":"MODIFIED","checks":48,"failed":0,"canvas":"legacy-preserved"}`（exit 0）
    - `node scripts/verify-creation-to-bottom.cjs` → `CREATION_TO_BOTTOM={"checks":31,"failed":0}`（exit 0）
    - `node scripts/verify-canvas-scene.cjs` → `CANVAS_SCENE=PASS mode=MODIFIED cases=30 checks=108`（exit 0）
@@ -44,7 +44,7 @@
    - `node scripts/verify-main-sync-canvas-owners.cjs` → `MAIN_SYNC_CANVAS_OWNERS=PASS CASES=7 CHECKS=44`（exit 0）
    - `node scripts/verify-canvas-local-image-edits.cjs` → `CANVAS_LOCAL_IMAGE_EDITS=PASS CASES=23 CHECKS=68`（exit 0）
 3. 真实浏览器 E2E 与视觉回归（真实 Next 应用 + Playwright Chromium + 受控本地 API 夹具，无真实付费调用）：
-   - `node scripts/verify-operation-workflows-browser.cjs` → `OPERATION_WORKFLOWS_BROWSER={"checks":34,"failed":0,"errors":0,"screenshots":9,"supplierCalls":0}`（exit 0）
+   - `node scripts/verify-operation-workflows-browser.cjs` → `OPERATION_WORKFLOWS_BROWSER={"checks":35,"failed":0,"errors":0,"screenshots":9,"supplierCalls":0}`（exit 0）
    - 覆盖视口：桌面浅色/深色 `1600×1000`、`1280×800`、`1024×900`、移动端 `390×844` 无横向溢出；画布工作流全路径（点击首页卡片创建 → 缺图防误生成 → 上传商品图 1 → 修改提示词单步生成并验证拉取商品图 1 → 原位替换为商品图 2 → 一键生成全部 4 张并验证全部拉取商品图 2 及独立 `inputArtworkIds` / 比例 / 数量 1；另覆盖 2 图预设 `bestseller-replicate` 的 `0/2 → 1/2 → 2/2` 全流程）。
 4. 独立审查结论：`PASS`（已修复初审指出的 8 项中/低优先级问题并完成复审）。
 5. 既有脚本基线说明：

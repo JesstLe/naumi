@@ -33,9 +33,7 @@ async function main() {
   fs.unlinkSync(tmpFile);
 
   const presets = mod.OPERATION_WORKFLOW_PRESETS;
-  check("seven-operation-workflows", Array.isArray(presets) && presets.length === 7);
-  const featured = presets.filter((p) => p.featured);
-  check("single-featured-workflow", featured.length === 1);
+  check("eight-uniform-operation-workflows", Array.isArray(presets) && presets.length === 8);
 
   const ids = new Set();
   for (const preset of presets) {

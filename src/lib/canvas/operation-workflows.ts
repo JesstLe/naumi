@@ -36,7 +36,6 @@ export type OperationWorkflowPreset = {
   badge: string;
   summary: string;
   coverImage: string;
-  featured?: boolean;
   inputs: readonly OperationWorkflowInputSpec[];
   steps: readonly OperationWorkflowStepSpec[];
 };
@@ -60,7 +59,6 @@ function buildPreset(spec: {
   badge: string;
   summary: string;
   coverImage: string;
-  featured?: boolean;
   inputs: Array<Omit<OperationWorkflowInputSpec, "x" | "y" | "width" | "height">>;
   steps: Array<{
     key: string;
@@ -109,7 +107,6 @@ function buildPreset(spec: {
     badge: spec.badge,
     summary: spec.summary,
     coverImage: spec.coverImage,
-    featured: spec.featured,
     inputs,
     steps,
   };
@@ -157,7 +154,6 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
     badge: "1 图 → 4 张主图",
     summary: "白底合规图、生活场景、卖点质感与信息流首图一次配齐",
     coverImage: "/demos/workbench-v2/suite-coffee-scene.webp",
-    featured: true,
     inputs: [
       {
         key: "product",
@@ -471,6 +467,48 @@ export const OPERATION_WORKFLOW_PRESETS: readonly OperationWorkflowPreset[] = [
         sourceKeys: ["product"],
         prompt:
           "小红书 3:4 竖版生活化种草内页图。参考商品融入整洁有品位的居家或随身生活场景中，搭配 1-2 件克制日常小物营造使用代入感，色彩自然通透不失真。主体清晰突出，严格保持原商品形态、比例与文字。",
+      },
+    ],
+  }),
+  buildPreset({
+    id: "product-retouch-suite",
+    title: "商品精修提质",
+    shortLabel: "商品精修提质",
+    badge: "1 图 → 3 张精修图",
+    summary: "去瑕疵、重塑商业光影与增强材质细节，快速提升实拍质感",
+    coverImage: "/demos/workbench-v2/retouch-after.webp",
+    inputs: [
+      {
+        key: "product",
+        kind: "image",
+        title: "初始商品图",
+        uploadLabel: "上传商品图",
+      },
+    ],
+    steps: [
+      {
+        key: "retouch-studio",
+        title: "1. 商业棚拍质感精修",
+        ratio: "1:1",
+        sourceKeys: ["product"],
+        prompt:
+          "对参考商品图进行商业级产品精修。去除表面灰尘、指纹、杂乱反光与拍摄瑕疵，优化整体通透度与材质光泽，搭配干净纯粹的高级棚拍浅色背景与柔和自然阴影。严格保留商品原有几何结构、颜色、Logo 与文字细节，不过度锐化失真。",
+      },
+      {
+        key: "retouch-light",
+        title: "2. 立体光影高级版",
+        ratio: "1:1",
+        sourceKeys: ["product"],
+        prompt:
+          "对参考商品图重塑柔和立体的商业棚拍布光。用精准轮廓光与渐变高光凸显商品立体层次与材质高级感，浅暖灰纯净背景无杂物，底部留有细腻真实接触投影。严格忠于原商品外观、比例与包装标识。",
+      },
+      {
+        key: "retouch-detail",
+        title: "3. 工艺材质高清特写",
+        ratio: "1:1",
+        sourceKeys: ["product"],
+        prompt:
+          "基于参考商品图输出高清材质精修特写，清晰细腻呈现主体表面肌理、漆面/金属/陶瓷或包装印刷质感，画面洁净锐利、色彩准确还原。不改变商品结构，不添加未经确认的装饰文字或配件。",
       },
     ],
   }),
