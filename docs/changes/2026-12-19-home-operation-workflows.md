@@ -77,3 +77,31 @@
 ## 未完成项与下一步
 
 - 生产登录态实机页面浏览、悬停前后对比交互与首次画布真实生成调用待用户在 `https://47.105.59.142` 登录账号后直接核验（本次未借用生产用户凭据，未发起真实供应商付费调用）。
+
+---
+
+## 追加迭代：GPT 图像模型仅保留 2.6 系列 + 首页工作流 v2 升级（2026-12-19）
+
+### 1. 47.105.59.142 模型配置版本化热发布（`v158 → v159`，已在线生效）
+
+- **上游实时核对**：只读查询 `apib-image` 上游 `/v1/models`（HTTP 200，255 个模型），核实 GPT 图像系列包含 `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst`、`gpt-image-2.6-ext`（元数据 `capability_state=unknown`，按 `AGENTS.md §8` 保持未配置）、`gpt-image-2.5-*` 及 `gpt-image-2*`。
+- **三锁受审发布**：全程持有三把部署锁执行 `PLAN → APPLY → VERIFY`（证据与 `v158` 基线备份归档于 `/opt/naumi-staging/evidence/gpt-image-26-only-20261219-r1/`，发布后三锁均已释放 `LOCKS_RELEASED=3`）。
+  - Publication ID：`c9fd9467-5796-4cb8-9ec4-0f83ded29285`，版本 **`159`**，digest `e9d7d905c80f18577a18c757ade72fba007a498cfc2440c07dbd3829580ee505`，`phase: "applied"`。
+  - `gpt-image-2`（`GPT-Image-2.5`）置为 `enabled=false, visible=false`，移除其 `supplierRouting` 与 `toolScope.defaultFor`；上游通道 `apib:gpt-image-2.5-flare` / `apib:gpt-image-2.5-sunburst` 置为 `enabled=false`。
+  - `gpt-image-2.6`（`GPT-Image-2.6`）启用并保持 `apib:gpt-image-2.6-flare` + `apib:gpt-image-2.6-sunburst` 双通道均衡路由，承接默认项及 `bindings["image.generate"]`/`bindings["image.edit"]` 与 20 项原指向 `gpt-image-2` 的业务默认模型；隐藏透明抠图通道 `image-cutout-verified` 同步迁移至 `apib:gpt-image-2.6-sunburst`（p1）+ `apib:gpt-image-2.6-flare`（p2）（均已核实支持 `transparent: true`）；`image.generate` 业务默认保持 `gemini-3.0-pro-image-three-four`，文本模型 `gpt6Astra` 不受影响。
+- **公网线上验收**：`https://47.105.59.142/api/health` 返回 `modelVersion=159`、`db.ok=true`、`videoExecution.ready=true`、`issues=0`；`/api/models?feature=canvas.image` 与 `tool.retouch` 默认 `gpt-image-2.6` 且 GPT 图像家族仅剩 `GPT-Image-2.6`；`/api/models?feature=image.generate` 保留默认 `gemini-3.0-pro-image-three-four`。
+
+### 2. 首页运营工作流 v2 升级（分支 `codex/home-ops-workflows-v2-20261219`，待合并与 47 站 r2 蓝绿发布）
+
+- **基线 SHA**：`3a0794adcf88cd3eccb69606bf37a9b5800e188f`（`origin/main`）；隔离工作树 `E:\Workspace\naumi-home-ops-workflows-v2-20261219`（共享 checkout `e:\Workspace\naumi` 未触碰）。
+- **核心改动（保持 8 张完全等大 4×2 网格、零服装类目、公司真实产品展示图）**：
+  1. 升级 `bestseller-replicate` → **「竞品爆款模仿」**（`2 图 + 卖点 → 3 张`）：新增可选文本输入节点「自家卖点文案（可选）」与第 2 步「2. 竞品版式 + 自家卖点主图」，保留「1. 竞品构图无字复刻」与「3. 同风格延展副图」。
+  2. 将 `sku-color-variants` 替换为 **「套版产品替换」**（`product-template-swap`，`2 图 → 3 张换品图`）：输入「原套版 / 成品底图」+「要换入的新商品图」，输出精准换品、适配新包装色调与换品去字底图；配套定制 `DR. Mobil Lerer` 真实产品前后对比 WebP（`19KB` / `20KB`）。
+  3. 将 `xiaohongshu-seeding-kit` 替换为 **「包装设计提案」**（`packaging-design-suite`，`1 图 + 信息 → 4 张提案`）：输入「瓶型 / 包装参考图」+「品牌与包装信息（可修改）」，一次输出概念正视图、3D 立体包装样机、外盒+内瓶套装陈列与规范白底图；配套定制 `岡瀧制藥` 同机位像素对齐素胚→印刷包装前后对比 WebP（`7KB` / `38KB`），同时清理已替换的 4 张旧 WebP（总计维持 16 张、515 KB）。
+  4. 公开更新说明绑定新构建版本 `BUILD_VERSION=1797655412` 并通过 `maintain-public-release-notes.cjs check --version 1797655412`。
+- **本地验证记录（无真实付费调用）**：
+  - `npx tsc --noEmit` → exit 0（0 错误）
+  - `node scripts/verify-operation-workflows.cjs` → `OPERATION_WORKFLOWS=PASS CHECKS=183 PRESETS=8 SUPPLIER=0`（exit 0）
+  - `node scripts/verify-workspace-contract.cjs` → `WORKSPACE_CONTRACT={"mode":"MODIFIED","checks":48,"failed":0,"canvas":"legacy-preserved"}`（exit 0）
+  - `node scripts/verify-creation-to-bottom.cjs` → `CREATION_TO_BOTTOM={"checks":31,"failed":0}`（exit 0）
+  - `node scripts/verify-operation-workflows-browser.cjs`（真实 Next 15.5.28 + Playwright Chromium）→ `OPERATION_WORKFLOWS_BROWSER={"checks":40,"failed":0,"errors":0,"screenshots":12,"supplierCalls":0}`（exit 0），实机核验 1600 浅/深色、1280、1024、390 移动端、悬停「套版产品替换」「包装设计提案」「竞品爆款模仿」动态擦除对比及画布「竞品爆款模仿」2 图 + 卖点 + 3 步骤节点连线。

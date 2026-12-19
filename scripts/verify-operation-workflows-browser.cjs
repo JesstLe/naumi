@@ -547,7 +547,7 @@ async function run() {
 
   // Verify resting state before hovering
   const restMetrics = await page.evaluate(() => {
-    const card = document.querySelector('[data-testid="workflow-card-sku-color-variants"]');
+    const card = document.querySelector('[data-testid="workflow-card-product-template-swap"]');
     const beforeLayer = card.querySelector("[data-workflow-before-layer]");
     const pip = card.querySelector("[data-workflow-before-pip]");
     const intro = card.querySelector("[data-workflow-intro]");
@@ -566,11 +566,11 @@ async function run() {
   await shot(page, "01-home-light-1600", true);
 
   // Verify dynamic Before/After wipe animation + beginner intro reveal on hover
-  const skuCard = page.getByTestId("workflow-card-sku-color-variants");
-  await skuCard.hover();
+  const swapCard = page.getByTestId("workflow-card-product-template-swap");
+  await swapCard.hover();
   await page.waitForTimeout(380);
   const hoverSample1 = await page.evaluate(() => {
-    const card = document.querySelector('[data-testid="workflow-card-sku-color-variants"]');
+    const card = document.querySelector('[data-testid="workflow-card-product-template-swap"]');
     const beforeLayer = card.querySelector("[data-workflow-before-layer]");
     const splitLine = card.querySelector("[data-workflow-split-line]");
     const pip = card.querySelector("[data-workflow-before-pip]");
@@ -588,7 +588,7 @@ async function run() {
   });
   await page.waitForTimeout(650);
   const hoverSample2 = await page.evaluate(() => {
-    const card = document.querySelector('[data-testid="workflow-card-sku-color-variants"]');
+    const card = document.querySelector('[data-testid="workflow-card-product-template-swap"]');
     const splitLine = card.querySelector("[data-workflow-split-line]");
     return { splitLeft: parseFloat(getComputedStyle(splitLine).left) };
   });
@@ -602,16 +602,16 @@ async function run() {
       Math.abs(hoverSample1.cardH - restMetrics.cardH) <= 2
   );
   check("home-hover-wipe-actively-animates", Math.abs(hoverSample2.splitLeft - hoverSample1.splitLeft) >= 12);
-  await shot(page, "01b-home-hover-sku-1600", false);
+  await shot(page, "01b-home-hover-swap-1600", false);
 
-  // Also capture hover states on bestseller-replicate and product-retouch-suite for visual review
+  // Also capture hover states on packaging-design-suite and bestseller-replicate for visual review
+  await page.getByTestId("workflow-card-packaging-design-suite").hover();
+  await page.waitForTimeout(850);
+  await shot(page, "01c-home-hover-packaging-1600", false);
+
   await page.getByTestId("workflow-card-bestseller-replicate").hover();
   await page.waitForTimeout(850);
-  await shot(page, "01c-home-hover-bestseller-1600", false);
-
-  await page.getByTestId("workflow-card-product-retouch-suite").hover();
-  await page.waitForTimeout(850);
-  await shot(page, "01d-home-hover-retouch-1600", false);
+  await shot(page, "01d-home-hover-bestseller-1600", false);
 
   // Move pointer away to restore resting state before dark screenshot
   await page.mouse.move(10, 10);
@@ -741,7 +741,7 @@ async function run() {
   ]);
   await mChooser2.setFiles(uploadFile2);
   await page.getByTestId("workflow-preset-run-all").waitFor();
-  check("multi-input-ready-2-of-2", (await page.getByTestId("workflow-preset-run-all").innerText()).includes("2 张"));
+  check("multi-input-ready-2-of-2", (await page.getByTestId("workflow-preset-run-all").innerText()).includes("3 张"));
   check("no-runtime-page-errors", results.errors.length === 0);
 
   await shot(page, "09-canvas-bestseller-2-inputs");
