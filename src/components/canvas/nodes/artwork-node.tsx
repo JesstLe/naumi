@@ -169,12 +169,18 @@ const ArtworkContent=memo(function ArtworkContent({ data, selected, id: nodeId }
               className="block h-full w-full object-contain"
               style={d.workflowPresentation ? { transform: `rotate(${d.workflowPresentation.rotation}deg) scaleX(${d.workflowPresentation.flipX ? -1 : 1})`, opacity: d.workflowPresentation.opacity } : undefined}
             />
-            {d.missingAsset && <div data-testid="workflow-missing-asset" className="absolute inset-0 flex flex-col items-center justify-center gap-3 canvas-ui-section">
+            {d.missingAsset && <div data-testid="workflow-missing-asset" className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center canvas-ui-section">
               <ImagePlus className="h-8 w-8 canvas-ui-muted" />
-              <span className="text-sm font-medium">待补图片</span>
-              {!d.readOnly && <button type="button" className="nodrag nopan canvas-ui-control rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-40"
-                disabled={d.settings?.locked} onClick={event=>{event.stopPropagation();d.onFill?.(d.id);}}>补充图片</button>}
+              <span className="text-sm font-semibold">{d.workflowInput ? (d.workflowUploadLabel || "上传商品图") : "待补图片"}</span>
+              {d.workflowInput && <span className="text-[11px] canvas-ui-muted">上传后即可一键运行右侧工作流</span>}
+              {!d.readOnly && <button type="button" data-testid={d.workflowInput ? "workflow-upload-input" : undefined} className={cn("nodrag nopan rounded-lg px-3.5 py-1.5 text-xs font-medium disabled:opacity-40", d.workflowInput ? "canvas-ui-primary" : "canvas-ui-control border")}
+                disabled={d.settings?.locked} onClick={event=>{event.stopPropagation();d.onFill?.(d.id);}}>{d.workflowInput ? (d.workflowUploadLabel || "上传商品图") : "补充图片"}</button>}
             </div>}
+            {!d.missingAsset && d.workflowInput && !d.readOnly && !d.regenerating && d.onFill && <button type="button" data-testid="workflow-replace-input"
+              aria-label="替换初始图片" title="替换初始图片（保留下游连线）" disabled={d.settings?.locked}
+              className="nodrag nopan canvas-ui-control absolute bottom-2 right-2 z-20 inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium shadow-sm disabled:opacity-50"
+              onPointerDown={event=>event.stopPropagation()} onClick={event=>{event.stopPropagation();d.onFill?.(d.id);}}>
+              <ImagePlus className="h-3.5 w-3.5" />替换图片</button>}
             {d.regenerationFailure&&<div role="alert" className="absolute bottom-2 left-2 z-10 rounded-lg canvas-ui-warning px-2 py-1 text-xs font-medium">重新生成未完成</div>}
             {d.regenerating && <div data-testid="regeneration-progress" className="absolute inset-0 z-10 bg-[var(--canvas-ui-panel-solid)]" style={{ containerType: "size" }}>
               <GenerationPlaceholder stage={d.generationStage} startedAt={d.generationStartedAt} taskId={d.generationTaskId} count={d.generationCount} completed={d.generationCompleted} />

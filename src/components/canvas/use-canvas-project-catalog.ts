@@ -73,6 +73,14 @@ export function useCanvasProjectCatalog(options:Options){
     await task;
     if(owner.queues.get(key)===task)owner.queues.delete(key);
   }
-  return {names:owner.names,edit:owner.edit,begin,change,cancel,commit,remove,tab:owner.tab,setTab,menuKey:owner.menuKey,toggleMenu,closeMenu};
+  function acceptName(key:string,name:string){
+    const trimmed=name.trim().slice(0,60);
+    if(!key||!trimmed||!current())return;
+    owner.touched.add(key);
+    owner.confirmed[key]=trimmed;
+    owner.names={...owner.names,[key]:trimmed};
+    publish();
+  }
+  return {names:owner.names,edit:owner.edit,begin,change,cancel,commit,remove,acceptName,tab:owner.tab,setTab,menuKey:owner.menuKey,toggleMenu,closeMenu};
 }
 export type CanvasProjectCatalog=ReturnType<typeof useCanvasProjectCatalog>;

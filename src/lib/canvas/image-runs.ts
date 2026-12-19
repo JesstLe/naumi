@@ -27,7 +27,7 @@ export type CanvasImageRunContext=Pick<CanvasGenerationRunContext,'generation'|'
   attachTextImages:(sourceIds:string[],images:CanvasGeneratedImage[])=>Promise<void>;
   clearError:()=>void;errorText:string;saveErrorText:string;pendingLabel:string;resultGap:number;
 };
-export type CanvasBlankImageOptions={frozenTextPrompt?:string;pend?:CanvasPendingNode;prompt?:string;ratio?:string;forceStandard?:boolean;referenceInputs?:CanvasImageReference[];isCurrent?:()=>boolean;onSubmitted?:()=>void};
+export type CanvasBlankImageOptions={frozenTextPrompt?:string;pend?:CanvasPendingNode;prompt?:string;ratio?:string;count?:number;forceStandard?:boolean;referenceInputs?:CanvasImageReference[];isCurrent?:()=>boolean;onSubmitted?:()=>void};
 
 /** Derived/replacement application flow; request and recovery stay in the
  * original image-task request/controller, including explicit attachment retry. */

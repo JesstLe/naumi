@@ -36,6 +36,8 @@ export type CanvasArtNodeData = {
     lightCanvas?: boolean;
     onDimensions?: (id: string, width: number, height: number) => void;
     workflowPresentation?: { rotation: number; flipX: boolean; opacity: number };
+    workflowInput?: boolean;
+    workflowUploadLabel?: string;
     missingAsset?: boolean;
     onFill?: (id:string) => void;
     onCanvasResize?: (
@@ -71,6 +73,13 @@ export type CanvasTextNodeData = {
     settings?: CanvasNodeSettings;
     readOnly?: boolean;
     workflowPresentation?: { rotation: number; flipX: boolean; opacity: number };
+    workflowStepRatio?: string;
+    workflowStepReady?: boolean;
+    workflowStepCanGenerate?: boolean;
+    workflowStepMissingInputId?: string;
+    workflowStepBusy?: boolean;
+    onWorkflowStepRun?: (id: string) => void;
+    onWorkflowFillInput?: (id: string) => void;
   };
 export type CanvasPendingNodeData = {
     __id: string;

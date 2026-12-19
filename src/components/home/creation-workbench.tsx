@@ -50,7 +50,7 @@ export function CreationWorkbench({port,children}:{port:CreationWorkbenchPort;ch
   function create(){if(!port.canNavigate)return;setTab("generate");port.create();setMobile(false);}
   function canvasTab(){if(port.conversation&&!port.canNavigate)return;port.create();setTab("canvas");}
   return <SurfaceAppearanceProvider value={dark?"dark":"light"}><div className={`${styles.root} ${dark?styles.dark:""} ${collapsed?styles.collapsed:""}`} data-creation-view={port.conversation?"chat":"home"} data-theme={dark?"dark":"light"} onKeyDown={e=>{if(e.key==="Escape"){setPreview("");setMobile(false);setAccount(false);}}}>
-    {!port.conversation&&banner&&<div className={styles.announcement}>{canPage("/templates")&&<Link href="/templates"><span>模板中心</span>商品主图 · 场景图 · 服装上身 · A+ 详情页<ChevronDown/></Link>}<button type="button" aria-label="关闭顶部入口" onClick={()=>setBanner(false)}><X/></button></div>}
+    {!port.conversation&&banner&&<div className={styles.announcement}>{canPage("/templates")&&<Link href="/templates"><span>模板中心</span>商品主图 · 场景图 · 爆款复刻 · 详情页<ChevronDown/></Link>}<button type="button" aria-label="关闭顶部入口" onClick={()=>setBanner(false)}><X/></button></div>}
     <div className={styles.layout}>
       {mobile&&<button type="button" className={styles.sidebarShade} aria-label="关闭导航" onClick={()=>setMobile(false)}/>}
       <aside className={`${styles.sidebar} ${mobile?styles.mobileOpen:""}`} aria-label="创作导航">

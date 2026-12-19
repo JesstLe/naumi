@@ -1,35 +1,69 @@
 "use client";
-import { useRef } from "react";
 import Link from "next/link";
-import { ArrowUpRight, ChevronRight } from "lucide-react";
+import { ArrowUpRight, ChevronsLeftRight } from "lucide-react";
 import { useFeatureAccess } from "@/lib/feature-access/client";
-import { toolBySlug } from "@/lib/tool-meta";
-import { TemplatesClient } from "@/components/templates/templates-client";
+import { OPERATION_WORKFLOW_PRESETS } from "@/lib/canvas/operation-workflows";
 import { CachedImage } from "@/components/cached-image";
 import styles from "./creation-workbench.module.css";
 
-const root="/demos/workbench-v2/";
-const cards=[
-  {slug:"batchshot",image:"suite-after.webp",label:"参考工作台"},
-  {slug:"retouch",image:"retouch-before.webp",label:"产品精修"},
-  {slug:"canvas",image:"image-after.webp",label:"创作画布"},
-  {slug:"tryon",image:"tryon-after.webp",label:"服装上身"},
-  {slug:"video",image:"suite-coffee-main.webp",label:"视频工作台"},
-  {slug:"cutout",image:"cutout-after.webp",label:"AI 抠图"},
-  {slug:"aplus",image:"suite-coffee-structure.webp",label:"A+ 详情页"},
-  {slug:"studio3d",image:"packaging3d-after.webp",label:"3D 工作台"},
-];
-export function CreationDiscovery(){
-  const {canPage}=useFeatureAccess(),rail=useRef<HTMLDivElement>(null);
-  const visible=cards.filter(c=>canPage(c.slug==="canvas"?"/canvas":toolBySlug(c.slug)?.href||"/tools"));
-  return <>
-    <section className={styles.features} aria-label="创作工具">
-      <div ref={rail} className={styles.featureScroll}>
-        {canPage("/suite")&&<Link href="/suite" className={styles.featurePromo}><CachedImage src={root+"suite-coffee-scene.webp"} alt="商品套图示例"/><span>一键套图<ArrowUpRight/></span></Link>}
-        {Array.from({length:Math.ceil(visible.length/2)},(_,i)=><div className={styles.featureColumn} key={i}>{visible.slice(i*2,i*2+2).map(c=><Link className={styles.featureCard} href={c.slug==="canvas"?"/canvas":toolBySlug(c.slug)?.href||"/tools"} key={c.slug}><CachedImage src={root+c.image} alt=""/><span>{c.label}</span><ArrowUpRight/></Link>)}</div>)}
+export function CreationDiscovery() {
+  const { can, canPage } = useFeatureAccess();
+  if (!can("canvas") || !canPage("/canvas")) return null;
+
+  return (
+    <section className={styles.workflowSection} aria-label="运营常用工作流" data-testid="operation-workflows-section">
+      <div className={styles.workflowGrid}>
+        {OPERATION_WORKFLOW_PRESETS.map((workflow) => (
+          <Link
+            key={workflow.id}
+            href={`/canvas?workflow=${encodeURIComponent(workflow.id)}`}
+            className={styles.workflowCard}
+            data-testid={`workflow-card-${workflow.id}`}
+          >
+            <div className={styles.workflowMedia} aria-hidden="true">
+              <CachedImage
+                src={workflow.coverImage}
+                alt={workflow.title}
+                className={styles.workflowAfterImg}
+              />
+              <div className={styles.workflowBeforeLayer} data-workflow-before-layer="">
+                <CachedImage
+                  src={workflow.beforeImage}
+                  alt=""
+                  className={styles.workflowBeforeImg}
+                />
+              </div>
+              <div className={styles.workflowSplitLine} data-workflow-split-line="">
+                <span className={styles.workflowSplitKnob}>
+                  <ChevronsLeftRight aria-hidden="true" />
+                </span>
+              </div>
+              <div className={styles.workflowBeforePip} data-workflow-before-pip="">
+                <CachedImage src={workflow.beforeImage} alt="" className={styles.workflowBeforePipImg} />
+                <span>原图</span>
+              </div>
+              <div className={styles.workflowCompareTags} data-workflow-compare-tags="">
+                <span className={styles.workflowTagBefore}>{workflow.beforeTag}</span>
+                <span className={styles.workflowTagAfter}>{workflow.afterTag}</span>
+              </div>
+            </div>
+            <div className={styles.workflowCardOverlay}>
+              <div className={styles.workflowCardTop}>
+                <span className={styles.workflowCardTitle}>{workflow.shortLabel}</span>
+                <ArrowUpRight className={styles.workflowCardArrow} aria-hidden="true" />
+              </div>
+              <div className={styles.workflowCardMetaWrap}>
+                <span className={styles.workflowCardMeta}>{workflow.badge}</span>
+              </div>
+              <div className={styles.workflowCardIntroWrap} data-workflow-intro="">
+                <div className={styles.workflowCardIntroInner}>
+                  <p className={styles.workflowCardSummary}>{workflow.summary}</p>
+                </div>
+              </div>
+            </div>
+          </Link>
+        ))}
       </div>
-      <button type="button" className={styles.featureNext} aria-label="更多创作工具" onClick={()=>{const el=rail.current;if(el)el.scrollTo({left:el.scrollLeft>=el.scrollWidth-el.clientWidth-5?0:el.scrollLeft+340,behavior:"smooth"});}}><ChevronRight/></button>
     </section>
-    {canPage("/templates")&&<section className={styles.discovery} id="templates" aria-label="模板灵感"><TemplatesClient variant="creation" gridClass="columns-2 lg:columns-4"/></section>}
-  </>;
+  );
 }

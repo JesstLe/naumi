@@ -2,7 +2,7 @@
 import {canvasTextContent,CANVAS_TEXT_CONTENT_LIMIT} from "@/lib/canvas/text-content";
 import {createContext,useContext,useRef} from "react";
 import {Handle,NodeResizer,Position,type NodeProps} from "@xyflow/react";
-import {Loader2,Minimize2,Maximize2,X} from "lucide-react";
+import {Loader2,Minimize2,Maximize2,Play,Upload,X} from "lucide-react";
 import {cn} from "@/lib/utils";
 import {defaultNodeSettings,nodeTextStyle} from "@/lib/canvas/node-settings";
 import {TEXT_NODE_MIN_W,TEXT_NODE_MIN_H,TEXT_NODE_MAX_W,TEXT_NODE_MAX_H} from "@/lib/canvas/node-geometry";
@@ -58,6 +58,11 @@ export function TextCanvasNode({ data, selected }: NodeProps) {
         <span className="min-w-0 flex-1 truncate" title={d.title || "文字"}>
           {d.title || "文字"}
         </span>
+        {d.workflowStepRatio && (
+          <span className={cn("flex-none rounded px-1.5 py-0.5 text-[10px] font-semibold", d.lightCanvas ? "bg-[#e8f2f5] text-[#285b6b]" : "bg-[#1a3440] text-[#7ad6eb]")}>
+            {d.workflowStepRatio}
+          </span>
+        )}
         {d.status === "generating" && (
           <Loader2 className="h-3.5 w-3.5 flex-none animate-spin text-[#6bd7ec]" />
         )}
@@ -102,6 +107,39 @@ export function TextCanvasNode({ data, selected }: NodeProps) {
           onBlur={event=>{const session=editSession.current;editSession.current=null;if(session)session.commit(session.id,session.draft,session.initial);else ctx?.onContentCommit(d.__id,event.currentTarget.value);}}
           onPointerDown={event=>event.stopPropagation()}
           className={cn(!d.settings?.text.color&&"canvas-ui-text","nodrag nowheel min-h-[96px] w-full grow shrink-0 resize-none overflow-hidden border-0 bg-transparent p-0 text-[12px] leading-[1.65] outline-none")}/>
+        {d.workflowStepRatio && !d.readOnly && (
+          <div className={cn("nodrag nopan mt-2.5 flex items-center justify-between gap-2 border-t pt-2", d.lightCanvas ? "border-black/10" : "border-white/10")} onPointerDown={event=>event.stopPropagation()}>
+            {!d.workflowStepReady && d.workflowStepMissingInputId ? (
+              <>
+                <span className="text-[11px] canvas-ui-muted">需先上传左侧初始图</span>
+                <button
+                  type="button"
+                  data-testid="workflow-step-upload-first"
+                  disabled={d.settings?.locked}
+                  onClick={event => { event.stopPropagation(); d.onWorkflowFillInput?.(d.workflowStepMissingInputId!); }}
+                  className="canvas-ui-control inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium disabled:opacity-40"
+                >
+                  <Upload className="h-3 w-3" />上传初始图
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="text-[11px] canvas-ui-muted">{d.workflowStepCanGenerate === false ? "未开通生图权限" : "提示词可直接修改"}</span>
+                <button
+                  type="button"
+                  data-testid="workflow-step-run"
+                  title={d.workflowStepCanGenerate === false ? "当前账号未开通生图权限" : undefined}
+                  disabled={d.workflowStepCanGenerate === false || d.settings?.locked || d.workflowStepBusy || d.busy || d.status === "generating"}
+                  onClick={event => { event.stopPropagation(); d.onWorkflowStepRun?.(d.__id); }}
+                  className="canvas-ui-primary inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold disabled:opacity-45"
+                >
+                  {d.workflowStepBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+                  {d.workflowStepBusy ? "生成中" : "生成此图"}
+                </button>
+              </>
+            )}
+          </div>
+        )}
 
       </div>
       <div className={cn("canvas-ui-surface-solid absolute right-1.5 top-1.5 hidden items-center gap-1 rounded-md pl-1 group-hover:flex", d.lightCanvas ? "canvas-ui-light" : "canvas-ui-dark")}>

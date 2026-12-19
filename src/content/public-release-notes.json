@@ -1,5 +1,23 @@
 [
   {
+    "version": "1797649879",
+    "title": {
+      "zh": "创作首页预设工作流上线",
+      "en": "Preset e-commerce workflows on Creation Home"
+    },
+    "improvements": [
+      {
+        "zh": "创作首页新增 8 套标品电商高频预设工作流，悬停可预览前后对比效果与使用说明，进入画布替换初始商品图即可单步或一键生成成套素材。",
+        "en": "Added 8 preset e-commerce workflows on Creation Home with hover before-and-after previews and quick guides. Replace the starter product image on the canvas to run a single step or generate the full set in one click."
+      },
+      {
+        "zh": "精简创作首页底部展示结构，保留左侧模板中心独立浏览入口，让日常高频创作流程更清晰易用。",
+        "en": "Streamlined the Creation Home layout while keeping the dedicated Templates page in the sidebar for faster access to everyday workflows."
+      }
+    ],
+    "fixes": []
+  },
+  {
     "version": "1795577919",
     "title": {
       "zh": "创作体验优化",
