@@ -11,7 +11,7 @@
 ## 模块与职责
 
 - **运营预设工作流领域目录（`src/lib/canvas/operation-workflows.ts`）**：单一事实源，定义 8 套非服装标品/消费品电商高频预设工作流（新品主图全套、电商详情页模块、爆款主图复刻、主图裂变测款、大促海报套图、SKU 批量换色、小红书种草套图、商品精修提质），包含拓扑结构、坐标布局（自动匹配 `estimateTextNodeHeight` 与输出行高）、预置商业提示词、默认画幅比例、前后对比展示图与对比标签（`beforeImage`/`coverImage`/`beforeTag`/`afterTag`）、新手通俗说明文案（`summary`）及 manifest 状态投影纯函数。
-- **定制前后对比展示素材（`public/demos/ops-workflows/*.webp`）**：为 8 套非服装标品场景（咖啡机、精华瓶、保温杯、头戴耳机、高速吹风机、蓝牙音箱、香薰蜡烛、陶瓷茶壶）定制同主体对齐的 16 张 `900×600`（3:2）轻量化 WebP 前后对比图（总计仅 402 KB），无服装、无乱码文字。
+- **定制前后对比展示素材（`public/demos/ops-workflows/*.webp`）**：从 47 服务器只读甄选 8 款公司自有大健康/营养/个护代表产品高清原图（NexFort 复合益生菌粉、ZenithFort 白番茄谷胱甘肽凝胶、Dr.Carey 水飞蓟籽油茶氨酸片、Alpine Vita 胶原蛋白肽胶囊、MAEHUE 茶氨酸黑咖啡葛根片、美德菲勒博士医用远红外理疗凝胶、岡瀧制藥宠物营养补充剂、ApexStam 百合康牌大豆提取物软胶囊），基于真实包装原图构建同机位对齐的 16 张 `900×600`（3:2）轻量化 WebP 前后对比图（总计 567 KB），无服装、无乱码文字、服务器只读零写入。
 - **工作流服务端持久化与创建入口（`src/lib/canvas/operation-workflow-create.ts` + `src/app/api/canvas/operation-workflows/route.ts`）**：复用既有 `app_artworks`、`app_canvas_text_nodes`、`app_canvas_node_settings`、`app_canvas_workflow_imports`、`app_project_names` 与 `bindActualCreationProject`，原子事务 + `pg_advisory_xact_lock` + `operationId` 幂等回执，无新表、无 Schema 变更。
 - **画布输入槽位原位替换与一键运行（`src/lib/canvas/workflow-asset-fill.ts`、`src/lib/canvas/local-image-edits.ts`、`src/lib/canvas/workflow-document.ts`、`src/lib/canvas/scene-projection.ts`、`src/components/canvas/use-operation-workflow-launch.ts`、`src/components/canvas/workflow-import-nodes.tsx`、`src/components/canvas/nodes/artwork-node.tsx`、`src/components/canvas/nodes/text-node.tsx`、`src/components/canvas/canvas-client.tsx`）**：
   - 预设输入图片节点首次上传后落为 `source = "workflow-input"`，后续替换图片保持原节点 ID 和所有出边连线不变，并保留完整 Undo/Redo；
