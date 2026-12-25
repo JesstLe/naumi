@@ -1,5 +1,19 @@
 [
   {
+    "version": "1798182200",
+    "title": {
+      "zh": "画布扩图衔接优化",
+      "en": "Seamless canvas image expansion"
+    },
+    "improvements": [],
+    "fixes": [
+      {
+        "zh": "修复画布扩图结果边缘出现生硬拼缝或画面重影的问题，扩图画面衔接更自然完整。",
+        "en": "Fixed hard seams and duplicated regions in canvas image expansion so extended scenes blend smoothly."
+      }
+    ]
+  },
+  {
     "version": "1798172500",
     "title": {
       "zh": "长图自适应比例优化",
