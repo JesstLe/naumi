@@ -1,6 +1,7 @@
 import {accountImageModel} from "./account-image-policy";
 import type {AccountImageGrant} from "../accounts/creation-policy";
-import {canonicalPublicModelId} from "./public-identity";
+import {canonicalPublicModelId,parameterModelIdentity} from "./public-identity";
+import {exactRatioPixels} from "../imagegen/request-size";
 import {resolveImageResolution,resolutionFacts} from "./resolution-fallback";
 import {selectImageQuality} from "./image-quality-selection";
 import {selectFeatureModel} from "./model-selection";
@@ -55,7 +56,9 @@ export function prepareImageOperation(input:ImagePreparationInput,snapshot:Model
 
     const ids=model?publicUpstreamIds(snapshot.config,model):[];
     const upstreams=snapshot.config.upstreamModels.filter(u=>ids.includes(u.id)&&u.enabled&&snapshot.config.providers.some(p=>p.id===u.providerId&&p.enabled));
-    if (option?.parameters?.ratios?.length && !option.parameters.ratios.includes(ratio)) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未开放该比例", 400);
+    const declaredRatios=upstreams.flatMap(u=>u.parameterMap.apimartImages?.ratios||[]);
+    const customExactRatio=ratio!=="auto"&&!declaredRatios.includes(ratio)&&!!exactRatioPixels(ratio,parameterModelIdentity(snapshot.config,model?.id||""));
+    if (option?.parameters?.ratios?.length && !option.parameters.ratios.includes(ratio) && !customExactRatio) throw new ModelConfigError("MODEL_INCOMPATIBLE", "所选模型未开放该比例", 400);
     // A saved quote already chose its logical quality. Its raw audit label must
     // never be normalized again against a later environment default.
     const qualityChoice=quotedImage

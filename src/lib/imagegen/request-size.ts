@@ -17,7 +17,7 @@ const EXACT_SIZES: Record<string, string> = {
   "21:9": "1792x768",
 };
 export function supportsExactImageSize(model: string) {
-  return /^gpt-image-(?:2(?:-2026-04-21)?|2\.5-(?:sunburst|flare)(?:-2026-09-08)?)$/.test(
+  return /^gpt-image-(?:2(?:-2026-04-21)?|2\.5-(?:sunburst|flare)(?:-2026-09-08)?|2\.6(?:-(?:sunburst|flare)(?:-\d{4}-\d{2}-\d{2})?)?)$/.test(
     model,
   );
 }

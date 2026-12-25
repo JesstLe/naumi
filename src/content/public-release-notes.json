@@ -1,5 +1,24 @@
 [
   {
+    "version": "1798172500",
+    "title": {
+      "zh": "长图自适应比例优化",
+      "en": "Improved adaptive aspect ratios for tall images"
+    },
+    "improvements": [
+      {
+        "zh": "新增 9:21、1:3 与 3:1 长图比例支持，详情页等细长构图可选更贴合画面的尺寸。",
+        "en": "Added 9:21, 1:3, and 3:1 aspect ratio options for tall product detail layouts and ultra-wide banners."
+      }
+    ],
+    "fixes": [
+      {
+        "zh": "修复细长参考图使用自适应比例生成时画面被横向拉宽、内容比例偏移的问题，生成结果更贴合原图画幅。",
+        "en": "Fixed an issue where tall reference images generated with adaptive ratio were stretched wider than the original frame."
+      }
+    ]
+  },
+  {
     "version": "1797655412",
     "title": {
       "zh": "创作首页新增套版产品替换与包装设计工作流",
