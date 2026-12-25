@@ -17,13 +17,21 @@ export function expansionGeometry(width: number, height: number, ratioW: number,
   return { targetW, targetH, sourceW, sourceH };
 }
 
-/** Map the generated background without cropping, then restore the original region
- * byte-for-byte. Any size adaptation applies only to newly generated surroundings. */
+/** Normalize the model's expanded output to the target frame and reject transparent
+ * or incomplete pixels. Never hard-paste the original rectangle over the model
+ * output: modern multimodal outpainting models naturally adjust framing/lighting
+ * by a few pixels (or recenter), so byte-for-byte pasting creates hard seams or
+ * duplicated subjects. */
 export async function composeExpandedImage(edited: Buffer, original: Buffer, width: number, height: number, x: number, y: number) {
-  const background = await sharp(edited).rotate().resize(width, height, { fit: "fill" }).ensureAlpha().raw().toBuffer({resolveWithObject:true});
-  const source=await sharp(original).ensureAlpha().raw().toBuffer({resolveWithObject:true});
-  if(x<0||y<0||x+source.info.width>width||y+source.info.height>height)throw new Error("EXPAND_SOURCE_BOUNDS");
-  for(let row=0;row<height;row++)for(let col=0;col<width;col++)if((col<x||col>=x+source.info.width||row<y||row>=y+source.info.height)&&background.data[(row*width+col)*4+3]!==255)throw new Error("EXPAND_OUTPUT_INCOMPLETE");
-  for(let row=0;row<source.info.height;row++)source.data.copy(background.data,((row+y)*width+x)*4,row*source.info.width*4,(row+1)*source.info.width*4);
-  return sharp(background.data, {raw:background.info}).png().toBuffer();
+  const source = await sharp(original).metadata();
+  const sourceW = source.width || 0;
+  const sourceH = source.height || 0;
+  if (!sourceW || !sourceH || x < 0 || y < 0 || x + sourceW > width || y + sourceH > height) {
+    throw new Error("EXPAND_SOURCE_BOUNDS");
+  }
+  const background = await sharp(edited).rotate().resize(width, height, { fit: "fill", kernel: "lanczos3" }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  for (let i = 3; i < background.data.length; i += 4) {
+    if (background.data[i] !== 255) throw new Error("EXPAND_OUTPUT_INCOMPLETE");
+  }
+  return sharp(background.data, { raw: background.info }).png().toBuffer();
 }
