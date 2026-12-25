@@ -94,6 +94,44 @@ async function main(){
  await test('two-pixel-difference-is-advisory-not-rejection',()=>{const message=load('src/lib/imagegen/output-advisory.ts').imageRatioWarning('9:16',{width:736,height:1312});assert(message.includes('保留完整画面'));});
  await test('reverse-hub-old-auto-and-new-explicit-match-nearest',async()=>{reset();const u=snapshot.config.upstreamModels.find(u=>u.model==='seedream-5-0-pro');u.parameterMap={qualityPolicy:u.parameterMap.qualityPolicy,resolutionPolicy:{mode:'map',field:'resolution',ratioField:'ratio',values:{'1K':'1.5k','2K':'2k'}}};u.model='jimeng/jimeng-image-5.0-pro';u.providerId='hub-fixture';snapshot.config.providers.push({id:'hub-fixture',name:'Fixture hub',enabled:true,protocol:'openai-images',baseUrl:'https://fixture.invalid/v1',credentialRef:'22222222-2222-4222-8222-222222222222',timeoutMs:5000,maxConcurrent:4,options:{imageAdapter:'reverse-hub',imageRatios:['21:9','16:9','3:2','4:3','1:1','3:4','2:3','9:16']}});for(const ratio of ['auto','941:1672']){const p=await plans.planImagegen(request(models[0],ratio),'fixture@example.test');assert.equal(p.request.parameters.ratio,'9:16');const wire=Object.values(p.steps[0].billingQuote.imageParameterPlans)[0];assert.equal(wire.wire.ratio,'9:16');}});
  await test('text-only-auto-stays-square',async()=>{reset();const p=await plans.planImagegen(request(models[1],'auto',{mode:'generate',inputs:[]}),'fixture@example.test').catch(e=>{throw e});assert.equal(p.request.parameters.ratio,'1:1');});
+ await test('gpt26-adaptive-tall-ratios-use-exact-pixels-and-1-3-fallback',async()=>{
+  reset();
+  const rs=load('src/lib/imagegen/request-size.ts');
+  assert.equal(rs.supportsExactImageSize('gpt-image-2.6'),true);
+  assert.equal(rs.supportsExactImageSize('gpt-image-2.6-flare'),true);
+  assert.equal(rs.supportsExactImageSize('gpt-image-2.6-sunburst'),true);
+  assert.equal(rs.supportsExactImageSize('gpt-image-2.6-ext'),false);
+  const baseUpstream=structuredClone(snapshot.config.upstreamModels[1]);
+  const flare={...baseUpstream,id:'apib:gpt-image-2.6-flare',model:'gpt-image-2.6-flare',label:'gpt-image-2.6-flare',enabled:true,parameterMap:{...baseUpstream.parameterMap,apimartImages:{...baseUpstream.parameterMap.apimartImages,ratios:['1:1','3:2','2:3','4:3','3:4','5:4','4:5','16:9','9:16','2:1','1:2','21:9','9:21','3:1','1:3'],outputDimensions:{...baseUpstream.parameterMap.apimartImages.outputDimensions,'1K:9:21':{width:864,height:2016},'2K:9:21':{width:1152,height:2688},'4K:9:21':{width:1648,height:3840},'1K:1:3':{width:512,height:1536},'2K:1:3':{width:1024,height:3072},'4K:1:3':{width:1280,height:3840},'1K:3:1':{width:1536,height:512},'2K:3:1':{width:3072,height:1024},'4K:3:1':{width:3840,height:1280}}}}};
+  const pub={...structuredClone(snapshot.config.publicModels[1]),id:'gpt-image-2.6',label:'GPT-Image-2.6',enabled:true,visible:true,target:{type:'upstream',id:flare.id}};
+  snapshot.config.upstreamModels.push(flare);
+  snapshot.config.publicModels.push(pub);
+  snapshot.config.business={...(snapshot.config.business||{}),'canvas.image':{enabled:true,defaultModelId:'gpt-image-2.6',options:[{modelId:'gpt-image-2.6',enabled:true,sort:0,unit:'image',pricing:{mode:'fixed',credits:6},parameters:{qualities:['low','medium','high','xhigh','max'],resolutions:['1K','2K','4K'],ratios:['1:1','3:2','2:3','4:3','3:4','5:4','4:5','16:9','9:16','2:1','1:2','21:9','9:21','3:1','1:3']}}]}};
+  // 790x2259 (1:2.86, inside 1:3) keeps exact reference ratio via 16px-grid pixels
+  inputs=[{artworkId:'asset-reference',role:'edit-target',width:790,height:2259}];
+  const pTall=await plans.planImagegen(request('gpt-image-2.6','auto'),'fixture@example.test');
+  assert.equal(pTall.request.parameters.ratio,'790:2259');
+  assert.equal(pTall.frameChoice,undefined);
+  const wireTall=Object.values(pTall.steps[0].billingQuote.imageParameterPlans)[0];
+  assert.equal(wireTall.wire.size,'480x1376');
+  assert.deepEqual(wireTall.expectedPixels,{width:480,height:1376});
+  // 5:13 (1:2.60) matches live-probed 560x1456
+  inputs=[{artworkId:'asset-reference',role:'edit-target',width:500,height:1300}];
+  const p513=await plans.planImagegen(request('gpt-image-2.6','auto'),'fixture@example.test');
+  assert.equal(p513.request.parameters.ratio,'5:13');
+  assert.equal(Object.values(p513.steps[0].billingQuote.imageParameterPlans)[0].wire.size,'560x1456');
+  // 79:256 (1:3.24, beyond 1:3) snaps to 1:3 rather than 1:2
+  inputs=[{artworkId:'asset-reference',role:'edit-target',width:790,height:2560}];
+  const pUltra=await plans.planImagegen(request('gpt-image-2.6','auto'),'fixture@example.test');
+  assert.equal(pUltra.request.parameters.ratio,'1:3');
+  const wireUltra=Object.values(pUltra.steps[0].billingQuote.imageParameterPlans)[0];
+  assert.equal(wireUltra.wire.size,'1:3');
+  assert.deepEqual(wireUltra.expectedPixels,{width:512,height:1536});
+  // Explicitly excluded named ratio remains excluded from business allowlist
+  snapshot.config.business['canvas.image'].options.find(o=>o.modelId==='gpt-image-2.6').parameters.ratios=['1:1','3:4','1:2','1:3'];
+  const pExcluded=await plans.planImagegen(request('gpt-image-2.6','21:9'),'fixture@example.test');
+  assert.notEqual(pExcluded.request.parameters.ratio,'21:9');
+ });
  await test('config-copy-rollback-and-all-field-guard',()=>{const restored=m.exports.rollbackX6AutomaticParameters(repaired,fixture);assert.deepEqual(restored,fixture);const later=structuredClone(repaired);later.publicModels[0].label='later label';assert.equal(m.exports.rollbackX6AutomaticParameters(later,fixture).publicModels[0].label,'later label');later.upstreamModels.find(u=>u.model==='seedream-5-0-pro').parameterMap.apimartImages.outputDimensions['2K:9:16'].width=1456;const before=JSON.stringify(later);assert.throws(()=>m.exports.rollbackX6AutomaticParameters(later,fixture),/X6_ROLLBACK_LATER_EDIT/);assert.equal(JSON.stringify(later),before);});
  // Use actual adapter/Sharp and local HTTP. Ledger persistence is an explicit
  // deterministic seam; this is not a real PG or live supplier acceptance test.

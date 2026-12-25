@@ -6,6 +6,7 @@ import {selectedImagePreset} from './image-preset';
 import {resolveImageResolution,resolutionFacts,type ResolutionContext} from './resolution-fallback';
 import {simulateModel} from './simulation';
 import {imageRequestAdmission} from '../imagegen/request-admission';
+import {exactRatioPixels} from '../imagegen/request-size';
 import {REVERSE_HUB_IMAGE_RATIOS} from '../imagegen/ratio-support';
 
 export type ImageFrameChoice={target:string;effective:string;source:'reference'|'explicit';method:'nearest'|'provider-auto'};
@@ -26,7 +27,8 @@ export function resolveImageFrame(config:ModelConfig,modelId:string,target:strin
  const declared=sources.flatMap(u=>{const p=config.providers.find(p=>p.id===u.providerId)!;return u.parameterMap.apimartImages?.ratios||p.options?.imageRatios||(p.options?.imageAdapter==='reverse-hub'?[...REVERSE_HUB_IMAGE_RATIOS]:[]);});
  if(!declared.length&&!sources.some(u=>u.parameterMap.apimartImages?.automaticRatio?.enabled))return unchanged;
  const accepts=(ratio:string)=>{
-  if(allowed?.length&&!allowed.includes(ratio))return false;
+  const customExact=ratio!=='auto'&&!declared.includes(ratio)&&!!exactRatioPixels(ratio,parameterModelIdentity(config,modelId));
+  if(allowed?.length&&!allowed.includes(ratio)&&!customExact)return false;
   const facts:ModelFacts={...context.facts,ratio,imagegenRequirements:context.facts.imagegenRequirements?{...context.facts.imagegenRequirements,requirements:context.facts.imagegenRequirements.requirements.map(r=>r.name==='ratio'?{...r,value:ratio}:r)}:undefined};
   const resolution=resolveImageResolution(config,modelId,facts.requestedResolution||facts.resolution,feature,ratio,{...context,facts});
   return simulateModel(context.snapshot,context.billing,modelId,resolution.changed?resolutionFacts(facts,resolution.effective):facts,context.options).eligible.some(c=>{
