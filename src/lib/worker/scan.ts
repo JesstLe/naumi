@@ -5,6 +5,7 @@ import {recoverDurableImageJobs} from "./image-recovery";
 import {exposeAbandonedBillingOperations} from "../billing/synchronous-operation";
 import {scanSupplierCostsOnce} from "../supplier-cost/worker";
 import {scheduleMediaRecovery} from "./media-recovery";
+import {runScheduledDingTalkSyncIfDue} from "../org-rbac/dingtalk-sync";
 
 /** Application recovery sequence shared by HTTP and the independent Worker.
  * Domain functions retain claims, frozen plans, billing and release activity.
@@ -22,6 +23,7 @@ export async function scanApplicationWorkerOnce() {
   const billingExposed = await phase('billingExposure',()=>exposeAbandonedBillingOperations());
   const supplierCostsProcessed = await phase('supplierCosts',()=>scanSupplierCostsOnce());
   const mediaRecovery=await phase('mediaAdmission',()=>scheduleMediaRecovery());
+  await phase('dingtalkOrgSync',()=>runScheduledDingTalkSyncIfDue());
   return {
     ok: true,
     processed: videoProcessed + imageProcessed + generationProcessed,

@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { biAuthorize, biJson, biReadFailure } from "@/lib/bi/access";
+import { biAuthorizeScoped, biJson, biReadFailure } from "@/lib/bi/access";
 import { biConversation, logBiAccess } from "@/lib/bi/repository";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
-  const auth = await biAuthorize(request);
+  const auth = await biAuthorizeScoped(request, "creations");
   if (auth instanceof NextResponse) return auth;
   const params = new URL(request.url).searchParams;
   const id = params.get("id") || "",
@@ -22,6 +22,9 @@ export async function GET(request: Request) {
     page > 100000
   )
     return biJson({ error: "对话参数无效" }, 400);
+  if (auth.visibleEmails !== undefined && !auth.visibleEmails.includes(email.toLowerCase())) {
+    return biJson({ error: "所选成员不在当前可见范围内" }, 403);
+  }
   try {
     request.signal.throwIfAborted();
     await logBiAccess(auth.actor, "view-conversation", "conversations", email);
