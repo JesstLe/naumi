@@ -171,20 +171,22 @@ export async function readUserUsage(tx: ReadClient, query: UsageQuery, scope?: U
   // Export callers can only see the same rows and exact count as a normal page.
   // The chart, aggregate summary, coverage scans and tenant list are unnecessary.
   if (view === "export") return page;
-  const tenants = scope ? [{ id: scope.tenantId, name: scope.tenantName }] : has("app_account_teams") ? (await tx.query("SELECT id::text,name FROM app_account_teams ORDER BY name,id")).rows : [];
+  const tenants = scope
+    ? (scope.tenantId ? [{ id: scope.tenantId, name: scope.tenantName }] : [])
+    : has("app_account_teams") ? (await tx.query("SELECT id::text,name FROM app_account_teams ORDER BY name,id")).rows : [];
   return { generatedAt: new Date().toISOString(), query: { from: query.from, to: query.to, email: query.email, tenantId: scope?.tenantId || query.tenantId, q: query.q, sort: query.sort },
     ...page, summary: metrics(raw.summary || {}), daily: raw.daily || [], tenants,
     coverage: { sources: sources.map(([table, label, key]) => ({ key, label, available: has(table), records: num(raw.source_counts[key]) })), historyFrom: raw.first_in_window,
       notes: ["日期按北京时间；历史记录直接读取原业务表，不依赖新创作中心回填。", "企业筛选按当前账号归属；企业视图仅统计当前获准查看成员的历史账号用量，不回写旧任务归属。", "最早记录指本次查询窗口内的首条记录；可修改日期逐年查询更早历史。", "生成交付为已保存作品，不等于已采纳、质量评分或员工绩效；来源证据不足的历史作品单列。", "后台退款与赠送不计用户活跃；所有效率指标不推算在线工时。", "缺失 Token 或来源表时记录覆盖不足，不以零值冒充完整历史。"] }, definitions: USAGE_DEFINITIONS };
 }
 
-export async function queryUserUsage(query: UsageQuery, signal: AbortSignal, view?: "export"): Promise<UsageResponse | UsageExportPage> {
+export async function queryUserUsage(query: UsageQuery, signal: AbortSignal, view?: "export", scope?: UsageReadScope): Promise<UsageResponse | UsageExportPage> {
   signal.throwIfAborted();
   await ensureBiSchema();
   return withOwnedReportClient(getPool(), async tx => {
     await tx.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     await tx.query("SET LOCAL statement_timeout='15s'" + checkReadClientSocket);
-    const result = await readUserUsage(tx, query, undefined, view);
+    const result = await readUserUsage(tx, query, scope, view);
     signal.throwIfAborted();
     await tx.query("COMMIT"); return result;
   }, signal);

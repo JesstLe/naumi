@@ -24,8 +24,12 @@ export function policyFromRow(row?: Record<string, any>): AccessPolicy {
 export async function userFeaturePolicy(email: string,options:{site?:boolean}={}): Promise<AccessPolicy> {
   if (!dbEnabled) return { ...DEFAULT_POLICY };
   await ensureFeatureAccessSchema();
-  const result = await getPool().query("SELECT mode,allowed,version FROM app_feature_access WHERE email=$1", [email.trim().toLowerCase()]);
-  const policy=policyFromRow(result.rows[0]);if(options.site===false)return policy;
+  const normalized = email.trim().toLowerCase();
+  const result = await getPool().query("SELECT mode,allowed,version FROM app_feature_access WHERE email=$1", [normalized]);
+  const legacyPolicy = policyFromRow(result.rows[0]);
+  const { resolveRbacFeaturePolicy } = await import("@/lib/org-rbac/policy");
+  const policy = await resolveRbacFeaturePolicy(normalized, legacyPolicy);
+  if(options.site===false)return policy;
   const site=await siteProfile();return site.mode==='enterprise'?intersectSitePolicy(policy,site.policy):policy;
 }
 export async function featureAccessUsers(search: string, page = 1) {

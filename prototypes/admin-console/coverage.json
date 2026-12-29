@@ -46,6 +46,18 @@
       "url": "/admin/team-access"
     },
     {
+      "label": "组织与人员",
+      "url": "/admin/org/users"
+    },
+    {
+      "label": "权限与可见范围",
+      "url": "/admin/org/permissions"
+    },
+    {
+      "label": "汇报关系树",
+      "url": "/admin/org/reporting-tree"
+    },
+    {
       "label": "用户",
       "url": "/admin/center?section=users"
     },
@@ -125,6 +137,9 @@
     "admin/health",
     "admin/model-health",
     "admin/model-management",
+    "admin/org/users",
+    "admin/org/permissions",
+    "admin/org/reporting-tree",
     "admin/mvp",
     "admin/pricing",
     "admin/supplier-balances",
